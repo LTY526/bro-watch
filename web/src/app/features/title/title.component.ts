@@ -1,0 +1,687 @@
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  effect,
+  inject,
+  signal,
+} from '@angular/core';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { ActivatedRoute, RouterLink } from '@angular/router';
+import { NgIcon, provideIcons } from '@ng-icons/core';
+import {
+  lucideAlertCircle,
+  lucideArrowLeft,
+  lucideCheck,
+  lucideClock,
+  lucideDownload,
+  lucideFilm,
+  lucidePlus,
+  lucideStar,
+  lucideTv,
+} from '@ng-icons/lucide';
+import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
+import { HlmBadge } from '@spartan-ng/helm/badge';
+import { HlmButton } from '@spartan-ng/helm/button';
+import { HlmCard, HlmCardContent } from '@spartan-ng/helm/card';
+import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
+import { map } from 'rxjs';
+import { ApiError, ApiService } from '../../core/api.service';
+import { AuthService } from '../../core/auth.service';
+import { DownloadsStoreService } from '../../core/downloads-store.service';
+import type {
+  CatalogEpisodeDTO,
+  CatalogMetaDTO,
+  CatalogMetaResponse,
+  LibraryAvailabilityResult,
+} from '../../core/models';
+import { formatEpisodeCode } from '../requests/requests.utils';
+import { RequestDialogComponent } from './request-dialog.component';
+import { SourcePickerComponent, type SourcePickerContext } from './source-picker.component';
+import type { BatchEpisodeSelection } from './source-picker.utils';
+
+@Component({
+  selector: 'app-title',
+  standalone: true,
+  imports: [
+    RouterLink,
+    HlmAlert,
+    HlmAlertTitle,
+    HlmAlertDescription,
+    HlmBadge,
+    HlmButton,
+    HlmCard,
+    HlmCardContent,
+    HlmCheckbox,
+    NgIcon,
+    RequestDialogComponent,
+    SourcePickerComponent,
+  ],
+  viewProviders: [
+    provideIcons({
+      lucideArrowLeft,
+      lucideAlertCircle,
+      lucideCheck,
+      lucideClock,
+      lucideDownload,
+      lucideFilm,
+      lucidePlus,
+      lucideStar,
+      lucideTv,
+    }),
+  ],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <div class="space-y-5">
+      <div>
+        <a hlmBtn routerLink="/search" variant="outline" size="sm">
+          <ng-icon name="lucideArrowLeft" size="15" />
+          Back to Search
+        </a>
+      </div>
+
+      @if (loading()) {
+        <div class="overflow-hidden rounded-2xl border border-border bg-card p-5 space-y-4">
+          <div class="flex items-start gap-4">
+            <div class="aspect-[2/3] w-24 shrink-0 animate-pulse rounded-xl bg-muted sm:w-36"></div>
+            <div class="flex-1 space-y-3">
+              <div class="h-6 w-2/3 animate-pulse rounded bg-muted"></div>
+              <div class="h-4 w-1/3 animate-pulse rounded bg-muted"></div>
+              <div class="h-16 w-full animate-pulse rounded bg-muted"></div>
+            </div>
+          </div>
+        </div>
+      } @else if (errorMessage()) {
+        <div hlmAlert variant="destructive">
+          <ng-icon name="lucideAlertCircle" size="16" />
+          <h4 hlmAlertTitle>Unable to load title details</h4>
+          <div hlmAlertDescription>{{ errorMessage() }}</div>
+        </div>
+      } @else if (meta(); as title) {
+        <!-- Mobile-First Hero Card -->
+        <div class="relative overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+          @if (title.backgroundUrl && !backdropBroken()) {
+            <img
+              [src]="title.backgroundUrl"
+              [alt]="title.title + ' backdrop'"
+              class="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-20 blur-2xl dark:opacity-30"
+              (error)="backdropBroken.set(true)"
+            />
+          }
+          <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-card/90 via-card/85 to-card/95 sm:bg-gradient-to-r sm:to-card/75"></div>
+
+          <div class="relative z-10 space-y-4 p-4 sm:p-6">
+            <div class="flex items-start gap-4 sm:gap-5">
+              <div
+                class="aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-xl border border-border bg-muted shadow-lg sm:w-36"
+                style="background: linear-gradient(135deg, #0e4d64 0%, #0b1120 100%)"
+              >
+                @if (title.posterUrl && !posterBroken()) {
+                  <img
+                    [src]="title.posterUrl"
+                    [alt]="title.title"
+                    class="h-full w-full object-cover"
+                    (error)="posterBroken.set(true)"
+                  />
+                } @else {
+                  <div class="flex h-full w-full items-center justify-center text-white/75">
+                    <ng-icon [name]="title.mediaType === 'movie' ? 'lucideFilm' : 'lucideTv'" size="28" />
+                  </div>
+                }
+              </div>
+
+              <div class="min-w-0 flex-1 space-y-2.5">
+                <h1 class="text-xl font-bold leading-tight tracking-tight text-foreground sm:text-2xl">
+                  {{ title.title }}
+                </h1>
+
+                <div class="flex flex-wrap items-center gap-1.5">
+                  @if (title.year) {
+                    <span hlmBadge variant="secondary" class="font-mono text-[11px]">{{ title.year }}</span>
+                  }
+                  @if (title.imdbRating) {
+                    <span hlmBadge variant="secondary" class="gap-1 font-mono text-[11px]">
+                      <ng-icon name="lucideStar" size="12" class="text-amber-500" />
+                      {{ title.imdbRating }}
+                    </span>
+                  }
+                  @if (title.runtime) {
+                    <span hlmBadge variant="secondary" class="gap-1 font-mono text-[11px]">
+                      <ng-icon name="lucideClock" size="11" />
+                      {{ title.runtime }}
+                    </span>
+                  }
+                  <span hlmBadge variant="outline" class="font-mono text-[10.5px]">{{ title.imdbId }}</span>
+
+                  @if (title.mediaType === 'movie' && isMovieInLibrary()) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="bg-emerald-500/15 font-mono text-[10.5px] text-emerald-600 dark:text-emerald-400"
+                    >
+                      IN JELLYFIN
+                    </span>
+                  }
+                </div>
+
+                @if (title.genres.length > 0) {
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (genre of title.genres; track genre) {
+                      <span hlmBadge variant="secondary" class="text-[11px]">{{ genre }}</span>
+                    }
+                  </div>
+                }
+
+                <!-- Desktop Overview & CTAs -->
+                <div class="hidden space-y-3 pt-1 sm:block">
+                  @if (title.overview) {
+                    <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">{{ title.overview }}</p>
+                  }
+                  <div class="flex flex-wrap items-center gap-2">
+                    @if (auth.isAdmin()) {
+                      @if (title.mediaType === 'movie') {
+                        <button hlmBtn type="button" (click)="openAdminMoviePicker()">
+                          <ng-icon name="lucideDownload" size="15" />
+                          Find Sources &amp; Download
+                        </button>
+                      } @else {
+                        <button
+                          hlmBtn
+                          type="button"
+                          [disabled]="selectedEpisodesList().length === 0"
+                          (click)="openAdminBatchPicker()"
+                        >
+                          <ng-icon name="lucideDownload" size="15" />
+                          Find Sources &amp; Download ({{ selectedEpisodesList().length }})
+                        </button>
+                        <button hlmBtn type="button" variant="outline" (click)="selectCurrentSeason()">
+                          Select Season
+                        </button>
+                      }
+                    } @else {
+                      @if (title.mediaType === 'movie') {
+                        @if (isMovieInLibrary()) {
+                          <button hlmBtn type="button" variant="secondary" [disabled]="true">
+                            <ng-icon name="lucideCheck" size="15" />
+                            Already in Jellyfin
+                          </button>
+                        } @else {
+                          <button hlmBtn type="button" (click)="openUserRequestDialog()">
+                            <ng-icon [name]="hasActiveUserMovieRequest() ? 'lucideCheck' : 'lucidePlus'" size="15" />
+                            {{ hasActiveUserMovieRequest() ? 'Already Requested' : 'Request Movie' }}
+                          </button>
+                        }
+                      } @else {
+                        <button
+                          hlmBtn
+                          type="button"
+                          [disabled]="selectedEpisodesList().length === 0"
+                          (click)="openUserRequestDialog()"
+                        >
+                          <ng-icon name="lucidePlus" size="15" />
+                          Request Selected Episodes ({{ selectedEpisodesList().length }})
+                        </button>
+                        <button hlmBtn type="button" variant="outline" (click)="selectCurrentSeason()">
+                          Select Season
+                        </button>
+                      }
+                    }
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Mobile Full-Width Overview & Touch CTAs -->
+            <div class="space-y-3 sm:hidden">
+              @if (title.overview) {
+                <p class="text-sm leading-relaxed text-muted-foreground">{{ title.overview }}</p>
+              }
+              <div class="flex flex-col gap-2">
+                @if (auth.isAdmin()) {
+                  @if (title.mediaType === 'movie') {
+                    <button hlmBtn type="button" class="h-11 w-full" (click)="openAdminMoviePicker()">
+                      <ng-icon name="lucideDownload" size="15" />
+                      Find Sources &amp; Download
+                    </button>
+                  } @else {
+                    <button
+                      hlmBtn
+                      type="button"
+                      class="h-11 w-full"
+                      [disabled]="selectedEpisodesList().length === 0"
+                      (click)="openAdminBatchPicker()"
+                    >
+                      <ng-icon name="lucideDownload" size="15" />
+                      Find Sources &amp; Download ({{ selectedEpisodesList().length }})
+                    </button>
+                    <button hlmBtn type="button" variant="outline" class="h-10 w-full" (click)="selectCurrentSeason()">
+                      Select Season
+                    </button>
+                  }
+                } @else {
+                  @if (title.mediaType === 'movie') {
+                    @if (isMovieInLibrary()) {
+                      <button hlmBtn type="button" variant="secondary" class="h-11 w-full" [disabled]="true">
+                        <ng-icon name="lucideCheck" size="15" />
+                        Already in Jellyfin
+                      </button>
+                    } @else {
+                      <button hlmBtn type="button" class="h-11 w-full" (click)="openUserRequestDialog()">
+                        <ng-icon [name]="hasActiveUserMovieRequest() ? 'lucideCheck' : 'lucidePlus'" size="15" />
+                        {{ hasActiveUserMovieRequest() ? 'Already Requested' : 'Request Movie' }}
+                      </button>
+                    }
+                  } @else {
+                    <button
+                      hlmBtn
+                      type="button"
+                      class="h-11 w-full"
+                      [disabled]="selectedEpisodesList().length === 0"
+                      (click)="openUserRequestDialog()"
+                    >
+                      <ng-icon name="lucidePlus" size="15" />
+                      Request Selected Episodes ({{ selectedEpisodesList().length }})
+                    </button>
+                    <button hlmBtn type="button" variant="outline" class="h-10 w-full" (click)="selectCurrentSeason()">
+                      Select Season
+                    </button>
+                  }
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Series Seasons & Episodes -->
+        @if (title.mediaType === 'series') {
+          <section hlmCard class="overflow-hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 py-3">
+              <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+                @for (seasonObj of seasons(); track seasonObj.season) {
+                  @let selCount = selectedCountInSeason(seasonObj.season);
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="sm"
+                    class="shrink-0 rounded-full"
+                    [variant]="activeSeasonNumber() === seasonObj.season ? 'default' : 'outline'"
+                    (click)="activeSeasonNumber.set(seasonObj.season)"
+                  >
+                    {{ seasonObj.isSpecials ? 'Season 00 · Specials' : seasonObj.label }}
+                    @if (selCount > 0) {
+                      <span class="ml-1 rounded-full bg-background/25 px-1.5 font-mono text-[10px]">
+                        {{ selCount }}
+                      </span>
+                    }
+                  </button>
+                }
+              </div>
+
+              <div class="flex items-center gap-1.5">
+                <button hlmBtn type="button" variant="outline" size="sm" (click)="selectCurrentSeason()">
+                  Select Season
+                </button>
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  [disabled]="selectedEpisodesList().length === 0"
+                  (click)="clearSelection()"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+
+            <div hlmCardContent class="divide-y divide-border p-0">
+              @for (ep of currentSeasonEpisodes(); track ep.stremioId) {
+                @let inLib = isEpisodeInLibrary(ep.season, ep.episode);
+                @let key = episodeKey(ep.season, ep.episode);
+                <div class="flex flex-wrap items-center gap-3 px-4 py-2.5 transition hover:bg-muted/35">
+                  <hlm-checkbox
+                    [checked]="selectedKeys().has(key)"
+                    [disabled]="!auth.isAdmin() && inLib"
+                    (checkedChange)="toggleEpisode(ep, $event)"
+                  />
+
+                  <span class="w-16 shrink-0 font-mono text-xs text-muted-foreground">
+                    {{ formatEp(ep.season, ep.episode) }}
+                  </span>
+
+                  <div class="min-w-[160px] flex-1">
+                    <div class="truncate text-sm font-medium text-foreground">{{ ep.title }}</div>
+                    <div class="text-xs text-muted-foreground">
+                      @if (ep.released) {
+                        Air date: {{ formatReleaseDate(ep.released) }}
+                      } @else {
+                        Air date: TBA
+                      }
+                      @if (ep.isUnreleased) {
+                        · Not yet aired
+                      }
+                    </div>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    @if (inLib) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        IN JELLYFIN
+                      </span>
+                    }
+                    @if (ep.isUnreleased) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="bg-amber-500/15 font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                      >
+                        UNRELEASED
+                      </span>
+                    }
+                    @if (auth.isAdmin()) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        (click)="openAdminEpisodePicker(ep)"
+                      >
+                        Sources
+                      </button>
+                    }
+                  </div>
+                </div>
+              } @empty {
+                <div class="px-4 py-8 text-center text-xs text-muted-foreground">
+                  No episodes found for this season.
+                </div>
+              }
+            </div>
+          </section>
+        }
+
+        <!-- Normal User Request Dialog -->
+        <app-request-dialog
+          [open]="requestDialogOpen()"
+          [meta]="title"
+          [selectedEpisodes]="selectedEpisodesList()"
+          (closed)="requestDialogOpen.set(false)"
+          (submitted)="onRequestSubmitted()"
+        />
+
+        <!-- Admin Source Picker & Batch Matcher -->
+        @if (auth.isAdmin()) {
+          <app-source-picker
+            [context]="sourcePickerContext()"
+            (closed)="sourcePickerContext.set(null)"
+            (completed)="onDownloadCompleted()"
+          />
+        }
+      }
+    </div>
+  `,
+})
+export class TitleComponent {
+  protected readonly auth = inject(AuthService);
+  private readonly route = inject(ActivatedRoute);
+  private readonly api = inject(ApiService);
+  private readonly store = inject(DownloadsStoreService);
+
+  private readonly routeParams = toSignal(
+    this.route.paramMap.pipe(
+      map((params) => ({
+        type: (params.get('type') ?? '').trim().toLowerCase(),
+        id: (params.get('id') ?? '').trim(),
+      })),
+    ),
+    { initialValue: { type: '', id: '' } },
+  );
+
+  protected readonly loading = signal<boolean>(true);
+  protected readonly errorMessage = signal<string | null>(null);
+  protected readonly meta = signal<CatalogMetaDTO | null>(null);
+  protected readonly availability = signal<LibraryAvailabilityResult | null>(null);
+  protected readonly activeSeasonNumber = signal<number>(1);
+  protected readonly selectedMap = signal<Map<string, BatchEpisodeSelection>>(new Map());
+  protected readonly posterBroken = signal<boolean>(false);
+  protected readonly backdropBroken = signal<boolean>(false);
+  protected readonly requestDialogOpen = signal<boolean>(false);
+  protected readonly sourcePickerContext = signal<SourcePickerContext | null>(null);
+
+  private loadSeq = 0;
+
+  protected readonly seasons = computed(() => {
+    const raw = this.meta()?.seasons ?? [];
+    return [...raw].sort((a, b) => {
+      if (a.season === 0 && b.season !== 0) return 1;
+      if (b.season === 0 && a.season !== 0) return -1;
+      return a.season - b.season;
+    });
+  });
+
+  protected readonly currentSeasonEpisodes = computed<CatalogEpisodeDTO[]>(() => {
+    const num = this.activeSeasonNumber();
+    return this.seasons().find((s) => s.season === num)?.episodes ?? [];
+  });
+
+  protected readonly selectedKeys = computed(() => new Set(this.selectedMap().keys()));
+
+  protected readonly selectedEpisodesList = computed<BatchEpisodeSelection[]>(() =>
+    [...this.selectedMap().values()].sort((a, b) => {
+      if (a.season !== b.season) {
+        if (a.season === 0) return 1;
+        if (b.season === 0) return -1;
+        return a.season - b.season;
+      }
+      return a.episode - b.episode;
+    }),
+  );
+
+  protected readonly availableEpisodeSet = computed(() => {
+    const set = new Set<string>();
+    for (const ep of this.availability()?.episodes ?? []) {
+      set.add(this.episodeKey(ep.season, ep.episode));
+    }
+    return set;
+  });
+
+  protected readonly isMovieInLibrary = computed(() =>
+    Boolean(this.availability()?.movieAvailable),
+  );
+
+  protected readonly hasActiveUserMovieRequest = computed(() => {
+    const title = this.meta();
+    if (!title || title.mediaType !== 'movie') return false;
+    return this.store
+      .requests()
+      .some(
+        (r) =>
+          r.imdbId === title.imdbId &&
+          ['pending', 'downloading', 'partial'].includes(r.status),
+      );
+  });
+
+  constructor() {
+    effect(() => {
+      const { type, id } = this.routeParams();
+      if (!type || !id) return;
+      void this.loadTitle(type, id);
+    });
+  }
+
+  protected episodeKey(season: number, episode: number): string {
+    return `${season}:${episode}`;
+  }
+
+  protected formatEp(season: number, episode: number): string {
+    return formatEpisodeCode(season, episode);
+  }
+
+  protected formatReleaseDate(released: string): string {
+    const parsed = Date.parse(released);
+    if (!Number.isFinite(parsed)) return released.slice(0, 10);
+    return new Date(parsed).toISOString().slice(0, 10);
+  }
+
+  protected isEpisodeInLibrary(season: number, episode: number): boolean {
+    return this.availableEpisodeSet().has(this.episodeKey(season, episode));
+  }
+
+  protected selectedCountInSeason(season: number): number {
+    let count = 0;
+    for (const item of this.selectedMap().values()) {
+      if (item.season === season) count += 1;
+    }
+    return count;
+  }
+
+  protected toggleEpisode(ep: CatalogEpisodeDTO, checked: boolean): void {
+    if (!this.auth.isAdmin() && this.isEpisodeInLibrary(ep.season, ep.episode)) {
+      return;
+    }
+    const key = this.episodeKey(ep.season, ep.episode);
+    this.selectedMap.update((prev) => {
+      const next = new Map(prev);
+      if (checked) {
+        next.set(key, {
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+        });
+      } else {
+        next.delete(key);
+      }
+      return next;
+    });
+  }
+
+  protected selectCurrentSeason(): void {
+    const episodes = this.currentSeasonEpisodes();
+    const isAdmin = this.auth.isAdmin();
+
+    this.selectedMap.update((prev) => {
+      const next = new Map(prev);
+      for (const ep of episodes) {
+        // Normal users automatically skip episodes already available in Jellyfin (D08)
+        if (!isAdmin && this.isEpisodeInLibrary(ep.season, ep.episode)) {
+          continue;
+        }
+        next.set(this.episodeKey(ep.season, ep.episode), {
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+        });
+      }
+      return next;
+    });
+  }
+
+  protected clearSelection(): void {
+    this.selectedMap.set(new Map());
+  }
+
+  protected openUserRequestDialog(): void {
+    this.requestDialogOpen.set(true);
+  }
+
+  protected onRequestSubmitted(): void {
+    this.clearSelection();
+  }
+
+  protected openAdminMoviePicker(): void {
+    const title = this.meta();
+    if (!title) return;
+    this.sourcePickerContext.set({
+      mediaType: 'movie',
+      imdbId: title.imdbId,
+      title: title.title,
+      year: title.year,
+      posterUrl: title.posterUrl,
+      episodes: [],
+      requestId: null,
+    });
+  }
+
+  protected openAdminEpisodePicker(ep: CatalogEpisodeDTO): void {
+    const title = this.meta();
+    if (!title) return;
+    this.sourcePickerContext.set({
+      mediaType: 'series',
+      imdbId: title.imdbId,
+      title: title.title,
+      year: title.year,
+      posterUrl: title.posterUrl,
+      episodes: [
+        {
+          season: ep.season,
+          episode: ep.episode,
+          episodeTitle: ep.title,
+        },
+      ],
+      requestId: null,
+    });
+  }
+
+  protected openAdminBatchPicker(): void {
+    const title = this.meta();
+    const selected = this.selectedEpisodesList();
+    if (!title || selected.length === 0) return;
+    this.sourcePickerContext.set({
+      mediaType: 'series',
+      imdbId: title.imdbId,
+      title: title.title,
+      year: title.year,
+      posterUrl: title.posterUrl,
+      episodes: selected,
+      requestId: null,
+    });
+  }
+
+  protected onDownloadCompleted(): void {
+    this.clearSelection();
+  }
+
+  private async loadTitle(type: string, id: string): Promise<void> {
+    const seq = ++this.loadSeq;
+    this.loading.set(true);
+    this.errorMessage.set(null);
+    this.meta.set(null);
+    this.availability.set(null);
+    this.posterBroken.set(false);
+    this.backdropBroken.set(false);
+    this.selectedMap.set(new Map());
+    this.sourcePickerContext.set(null);
+    this.requestDialogOpen.set(false);
+
+    try {
+      const [metaRes, availRes] = await Promise.all([
+        this.api.get<CatalogMetaResponse>(
+          `/api/catalog/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}`,
+        ),
+        this.api
+          .get<LibraryAvailabilityResult>(`/api/library/availability/${encodeURIComponent(id)}`)
+          .catch(() => null),
+      ]);
+
+      if (seq !== this.loadSeq) return;
+      this.meta.set(metaRes.meta);
+      this.availability.set(availRes);
+
+      const firstSeason = this.seasons()[0]?.season ?? 1;
+      this.activeSeasonNumber.set(firstSeason);
+    } catch (err) {
+      if (seq !== this.loadSeq) return;
+      this.errorMessage.set(
+        err instanceof ApiError ? err.message : 'Could not load metadata for this title.',
+      );
+    } finally {
+      if (seq === this.loadSeq) {
+        this.loading.set(false);
+      }
+    }
+  }
+}

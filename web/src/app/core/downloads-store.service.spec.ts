@@ -1,0 +1,312 @@
+import '@angular/compiler';
+import { EnvironmentInjector, createEnvironmentInjector } from '@angular/core';
+import { describe, expect, it } from 'bun:test';
+import { ApiService } from './api.service';
+import {
+  DownloadsStoreService,
+  EVENT_SOURCE_FACTORY,
+  type EventSourceLike,
+} from './downloads-store.service';
+import type { DownloadDTO, RequestDTO } from './models';
+import { QueueStateService } from './queue-state.service';
+
+class MockEventSource implements EventSourceLike {
+  readyState = 0;
+  closed = false;
+  onopen: ((event: Event) => unknown) | null = null;
+  onerror: ((event: Event) => unknown) | null = null;
+  private readonly listeners = new Map<string, Set<(event: MessageEvent) => void>>();
+
+  constructor(readonly url: string) {}
+
+  addEventListener(type: string, listener: (event: MessageEvent) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: MessageEvent) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 2;
+  }
+
+  emitOpen(): void {
+    this.readyState = 1;
+    this.onopen?.(new Event('open'));
+  }
+
+  emitError(readyState = 0): void {
+    this.readyState = readyState;
+    this.onerror?.(new Event('error'));
+  }
+
+  emitEvent(type: string, payload: unknown): void {
+    const evt = new MessageEvent(type, { data: JSON.stringify(payload) });
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn(evt);
+    }
+  }
+}
+
+function makeDownload(overrides: Partial<DownloadDTO> = {}): DownloadDTO {
+  return {
+    id: 1,
+    requestId: null,
+    requestItemId: null,
+    mediaType: 'series',
+    imdbId: 'tt11280740',
+    title: 'Severance',
+    seasonKey: 1,
+    episodeKey: 1,
+    status: 'downloading',
+    aria2Gid: 'gid-1',
+    sourceUrlRedacted: 'https://cdn.example/[REDACTED]',
+    sourceFingerprint: null,
+    destinationRoot: '/media/tv',
+    destinationPath: '/media/tv/Severance (2022)/Season 01/Severance - S01E01.mkv',
+    stagingDir: '/media/tv/.incomplete/1',
+    collisionPolicy: 'error',
+    jellyfinNaming: true,
+    expectedBytes: 1_000_000_000,
+    downloadedBytes: 250_000_000,
+    totalBytes: 1_000_000_000,
+    speedBytes: 10 * 1024 * 1024,
+    etaSeconds: 75,
+    errorMessage: null,
+    createdBy: 1,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function makeRequest(overrides: Partial<RequestDTO> = {}): RequestDTO {
+  return {
+    id: 10,
+    userId: 2,
+    username: 'alex',
+    mediaType: 'movie',
+    imdbId: 'tt15239678',
+    title: 'Dune: Part Two',
+    year: '2024',
+    posterUrl: null,
+    note: null,
+    status: 'pending',
+    fulfillmentMode: null,
+    fulfillmentNote: null,
+    declineReason: null,
+    version: 1,
+    counts: {
+      total: 1,
+      available: 0,
+      downloading: 0,
+      pending: 1,
+      failed: 0,
+      declined: 0,
+      cancelled: 0,
+    },
+    progress: 0,
+    items: [],
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+function createHarness(options: {
+  downloadsResponses?: DownloadDTO[][];
+  requestsResponses?: RequestDTO[][];
+}) {
+  const createdSources: MockEventSource[] = [];
+  const getCalls: string[] = [];
+  let dlCallIdx = 0;
+  let reqCallIdx = 0;
+
+  const mockApi: Partial<ApiService> = {
+    async get<T>(path: string): Promise<T> {
+      getCalls.push(path);
+      if (path === '/api/downloads') {
+        const list =
+          options.downloadsResponses?.[Math.min(dlCallIdx, (options.downloadsResponses?.length ?? 1) - 1)] ??
+          [];
+        dlCallIdx += 1;
+        return { downloads: list } as T;
+      }
+      if (path === '/api/requests') {
+        const list =
+          options.requestsResponses?.[Math.min(reqCallIdx, (options.requestsResponses?.length ?? 1) - 1)] ??
+          [];
+        reqCallIdx += 1;
+        return { requests: list } as T;
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    },
+  };
+
+  const injector = createEnvironmentInjector(
+    [
+      QueueStateService,
+      DownloadsStoreService,
+      { provide: ApiService, useValue: mockApi },
+      {
+        provide: EVENT_SOURCE_FACTORY,
+        useValue: (url: string) => {
+          const es = new MockEventSource(url);
+          createdSources.push(es);
+          return es;
+        },
+      },
+    ],
+    null as unknown as EnvironmentInjector,
+  );
+
+  return {
+    store: injector.get(DownloadsStoreService),
+    queueState: injector.get(QueueStateService),
+    createdSources,
+    getCalls,
+  };
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe('DownloadsStoreService', () => {
+  it('connects Admins to /api/downloads/events, fetches both snapshots, and syncs QueueStateService', async () => {
+    const activeDl = makeDownload({ id: 1, status: 'downloading', downloadedBytes: 500_000_000, totalBytes: 1_000_000_000 });
+    const completedDl = makeDownload({ id: 2, status: 'completed', downloadedBytes: 1_000_000_000, totalBytes: 1_000_000_000 });
+    const req = makeRequest({ id: 10 });
+
+    const { store, queueState, createdSources, getCalls } = createHarness({
+      downloadsResponses: [[activeDl, completedDl]],
+      requestsResponses: [[req]],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+
+    expect(createdSources.length).toBe(1);
+    expect(createdSources[0].url).toBe('/api/downloads/events');
+    expect(getCalls).toEqual(['/api/downloads', '/api/requests']);
+    expect(store.activeDownloads().length).toBe(1);
+    expect(store.historyDownloads().length).toBe(1);
+    expect(store.requests().length).toBe(1);
+
+    createdSources[0].emitOpen();
+    expect(store.connected()).toBe(true);
+    expect(queueState.isLive()).toBe(true);
+    expect(queueState.activeCount()).toBe(1);
+    expect(queueState.items()[0]).toEqual({
+      id: 1,
+      title: 'Severance',
+      subtitle: 'S01E01',
+      status: 'downloading',
+      progressPercent: 50,
+      speedLabel: '10.0 MB/s',
+    });
+
+    // Live download.progress updates store and QueueStateService immediately
+    createdSources[0].emitEvent('download.progress', {
+      downloadId: 1,
+      downloadedBytes: 800_000_000,
+      totalBytes: 1_000_000_000,
+      speedBytes: 20 * 1024 * 1024,
+      etaSeconds: 10,
+    });
+    expect(queueState.items()[0].progressPercent).toBe(80);
+    expect(queueState.items()[0].speedLabel).toBe('20.0 MB/s');
+
+    store.disconnect(true);
+  });
+
+  it('connects Normal Users strictly to /api/requests/events and never fetches /api/downloads', async () => {
+    const req = makeRequest({ id: 42 });
+    const { store, queueState, createdSources, getCalls } = createHarness({
+      requestsResponses: [[req]],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+
+    expect(createdSources.length).toBe(1);
+    expect(createdSources[0].url).toBe('/api/requests/events');
+    expect(getCalls).toEqual(['/api/requests']);
+    expect(store.downloads()).toEqual([]);
+    expect(store.requests().length).toBe(1);
+    expect(queueState.activeCount()).toBe(0);
+    expect(queueState.isLive()).toBe(false);
+
+    store.disconnect(true);
+  });
+
+  it('refetches fresh REST snapshots automatically upon SSE reconnect after a drop', async () => {
+    const firstDl = makeDownload({ id: 1, status: 'downloading', downloadedBytes: 100_000_000, totalBytes: 1_000_000_000 });
+    const secondDl = makeDownload({ id: 1, status: 'completed', downloadedBytes: 1_000_000_000, totalBytes: 1_000_000_000 });
+
+    const { store, queueState, createdSources, getCalls } = createHarness({
+      downloadsResponses: [[firstDl], [secondDl]],
+      requestsResponses: [[makeRequest({ status: 'downloading' })], [makeRequest({ status: 'available' })]],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+
+    const es = createdSources[0];
+    es.emitOpen();
+    expect(getCalls.length).toBe(2); // initial /api/downloads + /api/requests
+    expect(queueState.activeCount()).toBe(1);
+
+    // Simulate network drop -> reconnecting
+    es.emitError(0);
+    expect(store.connected()).toBe(false);
+    expect(store.reconnecting()).toBe(true);
+    expect(queueState.isLive()).toBe(false);
+
+    // Simulate SSE reconnect -> must refetch fresh REST snapshots so UI never drifts
+    es.emitOpen();
+    await flushMicrotasks();
+
+    expect(store.connected()).toBe(true);
+    expect(store.reconnecting()).toBe(false);
+    expect(getCalls.length).toBe(4);
+    expect(store.activeDownloads().length).toBe(0);
+    expect(store.historyDownloads().length).toBe(1);
+    expect(store.requests()[0].status).toBe('available');
+    expect(queueState.activeCount()).toBe(0);
+
+    store.disconnect(true);
+  });
+
+  it('closes EventSource and resets store & QueueStateService cleanly on logout', async () => {
+    const { store, queueState, createdSources } = createHarness({
+      downloadsResponses: [[makeDownload()]],
+      requestsResponses: [[makeRequest()]],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+    createdSources[0].emitOpen();
+    expect(queueState.activeCount()).toBe(1);
+
+    // Simulate logout -> user becomes null
+    store.syncForUser(null);
+
+    expect(createdSources[0].closed).toBe(true);
+    expect(store.connected()).toBe(false);
+    expect(store.downloads()).toEqual([]);
+    expect(store.requests()).toEqual([]);
+    expect(queueState.activeCount()).toBe(0);
+    expect(queueState.items()).toEqual([]);
+    expect(queueState.isLive()).toBe(false);
+  });
+});
