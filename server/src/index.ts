@@ -6,7 +6,6 @@ import {
   AuthRateLimiter,
   cleanupExpiredSessions,
   createCsrfGuard,
-  createRequireAuth,
   seedAdminFromConfigSync,
 } from './auth';
 import { loadConfig, type AppConfig } from './config';
@@ -22,6 +21,7 @@ import { createDownloadsRouter } from './routes/downloads';
 import { createFilesRouter } from './routes/files';
 import { createJellyfinTestRouter, createLibraryRouter } from './routes/jellyfin';
 import { createOutboxRouter } from './routes/outbox';
+import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets } from './routes/settings';
 import { createUsersRouter } from './routes/users';
 import { redactSecrets } from './security/redact';
@@ -34,6 +34,7 @@ import {
 import { CinemetaService, type FetchLike } from './services/cinemeta';
 import { DownloadManager } from './services/downloader';
 import type { JellyfinAvailabilityCache } from './services/jellyfin';
+import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
 export interface ReadinessCheckResult {
   ok: boolean;
@@ -51,6 +52,7 @@ export interface AppRuntimeContext {
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
   downloadManager: DownloadManager;
+  requestsService: RequestsService;
   sseBroker: SseBroker;
 }
 
@@ -71,6 +73,7 @@ export interface CreateAppOptions {
   aiostreamsService?: AioStreamsService;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
+  requestsService?: RequestsService;
   sseBroker?: SseBroker;
   sseOptions?: {
     heartbeatIntervalMs?: number;
@@ -212,6 +215,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     });
 
   seedAdminFromConfigSync(db, config);
+  reconcileRequestsOnStartup(db);
 
   const getSecrets = () => getKnownSecrets(db, config);
   const eventBus = options.eventBus ?? new DomainEventBus({ getSecrets });
@@ -243,6 +247,18 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       jellyfinDebounceMs: options.jellyfinDebounceMs,
     });
 
+  const requestsService =
+    options.requestsService ??
+    new RequestsService({
+      db,
+      config,
+      downloadManager,
+      eventBus,
+      jellyfinFetch: options.jellyfinFetch,
+      jellyfinAvailabilityCache: options.jellyfinAvailabilityCache,
+      jellyfinDebounceMs: options.jellyfinDebounceMs,
+    });
+
   const sseBroker =
     options.sseBroker ??
     new SseBroker({
@@ -269,6 +285,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     cinemetaService,
     aiostreamsService,
     downloadManager,
+    requestsService,
     sseBroker,
   };
 
@@ -354,7 +371,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   );
   app.route('/api/files', createFilesRouter({ db, config }));
   app.route('/api/downloads', createDownloadsRouter({ db, downloadManager, sseBroker }));
-  app.get('/api/requests/events', createRequireAuth(db), (c) => sseBroker.createRequestsStream(c));
+  app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
   app.route('/api/outbox', createOutboxRouter({ db }));
   app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));
   app.route('/api', createAioStreamsRouter({ db, config, aiostreamsService }));

@@ -1,0 +1,449 @@
+import type { Database } from 'bun:sqlite';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import {
+  createRequireAdmin,
+  createRequireAuth,
+  type AuthVariables,
+} from '../auth';
+import type { RequestStatus } from '../db';
+import type { SseBroker } from '../listeners/sse';
+import { RequestError, type RequestsService } from '../services/requests';
+
+export interface RequestsRouterDeps {
+  db: Database;
+  requestsService: RequestsService;
+  sseBroker: SseBroker;
+}
+
+const VALID_REQUEST_STATUSES = new Set<RequestStatus>([
+  'pending',
+  'downloading',
+  'available',
+  'partial',
+  'failed',
+  'declined',
+  'cancelled',
+]);
+
+const IMDB_ID_PATTERN = /^tt\d+$/i;
+
+const httpUrlOrEmptySchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(
+    (value) => {
+      if (value.length === 0) return true;
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'posterUrl must be a valid http:// or https:// URL' },
+  );
+
+const episodeInputSchema = z
+  .object({
+    season: z.number().int().min(0).max(9999),
+    episode: z.number().int().min(0).max(9999),
+    title: z.string().max(512).nullable().optional(),
+    episodeTitle: z.string().max(512).nullable().optional(),
+  })
+  .strict();
+
+const createRequestSchema = z
+  .object({
+    mediaType: z.enum(['movie', 'series']),
+    imdbId: z
+      .string()
+      .trim()
+      .regex(IMDB_ID_PATTERN, 'Invalid IMDb ID format (expected tt followed by digits)'),
+    title: z.string().trim().min(1, 'title is required').max(512),
+    year: z.union([z.string().max(16), z.number().int().min(1800).max(3000)]).nullable().optional(),
+    posterUrl: httpUrlOrEmptySchema.nullable().optional(),
+    note: z.string().max(1000).nullable().optional(),
+    episodes: z.array(episodeInputSchema).min(1).max(500).optional(),
+    items: z.array(episodeInputSchema).min(1).max(500).optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.episodes && data.items) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide either episodes or items, not both',
+      });
+    }
+    if (data.mediaType === 'series' && !data.episodes && !data.items) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'episodes is required for series requests',
+      });
+    }
+  });
+
+const streamInputSchema = z
+  .object({
+    url: z.string().trim().min(1, 'stream.url is required').max(4096),
+    headers: z.record(z.string(), z.string()).nullable().optional(),
+    sourceName: z.string().max(1024).nullable().optional(),
+    expectedBytes: z.number().int().positive().nullable().optional(),
+    fingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
+    originalFilename: z.string().max(1024).nullable().optional(),
+    extension: z.string().max(16).nullable().optional(),
+  })
+  .strict();
+
+const destinationInputSchema = z
+  .object({
+    dir: z.string().trim().min(1, 'destination.dir is required').max(1024),
+    useJellyfinNaming: z.boolean().optional(),
+    collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
+  })
+  .strict();
+
+const dispositionSchema = z
+  .object({
+    requestItemId: z.number().int().positive(),
+    action: z.enum(['download', 'external', 'decline', 'pending']),
+    stream: streamInputSchema.optional(),
+    destination: destinationInputSchema.optional(),
+    note: z.string().max(1000).nullable().optional(),
+    reason: z.string().max(1000).nullable().optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.action === 'download') {
+      if (!data.stream) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'stream is required for download disposition',
+        });
+      }
+      if (!data.destination) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'destination is required for download disposition',
+        });
+      }
+    }
+    if (data.action === 'decline' && (!data.reason || data.reason.trim().length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'reason is required for decline disposition',
+      });
+    }
+  });
+
+const fulfillRequestSchema = z
+  .object({
+    expectedVersion: z.number().int().positive().optional(),
+    triggerJellyfinRefresh: z.boolean().optional(),
+    dispositions: z.array(dispositionSchema).min(1, 'At least one disposition is required').max(500),
+  })
+  .strict();
+
+const fulfillExternalSchema = z
+  .object({
+    expectedVersion: z.number().int().positive().optional(),
+    requestItemIds: z.array(z.number().int().positive()).max(500).optional(),
+    note: z.string().max(1000).nullable().optional(),
+    triggerJellyfinRefresh: z.boolean().optional(),
+  })
+  .strict();
+
+const declineRequestSchema = z
+  .object({
+    expectedVersion: z.number().int().positive().optional(),
+    requestItemIds: z.array(z.number().int().positive()).max(500).optional(),
+    reason: z.string().trim().min(1, 'reason is required').max(1000),
+  })
+  .strict();
+
+const reopenRequestSchema = z
+  .object({
+    expectedVersion: z.number().int().positive().optional(),
+    requestItemIds: z.array(z.number().int().positive()).max(500).optional(),
+  })
+  .strict();
+
+function parseRequestId(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function handleRequestError(
+  err: unknown,
+): { status: 400 | 403 | 404 | 409 | 502; body: Record<string, unknown> } | null {
+  if (err instanceof RequestError) {
+    return {
+      status: err.statusCode,
+      body: {
+        error: err.message,
+        code: err.code,
+        ...(err.details ?? {}),
+      },
+    };
+  }
+  return null;
+}
+
+async function parseOptionalJsonBody(c: {
+  req: { header: (name: string) => string | undefined; json: () => Promise<unknown> };
+}): Promise<{ ok: true; body: unknown } | { ok: false }> {
+  const contentLength = c.req.header('content-length');
+  const contentType = c.req.header('content-type') ?? '';
+  if (contentType.includes('application/json') || (contentLength && Number(contentLength) > 0)) {
+    try {
+      const body = await c.req.json();
+      return { ok: true, body };
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: true, body: {} };
+}
+
+export function createRequestsRouter(
+  deps: RequestsRouterDeps,
+): Hono<{ Variables: AuthVariables }> {
+  const { db, requestsService, sseBroker } = deps;
+  const router = new Hono<{ Variables: AuthVariables }>();
+  const requireAuth = createRequireAuth(db);
+  const requireAdmin = createRequireAdmin();
+
+  router.use('*', requireAuth);
+
+  // Register SSE stream BEFORE /:id so /api/requests/events never collides with numeric lookup
+  router.get('/events', (c) => sseBroker.createRequestsStream(c));
+
+  router.post('/', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = createRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid request payload' },
+        400,
+      );
+    }
+
+    const user = c.get('user');
+    const idempotencyKey = c.req.header('idempotency-key');
+
+    try {
+      const result = await requestsService.createRequest(user, parsed.data, idempotencyKey);
+      return c.json(result.body, result.statusCode);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.get('/', (c) => {
+    const rawStatus = c.req.query('status');
+    const rawLimit = c.req.query('limit');
+    let statuses: RequestStatus[] | undefined;
+
+    if (rawStatus && rawStatus.trim().length > 0) {
+      const requested = rawStatus
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length > 0);
+      for (const s of requested) {
+        if (!VALID_REQUEST_STATUSES.has(s as RequestStatus)) {
+          return c.json({ error: `Invalid request status "${s}"` }, 400);
+        }
+      }
+      statuses = requested as RequestStatus[];
+    }
+
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit.trim().length > 0) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+        return c.json({ error: 'limit must be an integer between 1 and 500' }, 400);
+      }
+      limit = parsed;
+    }
+
+    const user = c.get('user');
+    const requests = requestsService.listRequests(user, { statuses, limit });
+    return c.json({ requests }, 200);
+  });
+
+  router.get('/:id', (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    try {
+      const request = requestsService.getRequest(c.get('user'), id);
+      return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/fulfill', requireAdmin, async (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = fulfillRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid fulfillment payload' },
+        400,
+      );
+    }
+
+    const admin = c.get('user');
+    const idempotencyKey = c.req.header('idempotency-key');
+
+    try {
+      const result = await requestsService.fulfillRequestAtomic(
+        admin,
+        id,
+        parsed.data,
+        idempotencyKey,
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/fulfill-external', requireAdmin, async (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    const parsedJson = await parseOptionalJsonBody(c);
+    if (!parsedJson.ok) {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = fulfillExternalSchema.safeParse(parsedJson.body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid external fulfillment payload' },
+        400,
+      );
+    }
+
+    const admin = c.get('user');
+    const idempotencyKey = c.req.header('idempotency-key');
+
+    try {
+      const request = await requestsService.fulfillExternal(
+        admin,
+        id,
+        parsed.data,
+        idempotencyKey,
+      );
+      return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/decline', requireAdmin, async (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = declineRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid decline payload' },
+        400,
+      );
+    }
+
+    const admin = c.get('user');
+    const idempotencyKey = c.req.header('idempotency-key');
+
+    try {
+      const request = await requestsService.declineRequest(
+        admin,
+        id,
+        parsed.data,
+        idempotencyKey,
+      );
+      return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/reopen', requireAdmin, async (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    const parsedJson = await parseOptionalJsonBody(c);
+    if (!parsedJson.ok) {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = reopenRequestSchema.safeParse(parsedJson.body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid reopen payload' },
+        400,
+      );
+    }
+
+    try {
+      const request = requestsService.reopenRequestItems(c.get('user'), id, parsed.data);
+      return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.delete('/:id', async (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    try {
+      const request = await requestsService.cancelRequest(c.get('user'), id);
+      return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  return router;
+}
