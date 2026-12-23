@@ -202,6 +202,10 @@ export function createApp(options: CreateAppOptions = {}): Hono {
         return c.json({ error: 'Forbidden' }, 403);
       }
 
+      if (decodedPathname === '/api' || decodedPathname.startsWith('/api/')) {
+        return c.json({ error: 'Not found' }, 404);
+      }
+
       const relativePath = decodedPathname.replace(/^\/+/, '');
       const candidatePath = path.resolve(staticRoot, relativePath);
       if (!isWithinRoot(candidatePath, staticRoot)) {

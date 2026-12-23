@@ -13,7 +13,7 @@ export class HlmTableContainer {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <table> element.
+ * Directive to apply table styling to a <table> element.
  */
 @Directive({
   selector: 'table[hlmTable]',
@@ -27,7 +27,7 @@ export class HlmTable {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <thead> element
+ * Directive to apply table styling to a <thead> element
  * within an HlmTable context.
  */
 @Directive({
@@ -42,7 +42,7 @@ export class HlmTHead {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <tbody> element
+ * Directive to apply table styling to a <tbody> element
  * within an HlmTable context.
  */
 @Directive({
@@ -57,7 +57,7 @@ export class HlmTBody {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <tfoot> element
+ * Directive to apply table styling to a <tfoot> element
  * within an HlmTable context.
  */
 @Directive({
@@ -72,7 +72,7 @@ export class HlmTFoot {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <tr> element
+ * Directive to apply table styling to a <tr> element
  * within an HlmTable context.
  */
 @Directive({
@@ -90,7 +90,7 @@ export class HlmTr {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <th> element
+ * Directive to apply table styling to a <th> element
  * within an HlmTable context.
  */
 @Directive({
@@ -108,7 +108,7 @@ export class HlmTh {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <td> element
+ * Directive to apply table styling to a <td> element
  * within an HlmTable context.
  */
 @Directive({
@@ -123,7 +123,7 @@ export class HlmTd {
 }
 
 /**
- * Directive to apply Shadcn-like styling to a <caption> element
+ * Directive to apply table styling to a <caption> element
  * within an HlmTable context.
  */
 @Directive({

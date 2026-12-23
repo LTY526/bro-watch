@@ -180,7 +180,12 @@ describe('createApp API & static SPA serving', () => {
       config: loadConfig({ STATIC_DIR: staticDir }),
     });
 
-    for (const target of ['/api/does-not-exist', '/api/v1/unknown', '/api']) {
+    for (const target of [
+      '/api/does-not-exist',
+      '/api/v1/unknown',
+      '/api',
+      '/api%2fdoes-not-exist',
+    ]) {
       const res = await app.request(target);
       expect(res.status).toBe(404);
       expect(res.headers.get('content-type')).toContain('application/json');
@@ -239,6 +244,7 @@ describe('createApp API & static SPA serving', () => {
 
     const attackUrls = [
       'http://localhost/%2e%2e/secret.txt',
+      'http://localhost/%2e%2e%2fsecret.txt',
       'http://localhost/assets/%2e%2e/%2e%2e/secret.txt',
       'http://localhost/%2e%2e%5csecret.txt',
       'http://localhost/assets/escape.txt',
@@ -253,5 +259,11 @@ describe('createApp API & static SPA serving', () => {
       expect(body).not.toContain('TOP_SECRET_VALUE');
       expect(body).not.toContain('<app-root>');
     }
+
+    const encodedTraversalRes = await app.request('http://localhost/%2e%2e%2fsecret.txt');
+    expect(encodedTraversalRes.status).toBe(403);
+
+    const backslashTraversalRes = await app.request('http://localhost/%2e%2e%5csecret.txt');
+    expect(backslashTraversalRes.status).toBe(400);
   });
 });
