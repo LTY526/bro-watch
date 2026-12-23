@@ -356,6 +356,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     db,
     eventBus,
     outboxWorker,
+    availabilityCache: jellyfinAvailabilityCache,
     fetchFn: options.jellyfinFetch,
     debounceMs: options.jellyfinDebounceMs,
   });

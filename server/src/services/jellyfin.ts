@@ -80,24 +80,44 @@ export interface JellyfinFetchOptions {
 export interface JellyfinAvailabilityOptions extends JellyfinFetchOptions {
   cache?: JellyfinAvailabilityCache;
   ttlMs?: number;
+  indexTtlMs?: number;
+  episodeTtlMs?: number;
 }
 
-export interface CachedAvailabilityValue {
+export interface JellyfinIndexEntry {
   movieAvailable: boolean;
-  episodes: AvailableEpisode[];
-  suppressLocalMovie?: boolean;
-  suppressAllLocalEpisodes?: boolean;
-  suppressedEpisodeKeys?: string[];
-  checkedUnscoped?: boolean;
-}
-
-interface CachedJellyfinAvailability {
-  movieAvailable: boolean;
-  episodes: AvailableEpisode[];
+  seriesIds: string[];
   suppressLocalMovie: boolean;
   suppressAllLocalEpisodes: boolean;
+}
+
+export interface JellyfinLibraryIndex {
+  byImdbId: Map<string, JellyfinIndexEntry>;
+}
+
+export interface JellyfinUnscopedPresence {
+  movieImdbIds: Set<string>;
+  seriesImdbIds: Set<string>;
+}
+
+export interface CachedSeriesEpisodesValue {
+  episodes: AvailableEpisode[];
   suppressedEpisodeKeys: string[];
-  checkedUnscoped: boolean;
+}
+
+interface CachedLibraryIndexEntry {
+  index: JellyfinLibraryIndex;
+  expiresAt: number;
+}
+
+interface CachedUnscopedPresenceEntry {
+  presence: JellyfinUnscopedPresence;
+  expiresAt: number;
+}
+
+interface CachedSeriesEpisodesEntry {
+  episodes: AvailableEpisode[];
+  suppressedEpisodeKeys: string[];
   expiresAt: number;
 }
 
@@ -107,59 +127,205 @@ interface CachedVirtualFolders {
 }
 
 export class JellyfinAvailabilityCache {
-  private readonly ttlMs: number;
+  private readonly indexTtlMs: number;
+  private readonly episodeTtlMs: number;
   private readonly maxEntries: number;
   private readonly now: () => number;
-  private readonly entries = new Map<string, CachedJellyfinAvailability>();
+  private generation = 0;
+
+  private readonly libraryIndexes = new Map<string, CachedLibraryIndexEntry>();
+  private readonly unscopedPresences = new Map<string, CachedUnscopedPresenceEntry>();
+  private readonly seriesEpisodes = new Map<string, CachedSeriesEpisodesEntry>();
   private readonly virtualFolders = new Map<string, CachedVirtualFolders>();
 
-  constructor(options?: { ttlMs?: number; maxEntries?: number; now?: () => number }) {
-    this.ttlMs = options?.ttlMs ?? 60_000;
+  private readonly inFlightIndexes = new Map<string, Promise<JellyfinLibraryIndex>>();
+  private readonly inFlightUnscoped = new Map<string, Promise<JellyfinUnscopedPresence>>();
+  private readonly inFlightEpisodes = new Map<string, Promise<CachedSeriesEpisodesValue>>();
+
+  constructor(options?: {
+    ttlMs?: number;
+    indexTtlMs?: number;
+    episodeTtlMs?: number;
+    maxEntries?: number;
+    now?: () => number;
+  }) {
+    this.indexTtlMs = options?.indexTtlMs ?? options?.ttlMs ?? 120_000;
+    this.episodeTtlMs = options?.episodeTtlMs ?? options?.ttlMs ?? 60_000;
     this.maxEntries = options?.maxEntries ?? 500;
     this.now = options?.now ?? (() => Date.now());
   }
 
-  get(key: string): CachedAvailabilityValue | null {
-    const entry = this.entries.get(key);
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  getLibraryIndex(key: string): JellyfinLibraryIndex | null {
+    const entry = this.libraryIndexes.get(key);
     if (!entry) return null;
     if (entry.expiresAt <= this.now()) {
-      this.entries.delete(key);
+      this.libraryIndexes.delete(key);
+      return null;
+    }
+    return entry.index;
+  }
+
+  setLibraryIndex(
+    key: string,
+    index: JellyfinLibraryIndex,
+    ttlMs: number = this.indexTtlMs,
+    expectedGeneration?: number,
+  ): void {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      return;
+    }
+    const current = this.now();
+    this.enforceBounds(this.libraryIndexes, key, current);
+    this.libraryIndexes.set(key, {
+      index,
+      expiresAt: current + Math.max(0, ttlMs),
+    });
+  }
+
+  async getOrLoadLibraryIndex(
+    key: string,
+    loader: () => Promise<JellyfinLibraryIndex>,
+    ttlMs: number = this.indexTtlMs,
+  ): Promise<JellyfinLibraryIndex> {
+    const cached = this.getLibraryIndex(key);
+    if (cached) return cached;
+
+    const existing = this.inFlightIndexes.get(key);
+    if (existing) return existing;
+
+    const gen = this.generation;
+    const promise = loader()
+      .then((index) => {
+        this.setLibraryIndex(key, index, ttlMs, gen);
+        return index;
+      })
+      .finally(() => {
+        if (this.inFlightIndexes.get(key) === promise) {
+          this.inFlightIndexes.delete(key);
+        }
+      });
+
+    this.inFlightIndexes.set(key, promise);
+    return promise;
+  }
+
+  getUnscopedPresence(key: string): JellyfinUnscopedPresence | null {
+    const entry = this.unscopedPresences.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.unscopedPresences.delete(key);
+      return null;
+    }
+    return entry.presence;
+  }
+
+  setUnscopedPresence(
+    key: string,
+    presence: JellyfinUnscopedPresence,
+    ttlMs: number = this.indexTtlMs,
+    expectedGeneration?: number,
+  ): void {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      return;
+    }
+    const current = this.now();
+    this.enforceBounds(this.unscopedPresences, key, current);
+    this.unscopedPresences.set(key, {
+      presence,
+      expiresAt: current + Math.max(0, ttlMs),
+    });
+  }
+
+  async getOrLoadUnscopedPresence(
+    key: string,
+    loader: () => Promise<JellyfinUnscopedPresence>,
+    ttlMs: number = this.indexTtlMs,
+  ): Promise<JellyfinUnscopedPresence> {
+    const cached = this.getUnscopedPresence(key);
+    if (cached) return cached;
+
+    const existing = this.inFlightUnscoped.get(key);
+    if (existing) return existing;
+
+    const gen = this.generation;
+    const promise = loader()
+      .then((presence) => {
+        this.setUnscopedPresence(key, presence, ttlMs, gen);
+        return presence;
+      })
+      .finally(() => {
+        if (this.inFlightUnscoped.get(key) === promise) {
+          this.inFlightUnscoped.delete(key);
+        }
+      });
+
+    this.inFlightUnscoped.set(key, promise);
+    return promise;
+  }
+
+  getSeriesEpisodes(key: string): CachedSeriesEpisodesValue | null {
+    const entry = this.seriesEpisodes.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= this.now()) {
+      this.seriesEpisodes.delete(key);
       return null;
     }
     return {
-      movieAvailable: entry.movieAvailable,
       episodes: entry.episodes.map((e) => ({ ...e })),
-      suppressLocalMovie: entry.suppressLocalMovie,
-      suppressAllLocalEpisodes: entry.suppressAllLocalEpisodes,
       suppressedEpisodeKeys: [...entry.suppressedEpisodeKeys],
-      checkedUnscoped: entry.checkedUnscoped,
     };
   }
 
-  set(
+  setSeriesEpisodes(
     key: string,
-    value: CachedAvailabilityValue,
-    ttlMs: number = this.ttlMs,
+    value: CachedSeriesEpisodesValue,
+    ttlMs: number = this.episodeTtlMs,
+    expectedGeneration?: number,
   ): void {
-    const current = this.now();
-    if (this.entries.size >= this.maxEntries && !this.entries.has(key)) {
-      this.prune(current);
-      if (this.entries.size >= this.maxEntries) {
-        const oldestKey = this.entries.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.entries.delete(oldestKey);
-        }
-      }
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      return;
     }
-    this.entries.set(key, {
-      movieAvailable: value.movieAvailable,
+    const current = this.now();
+    this.enforceBounds(this.seriesEpisodes, key, current);
+    this.seriesEpisodes.set(key, {
       episodes: value.episodes.map((e) => ({ ...e })),
-      suppressLocalMovie: Boolean(value.suppressLocalMovie),
-      suppressAllLocalEpisodes: Boolean(value.suppressAllLocalEpisodes),
-      suppressedEpisodeKeys: value.suppressedEpisodeKeys ? [...value.suppressedEpisodeKeys] : [],
-      checkedUnscoped: Boolean(value.checkedUnscoped),
+      suppressedEpisodeKeys: [...value.suppressedEpisodeKeys],
       expiresAt: current + Math.max(0, ttlMs),
     });
+  }
+
+  async getOrLoadSeriesEpisodes(
+    key: string,
+    loader: () => Promise<CachedSeriesEpisodesValue>,
+    ttlMs: number = this.episodeTtlMs,
+  ): Promise<CachedSeriesEpisodesValue> {
+    const cached = this.getSeriesEpisodes(key);
+    if (cached) return cached;
+
+    const existing = this.inFlightEpisodes.get(key);
+    if (existing) return existing;
+
+    const gen = this.generation;
+    const promise = loader()
+      .then((value) => {
+        this.setSeriesEpisodes(key, value, ttlMs, gen);
+        return {
+          episodes: value.episodes.map((e) => ({ ...e })),
+          suppressedEpisodeKeys: [...value.suppressedEpisodeKeys],
+        };
+      })
+      .finally(() => {
+        if (this.inFlightEpisodes.get(key) === promise) {
+          this.inFlightEpisodes.delete(key);
+        }
+      });
+
+    this.inFlightEpisodes.set(key, promise);
+    return promise;
   }
 
   getVirtualFolders(key: string): JellyfinLibraryDTO[] | null {
@@ -178,18 +344,14 @@ export class JellyfinAvailabilityCache {
   setVirtualFolders(
     key: string,
     libraries: readonly JellyfinLibraryDTO[],
-    ttlMs: number = this.ttlMs,
+    ttlMs: number = this.indexTtlMs,
+    expectedGeneration?: number,
   ): void {
-    const current = this.now();
-    if (this.virtualFolders.size >= this.maxEntries && !this.virtualFolders.has(key)) {
-      this.pruneVirtualFolders(current);
-      if (this.virtualFolders.size >= this.maxEntries) {
-        const oldestKey = this.virtualFolders.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.virtualFolders.delete(oldestKey);
-        }
-      }
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      return;
     }
+    const current = this.now();
+    this.enforceBounds(this.virtualFolders, key, current);
     this.virtualFolders.set(key, {
       libraries: libraries.map((lib) => ({
         ...lib,
@@ -200,22 +362,32 @@ export class JellyfinAvailabilityCache {
   }
 
   clear(): void {
-    this.entries.clear();
+    this.generation += 1;
+    this.libraryIndexes.clear();
+    this.unscopedPresences.clear();
+    this.seriesEpisodes.clear();
     this.virtualFolders.clear();
+    this.inFlightIndexes.clear();
+    this.inFlightUnscoped.clear();
+    this.inFlightEpisodes.clear();
   }
 
-  private prune(current: number): void {
-    for (const [k, v] of this.entries.entries()) {
-      if (v.expiresAt <= current) {
-        this.entries.delete(k);
+  private enforceBounds<T extends { expiresAt: number }>(
+    map: Map<string, T>,
+    key: string,
+    current: number,
+  ): void {
+    if (map.size >= this.maxEntries && !map.has(key)) {
+      for (const [k, v] of map.entries()) {
+        if (v.expiresAt <= current) {
+          map.delete(k);
+        }
       }
-    }
-  }
-
-  private pruneVirtualFolders(current: number): void {
-    for (const [k, v] of this.virtualFolders.entries()) {
-      if (v.expiresAt <= current) {
-        this.virtualFolders.delete(k);
+      if (map.size >= this.maxEntries) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey !== undefined) {
+          map.delete(oldestKey);
+        }
       }
     }
   }
@@ -601,11 +773,40 @@ export async function listJellyfinLibraries(
 interface JellyfinItemPayload {
   Id?: string;
   Type?: string;
+  ProviderIds?: Record<string, unknown> | null;
   Tags?: unknown;
   Path?: string;
   ParentIndexNumber?: number;
   IndexNumber?: number;
   IndexNumberEnd?: number;
+}
+
+const JELLYFIN_ITEMS_PAGE_LIMIT = 1000;
+const JELLYFIN_MAX_PAGES = 50;
+
+export function extractImdbIdFromProviderIds(
+  providerIds: Record<string, unknown> | null | undefined,
+): string | null {
+  if (!providerIds || typeof providerIds !== 'object') {
+    return null;
+  }
+  for (const [key, rawValue] of Object.entries(providerIds)) {
+    if (key.trim().toLowerCase() !== 'imdb') continue;
+    if (typeof rawValue !== 'string' && typeof rawValue !== 'number') continue;
+    const cleaned = String(rawValue).trim().toLowerCase();
+    if (!cleaned) continue;
+    if (/^tt\d+$/.test(cleaned)) {
+      return cleaned;
+    }
+    if (/^\d+$/.test(cleaned)) {
+      return `tt${cleaned}`;
+    }
+    const prefixed = cleaned.match(/^imdb[:.]?(tt\d+)$/);
+    if (prefixed?.[1]) {
+      return prefixed[1];
+    }
+  }
+  return null;
 }
 
 function hasExcludedTag(item: JellyfinItemPayload, excludedTagSet: ReadonlySet<string>): boolean {
@@ -665,22 +866,58 @@ function mergeEpisodes(
   return merged;
 }
 
-async function queryJellyfinItems(
+async function fetchPaginatedJellyfinItems(
   baseUrl: string,
-  normalizedImdbId: string,
+  baseParams: string,
   headers: Record<string, string>,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  errorLabel: string,
+): Promise<JellyfinItemPayload[]> {
+  const allItems: JellyfinItemPayload[] = [];
+  let startIndex = 0;
+
+  for (let page = 0; page < JELLYFIN_MAX_PAGES; page++) {
+    const url = `${baseUrl}/Items?${baseParams}&StartIndex=${startIndex}&Limit=${JELLYFIN_ITEMS_PAGE_LIMIT}`;
+    const res = await fetchWithTimeout(fetchFn, url, { method: 'GET', headers }, timeoutMs);
+    if (!res.ok) {
+      throw new Error(`${errorLabel} HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      Items?: JellyfinItemPayload[];
+      TotalRecordCount?: number;
+    };
+    const batch = Array.isArray(data.Items) ? data.Items : [];
+    allItems.push(...batch);
+
+    const total = typeof data.TotalRecordCount === 'number' ? data.TotalRecordCount : null;
+    if (total === null || batch.length === 0 || allItems.length >= total) {
+      break;
+    }
+    startIndex += batch.length;
+  }
+
+  return allItems;
+}
+
+async function fetchLibraryMediaItems(
+  baseUrl: string,
+  headers: Record<string, string>,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+  fields: string,
   parentId?: string,
 ): Promise<JellyfinItemPayload[]> {
   const parentParam = parentId ? `ParentId=${encodeURIComponent(parentId)}&` : '';
-  const searchUrl = `${baseUrl}/Items?${parentParam}AnyProviderIdEquals=${encodeURIComponent(`imdb.${normalizedImdbId}`)}&Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds,Tags,Path`;
-  const searchRes = await fetchWithTimeout(fetchFn, searchUrl, { method: 'GET', headers }, timeoutMs);
-  if (!searchRes.ok) {
-    throw new Error(`Jellyfin availability query HTTP ${searchRes.status}`);
-  }
-  const searchData = (await searchRes.json()) as { Items?: JellyfinItemPayload[] };
-  return Array.isArray(searchData.Items) ? searchData.Items : [];
+  const params = `${parentParam}Recursive=true&IncludeItemTypes=Movie,Series&Fields=${fields}`;
+  return fetchPaginatedJellyfinItems(
+    baseUrl,
+    params,
+    headers,
+    fetchFn,
+    timeoutMs,
+    'Jellyfin availability query',
+  );
 }
 
 async function querySeriesEpisodes(
@@ -690,13 +927,79 @@ async function querySeriesEpisodes(
   fetchFn: typeof fetch,
   timeoutMs: number,
 ): Promise<JellyfinItemPayload[]> {
-  const epUrl = `${baseUrl}/Items?ParentId=${encodeURIComponent(seriesId)}&Recursive=true&IncludeItemTypes=Episode&Fields=Tags`;
-  const epRes = await fetchWithTimeout(fetchFn, epUrl, { method: 'GET', headers }, timeoutMs);
-  if (!epRes.ok) {
-    throw new Error(`Jellyfin episode query HTTP ${epRes.status}`);
+  const params = `ParentId=${encodeURIComponent(seriesId)}&Recursive=true&IncludeItemTypes=Episode&Fields=Tags`;
+  return fetchPaginatedJellyfinItems(
+    baseUrl,
+    params,
+    headers,
+    fetchFn,
+    timeoutMs,
+    'Jellyfin episode query',
+  );
+}
+
+interface MutableImdbAccumulator {
+  rawMovieCount: number;
+  rawSeriesCount: number;
+  visibleMovie: boolean;
+  visibleSeriesIds: string[];
+  seenSeriesIds: Set<string>;
+}
+
+function buildLibraryIndexFromItems(
+  items: readonly JellyfinItemPayload[],
+  excludedTagSet: ReadonlySet<string>,
+): JellyfinLibraryIndex {
+  const accumulators = new Map<string, MutableImdbAccumulator>();
+
+  const getAcc = (imdbId: string): MutableImdbAccumulator => {
+    let acc = accumulators.get(imdbId);
+    if (!acc) {
+      acc = {
+        rawMovieCount: 0,
+        rawSeriesCount: 0,
+        visibleMovie: false,
+        visibleSeriesIds: [],
+        seenSeriesIds: new Set<string>(),
+      };
+      accumulators.set(imdbId, acc);
+    }
+    return acc;
+  };
+
+  for (const item of items) {
+    const imdbId = extractImdbIdFromProviderIds(item.ProviderIds);
+    if (!imdbId) continue;
+
+    if (item.Type === 'Movie') {
+      const acc = getAcc(imdbId);
+      acc.rawMovieCount += 1;
+      if (!hasExcludedTag(item, excludedTagSet)) {
+        acc.visibleMovie = true;
+      }
+    } else if (item.Type === 'Series' && typeof item.Id === 'string' && item.Id.length > 0) {
+      const acc = getAcc(imdbId);
+      acc.rawSeriesCount += 1;
+      if (!hasExcludedTag(item, excludedTagSet) && !acc.seenSeriesIds.has(item.Id)) {
+        acc.seenSeriesIds.add(item.Id);
+        acc.visibleSeriesIds.push(item.Id);
+      }
+    }
   }
-  const epData = (await epRes.json()) as { Items?: JellyfinItemPayload[] };
-  return Array.isArray(epData.Items) ? epData.Items : [];
+
+  const byImdbId = new Map<string, JellyfinIndexEntry>();
+  for (const [imdbId, acc] of accumulators.entries()) {
+    const suppressLocalMovie = acc.rawMovieCount > 0 && !acc.visibleMovie;
+    const suppressAllLocalEpisodes = acc.rawSeriesCount > 0 && acc.visibleSeriesIds.length === 0;
+    byImdbId.set(imdbId, {
+      movieAvailable: acc.visibleMovie,
+      seriesIds: acc.visibleSeriesIds,
+      suppressLocalMovie,
+      suppressAllLocalEpisodes,
+    });
+  }
+
+  return { byImdbId };
 }
 
 export async function evaluateJellyfinAvailability(
@@ -724,7 +1027,9 @@ export async function evaluateJellyfinAvailability(
     };
   };
 
-  if (!raw.jellyfinEnabled || !raw.jellyfinUrl || !raw.jellyfinApiKey) {
+  // Run availability checks whenever Jellyfin URL & API key are configured
+  // (jellyfinEnabled controls automatic library refresh after downloads)
+  if (!raw.jellyfinUrl || !raw.jellyfinApiKey) {
     return localFallback();
   }
 
@@ -743,209 +1048,190 @@ export async function evaluateJellyfinAvailability(
 
   const excludedLibKey = [...excludedLibraryIds].sort().join(',');
   const excludedTagKey = [...excludedTags].sort().join(',');
-  const cacheKey = `${baseUrl}::${normalizedImdbId}::libs=${excludedLibKey}::tags=${excludedTagKey}`;
+  const indexCacheKey = `${baseUrl}::index::libs=${excludedLibKey}::tags=${excludedTagKey}`;
+  const unscopedCacheKey = `${baseUrl}::unscopedPresence`;
+  const vfCacheKey = `${baseUrl}::virtualFolders`;
 
   const fetchFn = options.fetchFn ?? fetch;
   const timeoutMs = options.timeoutMs ?? 8_000;
   const headers = buildJellyfinHeaders(raw.jellyfinApiKey);
   const secrets = getKnownSecrets(db);
+  const indexTtlMs = options.indexTtlMs ?? options.ttlMs;
+  const episodeTtlMs = options.episodeTtlMs ?? options.ttlMs;
 
-  let jfResult = cache.get(cacheKey);
-  let jellyfinAvailable = jfResult !== null;
+  let jfMovieAvailable = false;
+  let jfEpisodes: AvailableEpisode[] = [];
+  let suppressLocalMovie = false;
+  let suppressAllLocalEpisodes = false;
+  const suppressedEpisodeSet = new Set<string>();
 
-  if (!jfResult) {
-    try {
-      let rawMovieCount = 0;
-      let rawSeriesCount = 0;
-      let visibleMovie = false;
-      const visibleSeriesIds: string[] = [];
-      const seenSeriesIds = new Set<string>();
-      const jfEpisodes: AvailableEpisode[] = [];
-      const visibleEpisodeKeys = new Set<string>();
-      const excludedEpisodeKeys = new Set<string>();
-      let checkedUnscoped = false;
-
-      const collectItems = (items: readonly JellyfinItemPayload[]) => {
-        for (const item of items) {
-          if (item.Type === 'Movie') {
-            rawMovieCount += 1;
-            if (!hasExcludedTag(item, excludedTagSet)) {
-              visibleMovie = true;
-            }
-          } else if (item.Type === 'Series' && typeof item.Id === 'string' && item.Id.length > 0) {
-            rawSeriesCount += 1;
-            if (!hasExcludedTag(item, excludedTagSet) && !seenSeriesIds.has(item.Id)) {
-              seenSeriesIds.add(item.Id);
-              visibleSeriesIds.push(item.Id);
-            }
-          }
+  try {
+    const libraryIndex = await cache.getOrLoadLibraryIndex(
+      indexCacheKey,
+      async () => {
+        if (excludedLibraryIdSet.size === 0) {
+          const items = await fetchLibraryMediaItems(
+            baseUrl,
+            headers,
+            fetchFn,
+            timeoutMs,
+            'ProviderIds,Tags,Path',
+          );
+          return buildLibraryIndexFromItems(items, excludedTagSet);
         }
-      };
 
-      if (excludedLibraryIdSet.size === 0) {
-        const items = await queryJellyfinItems(
-          baseUrl,
-          normalizedImdbId,
-          headers,
-          fetchFn,
-          timeoutMs,
-        );
-        collectItems(items);
-        checkedUnscoped = true;
-      } else {
-        const vfCacheKey = `${baseUrl}::virtualFolders`;
+        const gen = cache.getGeneration();
         let virtualFolders = cache.getVirtualFolders(vfCacheKey);
         if (!virtualFolders) {
           virtualFolders = await fetchJellyfinVirtualFolders(
             baseUrl,
-            raw.jellyfinApiKey,
+            raw.jellyfinApiKey!,
             fetchFn,
             timeoutMs,
             secrets,
           );
-          cache.setVirtualFolders(vfCacheKey, virtualFolders, options.ttlMs);
+          cache.setVirtualFolders(vfCacheKey, virtualFolders, indexTtlMs, gen);
         }
 
         const includedLibraries = virtualFolders.filter((lib) => !excludedLibraryIdSet.has(lib.id));
+        const collectedItems: JellyfinItemPayload[] = [];
         for (const lib of includedLibraries) {
-          const items = await queryJellyfinItems(
+          const items = await fetchLibraryMediaItems(
             baseUrl,
-            normalizedImdbId,
             headers,
             fetchFn,
             timeoutMs,
+            'ProviderIds,Tags,Path',
             lib.id,
           );
-          collectItems(items);
+          collectedItems.push(...items);
         }
-      }
+        return buildLibraryIndexFromItems(collectedItems, excludedTagSet);
+      },
+      indexTtlMs,
+    );
 
-      for (const seriesId of visibleSeriesIds) {
-        const epItems = await querySeriesEpisodes(baseUrl, seriesId, headers, fetchFn, timeoutMs);
-        for (const ep of epItems) {
-          if (typeof ep.ParentIndexNumber === 'number' && typeof ep.IndexNumber === 'number') {
-            const season = Math.max(0, Math.floor(ep.ParentIndexNumber));
-            const startEp = Math.max(0, Math.floor(ep.IndexNumber));
-            const endEp =
-              typeof ep.IndexNumberEnd === 'number' && ep.IndexNumberEnd >= startEp
-                ? Math.min(startEp + 20, Math.floor(ep.IndexNumberEnd))
-                : startEp;
-            const epExcluded = hasExcludedTag(ep, excludedTagSet);
-            for (let e = startEp; e <= endEp; e++) {
-              const key = `${season}:${e}`;
-              if (epExcluded) {
-                excludedEpisodeKeys.add(key);
-              } else {
-                visibleEpisodeKeys.add(key);
-                jfEpisodes.push({ season, episode: e });
+    const entry = libraryIndex.byImdbId.get(normalizedImdbId);
+    jfMovieAvailable = entry?.movieAvailable ?? false;
+    suppressLocalMovie = entry?.suppressLocalMovie ?? false;
+    suppressAllLocalEpisodes = entry?.suppressAllLocalEpisodes ?? false;
+
+    const visibleSeriesIds = entry?.seriesIds ?? [];
+    const visibleEpisodeKeys = new Set<string>();
+    const excludedEpisodeKeys = new Set<string>();
+    const rawEpisodes: AvailableEpisode[] = [];
+
+    for (const seriesId of visibleSeriesIds) {
+      const epCacheKey = `${baseUrl}::series=${seriesId}::tags=${excludedTagKey}`;
+      const seriesEpResult = await cache.getOrLoadSeriesEpisodes(
+        epCacheKey,
+        async () => {
+          const epItems = await querySeriesEpisodes(baseUrl, seriesId, headers, fetchFn, timeoutMs);
+          const eps: AvailableEpisode[] = [];
+          const visKeys = new Set<string>();
+          const exclKeys = new Set<string>();
+
+          for (const ep of epItems) {
+            if (typeof ep.ParentIndexNumber === 'number' && typeof ep.IndexNumber === 'number') {
+              const season = Math.max(0, Math.floor(ep.ParentIndexNumber));
+              const startEp = Math.max(0, Math.floor(ep.IndexNumber));
+              const endEp =
+                typeof ep.IndexNumberEnd === 'number' && ep.IndexNumberEnd >= startEp
+                  ? Math.min(startEp + 20, Math.floor(ep.IndexNumberEnd))
+                  : startEp;
+              const epExcluded = hasExcludedTag(ep, excludedTagSet);
+              for (let e = startEp; e <= endEp; e++) {
+                const key = `${season}:${e}`;
+                if (epExcluded) {
+                  exclKeys.add(key);
+                } else {
+                  visKeys.add(key);
+                  eps.push({ season, episode: e });
+                }
               }
             }
           }
-        }
-      }
 
-      let suppressLocalMovie = rawMovieCount > 0 && !visibleMovie;
-      let suppressAllLocalEpisodes = rawSeriesCount > 0 && visibleSeriesIds.length === 0;
-      const suppressedEpisodeKeys = Array.from(excludedEpisodeKeys).filter(
-        (key) => !visibleEpisodeKeys.has(key),
+          return {
+            episodes: mergeEpisodes(eps, []),
+            suppressedEpisodeKeys: Array.from(exclKeys).filter((key) => !visKeys.has(key)),
+          };
+        },
+        episodeTtlMs,
       );
 
-      // When library exclusions are active and local DB has available items not visible in included
-      // libraries, verify whether Jellyfin holds matching hidden items so we never leak them back.
-      const needsMovieHiddenCheck = local.movieAvailable && !visibleMovie && !suppressLocalMovie;
+      for (const ep of seriesEpResult.episodes) {
+        visibleEpisodeKeys.add(`${ep.season}:${ep.episode}`);
+        rawEpisodes.push(ep);
+      }
+      for (const key of seriesEpResult.suppressedEpisodeKeys) {
+        excludedEpisodeKeys.add(key);
+      }
+    }
+
+    jfEpisodes = mergeEpisodes(rawEpisodes, []);
+    for (const key of excludedEpisodeKeys) {
+      if (!visibleEpisodeKeys.has(key)) {
+        suppressedEpisodeSet.add(key);
+      }
+    }
+
+    // When library exclusions are active and local DB has available items not visible in included
+    // libraries, verify via the cached unscoped presence index whether Jellyfin holds hidden items
+    // so we never leak hidden titles back through local request_items.
+    if (excludedLibraryIdSet.size > 0) {
+      const needsMovieHiddenCheck = local.movieAvailable && !jfMovieAvailable && !suppressLocalMovie;
       const needsSeriesHiddenCheck =
         local.episodes.length > 0 && visibleSeriesIds.length === 0 && !suppressAllLocalEpisodes;
 
-      if (!checkedUnscoped && (needsMovieHiddenCheck || needsSeriesHiddenCheck)) {
-        const unscopedItems = await queryJellyfinItems(
-          baseUrl,
-          normalizedImdbId,
-          headers,
-          fetchFn,
-          timeoutMs,
+      if (needsMovieHiddenCheck || needsSeriesHiddenCheck) {
+        const presence = await cache.getOrLoadUnscopedPresence(
+          unscopedCacheKey,
+          async () => {
+            const unscopedItems = await fetchLibraryMediaItems(
+              baseUrl,
+              headers,
+              fetchFn,
+              timeoutMs,
+              'ProviderIds',
+            );
+            const movieImdbIds = new Set<string>();
+            const seriesImdbIds = new Set<string>();
+            for (const item of unscopedItems) {
+              const itemImdb = extractImdbIdFromProviderIds(item.ProviderIds);
+              if (!itemImdb) continue;
+              if (item.Type === 'Movie') {
+                movieImdbIds.add(itemImdb);
+              } else if (item.Type === 'Series') {
+                seriesImdbIds.add(itemImdb);
+              }
+            }
+            return { movieImdbIds, seriesImdbIds };
+          },
+          indexTtlMs,
         );
-        for (const item of unscopedItems) {
-          if (item.Type === 'Movie' && !visibleMovie) {
-            suppressLocalMovie = true;
-          } else if (item.Type === 'Series' && visibleSeriesIds.length === 0) {
-            suppressAllLocalEpisodes = true;
-          }
-        }
-        checkedUnscoped = true;
-      }
 
-      jfResult = {
-        movieAvailable: visibleMovie,
-        episodes: mergeEpisodes(jfEpisodes, []),
-        suppressLocalMovie,
-        suppressAllLocalEpisodes,
-        suppressedEpisodeKeys,
-        checkedUnscoped,
-      };
-      cache.set(cacheKey, jfResult, options.ttlMs);
-      jellyfinAvailable = true;
-    } catch (err) {
-      const safe = sanitizeErrorMessage(err, secrets);
-      console.warn(`[jellyfin] Availability lookup failed open to local state: ${safe}`);
-      jellyfinAvailable = false;
-    }
-  } else if (excludedLibraryIdSet.size > 0 && !jfResult.checkedUnscoped) {
-    // Handle cached included-library miss when local available items appeared after initial lookup
-    const needsMovieHiddenCheck =
-      local.movieAvailable && !jfResult.movieAvailable && !jfResult.suppressLocalMovie;
-    const needsSeriesHiddenCheck =
-      local.episodes.length > 0 &&
-      jfResult.episodes.length === 0 &&
-      !jfResult.suppressAllLocalEpisodes;
-
-    if (needsMovieHiddenCheck || needsSeriesHiddenCheck) {
-      try {
-        const unscopedItems = await queryJellyfinItems(
-          baseUrl,
-          normalizedImdbId,
-          headers,
-          fetchFn,
-          timeoutMs,
-        );
-        let suppressLocalMovie = Boolean(jfResult.suppressLocalMovie);
-        let suppressAllLocalEpisodes = Boolean(jfResult.suppressAllLocalEpisodes);
-        for (const item of unscopedItems) {
-          if (item.Type === 'Movie' && !jfResult.movieAvailable) {
-            suppressLocalMovie = true;
-          } else if (item.Type === 'Series' && jfResult.episodes.length === 0) {
-            suppressAllLocalEpisodes = true;
-          }
+        if (needsMovieHiddenCheck && presence.movieImdbIds.has(normalizedImdbId)) {
+          suppressLocalMovie = true;
         }
-        jfResult = {
-          ...jfResult,
-          suppressLocalMovie,
-          suppressAllLocalEpisodes,
-          checkedUnscoped: true,
-        };
-        cache.set(cacheKey, jfResult, options.ttlMs);
-      } catch (err) {
-        const safe = sanitizeErrorMessage(err, secrets);
-        console.warn(`[jellyfin] Hidden-item verification failed open to local state: ${safe}`);
-        jellyfinAvailable = false;
+        if (needsSeriesHiddenCheck && presence.seriesImdbIds.has(normalizedImdbId)) {
+          suppressAllLocalEpisodes = true;
+        }
       }
     }
-  }
-
-  if (!jellyfinAvailable || !jfResult) {
+  } catch (err) {
+    const safe = sanitizeErrorMessage(err, secrets);
+    console.warn(`[jellyfin] Availability lookup failed open to local state: ${safe}`);
     return localFallback();
   }
-
-  const suppressLocalMovie = Boolean(jfResult.suppressLocalMovie);
-  const suppressAllLocalEpisodes = Boolean(jfResult.suppressAllLocalEpisodes);
-  const suppressedEpisodeSet = new Set<string>(jfResult.suppressedEpisodeKeys ?? []);
 
   const effectiveLocalMovie = suppressLocalMovie ? false : local.movieAvailable;
   const effectiveLocalEpisodes = suppressAllLocalEpisodes
     ? []
     : local.episodes.filter((ep) => !suppressedEpisodeSet.has(`${ep.season}:${ep.episode}`));
 
-  const mergedEpisodes = mergeEpisodes(jfResult.episodes, effectiveLocalEpisodes);
-  const movieAvailable = jfResult.movieAvailable || effectiveLocalMovie;
+  const mergedEpisodes = mergeEpisodes(jfEpisodes, effectiveLocalEpisodes);
+  const movieAvailable = jfMovieAvailable || effectiveLocalMovie;
   const hasLocalContribution = effectiveLocalMovie || effectiveLocalEpisodes.length > 0;
   const source: 'jellyfin' | 'hybrid' = hasLocalContribution ? 'hybrid' : 'jellyfin';
 

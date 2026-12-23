@@ -218,31 +218,42 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
   test('gracefully deduplicates user requests and skips Jellyfin library items without double-counting or 409', async () => {
     const mockJellyfin = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('AnyProviderIdEquals=imdb.tt0133093')) {
-        return new Response(
-          JSON.stringify({ Items: [{ Id: 'm-1', Type: 'Movie', Name: 'The Matrix' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.includes('AnyProviderIdEquals=imdb.tt0903747')) {
-        return new Response(
-          JSON.stringify({ Items: [{ Id: 's-1', Type: 'Series', Name: 'Test Drama' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.includes('ParentId=s-1')) {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === '/Items' && parsed.searchParams.get('ParentId') === 's-1') {
         return new Response(
           JSON.stringify({
             Items: [
               { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1 },
               { Id: 'ep-3', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 3 },
             ],
+            TotalRecordCount: 2,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+      if (parsed.pathname === '/Items') {
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm-1',
+                Type: 'Movie',
+                Name: 'The Matrix',
+                ProviderIds: { Imdb: 'tt0133093' },
+              },
+              {
+                Id: 's-1',
+                Type: 'Series',
+                Name: 'Test Drama',
+                ProviderIds: { Imdb: 'tt0903747' },
+              },
+            ],
+            TotalRecordCount: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ Items: [], TotalRecordCount: 0 }), { status: 200 });
     }) as typeof fetch;
 
     const { runtime, adminCookie, aliceCookie } = await setupRuntime({
@@ -1331,34 +1342,58 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
       if (parsed.pathname === '/Items') {
         const parentId = parsed.searchParams.get('ParentId');
-        const provider = parsed.searchParams.get('AnyProviderIdEquals');
 
-        // tt7100001 sits ONLY in excluded library lib-private
-        if (provider === 'imdb.tt7100001') {
-          if (parentId === 'lib-movies') {
-            return new Response(JSON.stringify({ Items: [] }), { status: 200 });
-          }
+        // lib-movies holds tt7100002 (tagged "Private") and tt7100003 (public)
+        if (parentId === 'lib-movies') {
           return new Response(
-            JSON.stringify({ Items: [{ Id: 'm-priv', Type: 'Movie', Tags: [] }] }),
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'm-tagged',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt7100002' },
+                  Tags: ['Private'],
+                },
+                {
+                  Id: 'm-visible',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt7100003' },
+                  Tags: ['Public'],
+                },
+              ],
+              TotalRecordCount: 2,
+            }),
             { status: 200 },
           );
         }
 
-        // tt7100002 sits in included library lib-movies, but carries excluded tag "Private"
-        if (provider === 'imdb.tt7100002') {
-          return new Response(
-            JSON.stringify({ Items: [{ Id: 'm-tagged', Type: 'Movie', Tags: ['Private'] }] }),
-            { status: 200 },
-          );
-        }
-
-        // tt7100003 sits in included library lib-movies with no excluded tags (should stay blocked)
-        if (provider === 'imdb.tt7100003') {
-          return new Response(
-            JSON.stringify({ Items: [{ Id: 'm-visible', Type: 'Movie', Tags: ['Public'] }] }),
-            { status: 200 },
-          );
-        }
+        // Unscoped /Items returns all libraries including tt7100001 in lib-private
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm-priv',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100001' },
+                Tags: [],
+              },
+              {
+                Id: 'm-tagged',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100002' },
+                Tags: ['Private'],
+              },
+              {
+                Id: 'm-visible',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100003' },
+                Tags: ['Public'],
+              },
+            ],
+            TotalRecordCount: 3,
+          }),
+          { status: 200 },
+        );
       }
 
       return new Response(JSON.stringify({ Items: [] }), { status: 200 });

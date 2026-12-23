@@ -2,12 +2,12 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
-  lucideAlertTriangle,
   lucideCheckCircle2,
   lucideEyeOff,
   lucideFolder,
   lucideFolderPlus,
   lucideHardDrive,
+  lucideInfo,
   lucidePlus,
   lucideRefreshCw,
   lucideRotateCcw,
@@ -78,7 +78,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
     provideIcons({
       lucideCheckCircle2,
       lucideAlertCircle,
-      lucideAlertTriangle,
+      lucideInfo,
       lucidePlus,
       lucideTrash2,
       lucideRefreshCw,
@@ -554,12 +554,14 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               }
             </div>
 
-            <div hlmAlert class="border-amber-500/40 bg-amber-500/10">
-              <ng-icon name="lucideAlertTriangle" size="16" class="text-amber-500" />
-              <h3 hlmAlertTitle>Path mapping &amp; HTTP 204 caveat</h3>
-              <p hlmAlertDescription class="text-xs">
-                Jellyfin's <code class="font-mono">/Library/Media/Updated</code> endpoint returns HTTP <strong>204 No Content</strong> even when the reported path is not visible inside the Jellyfin container. Make sure each Library Root's <strong>Jellyfin Path</strong> under <em>Storage &amp; Naming</em> matches Jellyfin's mount layout on path-segment boundaries.
-              </p>
+            <div class="flex items-start gap-2.5 rounded-xl border border-border bg-muted/30 px-3.5 py-3 text-xs text-muted-foreground">
+              <ng-icon name="lucideInfo" size="15" class="mt-0.5 shrink-0 text-muted-foreground" />
+              <div class="space-y-0.5">
+                <div class="font-medium text-foreground">Tip: Auto library refresh path mapping</div>
+                <p>
+                  This is an informational note (not an error): if your Jellyfin container mounts media at a different path than <code class="font-mono text-foreground">bro-watch</code>, set each Library Root's optional <strong>Jellyfin Path</strong> under <em>Storage &amp; Naming</em> so automatic library refresh notifications target the exact path Jellyfin sees.
+                </p>
+              </div>
             </div>
 
             <!-- Availability Visibility (Hide Existing Media) -->

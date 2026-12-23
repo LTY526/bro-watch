@@ -12,6 +12,7 @@ import {
 import {
   JellyfinAvailabilityCache,
   checkJellyfinAvailability,
+  extractImdbIdFromProviderIds,
   listJellyfinLibraries,
   mapContainerToJellyfinPath,
   notifyJellyfinLibrary,
@@ -200,29 +201,41 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       });
 
       let fetchCalls = 0;
+      const requestedUrls: string[] = [];
       const mockFetch = (async (input: RequestInfo | URL) => {
         fetchCalls += 1;
         const url = String(input);
-        if (url.includes('AnyProviderIdEquals=imdb.tt1234567')) {
-          return new Response(
-            JSON.stringify({
-              Items: [{ Id: 'series-1', Type: 'Series', Name: 'Test Show' }],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
-        }
-        if (url.includes('ParentId=series-1')) {
+        requestedUrls.push(url);
+        const parsed = new URL(url);
+        if (parsed.pathname === '/Items' && parsed.searchParams.get('ParentId') === 'series-1') {
           return new Response(
             JSON.stringify({
               Items: [
                 { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1 },
                 { Id: 'ep-2', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 2 },
               ],
+              TotalRecordCount: 2,
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
-        return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+        if (parsed.pathname === '/Items') {
+          return new Response(
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'series-1',
+                  Type: 'Series',
+                  Name: 'Test Show',
+                  ProviderIds: { Imdb: 'tt1234567' },
+                },
+              ],
+              TotalRecordCount: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ Items: [], TotalRecordCount: 0 }), { status: 200 });
       }) as typeof fetch;
 
       let fakeNow = 50_000;
@@ -241,6 +254,8 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         { season: 1, episode: 3 },
       ]);
       expect(fetchCalls).toBe(2);
+      // Never sends unreliable AnyProviderIdEquals query param
+      expect(requestedUrls.some((u) => u.includes('AnyProviderIdEquals'))).toBe(false);
 
       // Second call within TTL hits cache (no extra fetch!)
       fakeNow += 30_000;
@@ -249,6 +264,14 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         cache,
       });
       expect(cached.episodes).toEqual(first.episodes);
+      expect(fetchCalls).toBe(2);
+
+      // Checking another IMDb ID also reuses the cached library index with ZERO extra fetches
+      const missingTitle = await checkJellyfinAvailability(db, 'tt9999999', {
+        fetchFn: mockFetch,
+        cache,
+      });
+      expect(missingTitle.inLibrary).toBe(false);
       expect(fetchCalls).toBe(2);
 
       // After TTL expires and Jellyfin is unreachable -> fails open cleanly to local available items
@@ -269,6 +292,89 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
     }
   });
 
+  test('cached library IMDb index paginates TotalRecordCount, matches ProviderIds case-insensitively, coalesces concurrent calls, and works with jellyfinEnabled=false', async () => {
+    expect(extractImdbIdFromProviderIds({ Imdb: 'TT0133093' })).toBe('tt0133093');
+    expect(extractImdbIdFromProviderIds({ imdb: '0133093' })).toBe('tt0133093');
+    expect(extractImdbIdFromProviderIds({ IMDB: ' tt0903747 ' })).toBe('tt0903747');
+    expect(extractImdbIdFromProviderIds({ Tmdb: '603' })).toBeNull();
+
+    const db = openDatabase(':memory:');
+    try {
+      // jellyfinEnabled is FALSE (Auto Library Refresh OFF), but URL + API key are saved
+      seedSettings(db, {
+        jellyfinEnabled: false,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: 'jf-key-index-test',
+        jellyfinExcludedLibraryIds: [],
+        jellyfinExcludedTags: [],
+      });
+
+      // Auto library refresh still skips when jellyfinEnabled is false
+      const notifyRes = await notifyJellyfinLibrary(db, '/media/movies/Test.mkv');
+      expect(notifyRes).toEqual({ ok: true, skipped: true });
+
+      const requestedUrls: string[] = [];
+      let page1Calls = 0;
+      let page2Calls = 0;
+      const mockFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        const parsed = new URL(url);
+        const startIndex = Number(parsed.searchParams.get('StartIndex') ?? '0');
+
+        // Simulate 2 paginated pages with TotalRecordCount = 3
+        if (startIndex === 0) {
+          page1Calls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return new Response(
+            JSON.stringify({
+              Items: [
+                { Id: 'm-1', Type: 'Movie', ProviderIds: { Imdb: 'tt0133093' }, Tags: [] },
+                { Id: 'm-2', Type: 'Movie', ProviderIds: { imdb: '0111161' }, Tags: [] },
+              ],
+              TotalRecordCount: 3,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        page2Calls += 1;
+        return new Response(
+          JSON.stringify({
+            Items: [{ Id: 'm-3', Type: 'Movie', ProviderIds: { IMDB: 'TT0068646' }, Tags: [] }],
+            TotalRecordCount: 3,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const cache = new JellyfinAvailabilityCache();
+
+      // Fire 20 concurrent lookups (e.g. search page cards) against cold cache
+      const imdbIds = [
+        'tt0133093',
+        'tt0111161',
+        'tt0068646',
+        ...Array.from({ length: 17 }, (_, i) => `tt88000${String(i).padStart(2, '0')}`),
+      ];
+      const results = await Promise.all(
+        imdbIds.map((id) => checkJellyfinAvailability(db, id, { fetchFn: mockFetch, cache })),
+      );
+
+      // Coalesced into strictly 1 paginated scan (1 call for page 1 + 1 call for page 2)
+      expect(page1Calls).toBe(1);
+      expect(page2Calls).toBe(1);
+      expect(requestedUrls.every((u) => !u.includes('AnyProviderIdEquals'))).toBe(true);
+
+      // All 3 indexed movies matched across pages and ProviderIds casings
+      expect(results[0]!.inLibrary).toBe(true);
+      expect(results[1]!.inLibrary).toBe(true);
+      expect(results[2]!.inLibrary).toBe(true);
+      expect(results[3]!.inLibrary).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
   test('POST /api/settings/test-jellyfin (admin-only, non-persisting) & GET /api/library/availability/:imdbId (any auth user)', async () => {
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -282,9 +388,14 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         }
         return new Response('Unauthorized', { status: 401 });
       }
-      if (url.includes('AnyProviderIdEquals=imdb.tt0133093')) {
+      if (url.startsWith('http://candidate-jf.local:8096/Items')) {
         return new Response(
-          JSON.stringify({ Items: [{ Id: 'm1', Type: 'Movie', Name: 'The Matrix' }] }),
+          JSON.stringify({
+            Items: [
+              { Id: 'm1', Type: 'Movie', Name: 'The Matrix', ProviderIds: { Imdb: 'tt0133093' } },
+            ],
+            TotalRecordCount: 1,
+          }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
@@ -632,40 +743,52 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
 
         if (parsed.pathname === '/Items') {
           const parentId = parsed.searchParams.get('ParentId');
-          const provider = parsed.searchParams.get('AnyProviderIdEquals');
 
-          // tt1111111 exists ONLY in lib-private
-          if (provider === 'imdb.tt1111111') {
-            if (parentId === 'lib-movies') {
-              return new Response(JSON.stringify({ Items: [] }), { status: 200 });
-            }
-            return new Response(
-              JSON.stringify({ Items: [{ Id: 'm-priv', Type: 'Movie', Tags: [] }] }),
-              { status: 200 },
-            );
-          }
-
-          // tt2222222 exists in BOTH lib-private AND lib-movies
-          if (provider === 'imdb.tt2222222') {
-            if (parentId === 'lib-movies') {
-              return new Response(
-                JSON.stringify({ Items: [{ Id: 'm-pub', Type: 'Movie', Tags: [] }] }),
-                { status: 200 },
-              );
-            }
+          // lib-movies contains ONLY tt2222222
+          if (parentId === 'lib-movies') {
             return new Response(
               JSON.stringify({
                 Items: [
-                  { Id: 'm-pub', Type: 'Movie', Tags: [] },
-                  { Id: 'm-priv-dup', Type: 'Movie', Tags: [] },
+                  {
+                    Id: 'm-pub',
+                    Type: 'Movie',
+                    ProviderIds: { Imdb: 'tt2222222' },
+                    Tags: [],
+                  },
                 ],
+                TotalRecordCount: 1,
               }),
               { status: 200 },
             );
           }
 
-          // tt4444444 is not in Jellyfin at all
-          return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+          // Unscoped /Items returns items across ALL libraries (tt1111111 in lib-private + tt2222222 in both)
+          return new Response(
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'm-priv',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt1111111' },
+                  Tags: [],
+                },
+                {
+                  Id: 'm-pub',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt2222222' },
+                  Tags: [],
+                },
+                {
+                  Id: 'm-priv-dup',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt2222222' },
+                  Tags: [],
+                },
+              ],
+              TotalRecordCount: 3,
+            }),
+            { status: 200 },
+          );
         }
 
         return new Response('Not found', { status: 404 });
@@ -754,48 +877,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         const url = String(input);
         requestedUrls.push(url);
         const parsed = new URL(url);
-        const provider = parsed.searchParams.get('AnyProviderIdEquals');
         const parentId = parsed.searchParams.get('ParentId');
-
-        if (provider === 'imdb.tt5555551') {
-          // Movie carrying excluded tag with mixed case
-          return new Response(
-            JSON.stringify({
-              Items: [{ Id: 'm-tag', Type: 'Movie', Tags: ['Action', 'PrIvAtE'] }],
-            }),
-            { status: 200 },
-          );
-        }
-
-        if (provider === 'imdb.tt5555552') {
-          // Movie carrying only non-excluded tags
-          return new Response(
-            JSON.stringify({
-              Items: [{ Id: 'm-ok', Type: 'Movie', Tags: ['Sci-Fi', '4K'] }],
-            }),
-            { status: 200 },
-          );
-        }
-
-        if (provider === 'imdb.tt5555555') {
-          // Series carrying excluded tag -> entire series & episodes must be excluded
-          return new Response(
-            JSON.stringify({
-              Items: [{ Id: 's-hidden', Type: 'Series', Tags: ['HIDDEN'] }],
-            }),
-            { status: 200 },
-          );
-        }
-
-        if (provider === 'imdb.tt5555556') {
-          // Series NOT excluded, but Episode 1 has excluded tag while Episode 2 does not
-          return new Response(
-            JSON.stringify({
-              Items: [{ Id: 's-mixed', Type: 'Series', Tags: ['Drama'] }],
-            }),
-            { status: 200 },
-          );
-        }
 
         if (parentId === 's-mixed') {
           return new Response(
@@ -804,12 +886,48 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
                 { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1, Tags: ['Private'] },
                 { Id: 'ep-2', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 2, Tags: ['Public'] },
               ],
+              TotalRecordCount: 2,
             }),
             { status: 200 },
           );
         }
 
-        return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+        if (parsed.pathname === '/Items') {
+          return new Response(
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'm-tag',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt5555551' },
+                  Tags: ['Action', 'PrIvAtE'],
+                },
+                {
+                  Id: 'm-ok',
+                  Type: 'Movie',
+                  ProviderIds: { imdb: 'tt5555552' },
+                  Tags: ['Sci-Fi', '4K'],
+                },
+                {
+                  Id: 's-hidden',
+                  Type: 'Series',
+                  ProviderIds: { IMDB: 'tt5555555' },
+                  Tags: ['HIDDEN'],
+                },
+                {
+                  Id: 's-mixed',
+                  Type: 'Series',
+                  ProviderIds: { Imdb: 'tt5555556' },
+                  Tags: ['Drama'],
+                },
+              ],
+              TotalRecordCount: 4,
+            }),
+            { status: 200 },
+          );
+        }
+
+        return new Response(JSON.stringify({ Items: [], TotalRecordCount: 0 }), { status: 200 });
       }) as typeof fetch;
 
       const cache = new JellyfinAvailabilityCache({ ttlMs: 60_000 });
@@ -861,7 +979,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
     }
   });
 
-  test('PUT /api/settings immediately invalidates Jellyfin availability and virtual-folders caches', async () => {
+  test('PUT /api/settings and download.completed immediately invalidate Jellyfin library index and virtual-folders caches', async () => {
     let virtualFolderFetches = 0;
     let itemsFetches = 0;
 
@@ -881,10 +999,20 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         itemsFetches += 1;
         const parentId = parsed.searchParams.get('ParentId');
         if (parentId === 'lib-movies') {
-          return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+          return new Response(JSON.stringify({ Items: [], TotalRecordCount: 0 }), { status: 200 });
         }
         return new Response(
-          JSON.stringify({ Items: [{ Id: 'm-priv', Type: 'Movie', Tags: ['private'] }] }),
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm-priv',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt0133093' },
+                Tags: ['private'],
+              },
+            ],
+            TotalRecordCount: 1,
+          }),
           { status: 200 },
         );
       }
@@ -897,7 +1025,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       jellyfinFetch: mockFetch,
     });
     runtimes.push(runtime);
-    const { app } = runtime;
+    const { app, eventBus } = runtime;
 
     const setupRes = await app.request('/api/auth/setup', {
       method: 'POST',
@@ -930,6 +1058,17 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
     });
     expect(((await avail1Cached.json()) as { inLibrary: boolean }).inLibrary).toBe(true);
     expect(itemsFetches).toBe(1);
+
+    // download.completed immediately invalidates the cached library index
+    eventBus.emit('download.completed', {
+      downloadId: 1,
+      destinationPath: '/media/movies/The Matrix (1999)/The Matrix (1999).mkv',
+    });
+    const availAfterDownload = await app.request('/api/library/availability/tt0133093', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(((await availAfterDownload.json()) as { inLibrary: boolean }).inLibrary).toBe(true);
+    expect(itemsFetches).toBe(2);
 
     // Save excluded library via PUT /api/settings -> immediately invalidates cache!
     const putExcl = await app.request('/api/settings', {
