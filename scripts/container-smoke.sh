@@ -283,9 +283,9 @@ exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$C1_NAME")"
 [ "$elapsed" -lt 10 ] || fail "SIGTERM shutdown took too long (${elapsed}s)"
 log "Verified clean SIGTERM shutdown in ${elapsed}s (exit code ${exit_code})"
 
-integrity="$(docker run --rm -v "${S1_DIR}/config:/c:ro" --entrypoint bun "$IMAGE" -e '
+integrity="$(docker run --rm -v "${S1_DIR}/config:/c" --entrypoint bun "$IMAGE" -e '
   const { Database } = require("bun:sqlite");
-  const db = new Database("/c/bro-watch.db", { readonly: true });
+  const db = new Database("/c/bro-watch.db");
   const row = db.query("PRAGMA integrity_check;").get();
   console.log(row.integrity_check);
   db.close();
