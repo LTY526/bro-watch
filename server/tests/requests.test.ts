@@ -1314,4 +1314,154 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       db.close();
     }
   });
+
+  test('normal users can request titles hidden via excluded Jellyfin libraries or tags (without local availability leak)', async () => {
+    const mockJellyfin = (async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input));
+
+      if (parsed.pathname === '/Library/VirtualFolders') {
+        return new Response(
+          JSON.stringify([
+            { ItemId: 'lib-movies', Name: 'Movies', CollectionType: 'movies', Locations: ['/movies'] },
+            { ItemId: 'lib-private', Name: 'Private', CollectionType: 'movies', Locations: ['/private'] },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/Items') {
+        const parentId = parsed.searchParams.get('ParentId');
+        const provider = parsed.searchParams.get('AnyProviderIdEquals');
+
+        // tt7100001 sits ONLY in excluded library lib-private
+        if (provider === 'imdb.tt7100001') {
+          if (parentId === 'lib-movies') {
+            return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({ Items: [{ Id: 'm-priv', Type: 'Movie', Tags: [] }] }),
+            { status: 200 },
+          );
+        }
+
+        // tt7100002 sits in included library lib-movies, but carries excluded tag "Private"
+        if (provider === 'imdb.tt7100002') {
+          return new Response(
+            JSON.stringify({ Items: [{ Id: 'm-tagged', Type: 'Movie', Tags: ['Private'] }] }),
+            { status: 200 },
+          );
+        }
+
+        // tt7100003 sits in included library lib-movies with no excluded tags (should stay blocked)
+        if (provider === 'imdb.tt7100003') {
+          return new Response(
+            JSON.stringify({ Items: [{ Id: 'm-visible', Type: 'Movie', Tags: ['Public'] }] }),
+            { status: 200 },
+          );
+        }
+      }
+
+      return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    const { runtime, adminCookie, aliceCookie, bobId } = await setupRuntime({
+      jellyfinFetch: mockJellyfin,
+    });
+    const { app, db } = runtime;
+
+    // Seed a prior completed request by Bob for tt7100001 and tt7100002 to prove local DB does NOT leak hidden items
+    const now = Date.now();
+    db.query(
+      `INSERT INTO requests (user_id, media_type, imdb_id, title, status, created_at, updated_at)
+       VALUES (?, 'movie', 'tt7100001', 'Hidden Library Movie', 'available', ?, ?)`,
+    ).run(bobId, now, now);
+    db.query(
+      `INSERT INTO request_items (request_id, season_key, episode_key, status, fulfillment_method, created_at, updated_at)
+       VALUES (1, -1, -1, 'available', 'external', ?, ?)`,
+    ).run(now, now);
+
+    db.query(
+      `INSERT INTO requests (user_id, media_type, imdb_id, title, status, created_at, updated_at)
+       VALUES (?, 'movie', 'tt7100002', 'Hidden Tagged Movie', 'available', ?, ?)`,
+    ).run(bobId, now, now);
+    db.query(
+      `INSERT INTO request_items (request_id, season_key, episode_key, status, fulfillment_method, created_at, updated_at)
+       VALUES (2, -1, -1, 'available', 'external', ?, ?)`,
+    ).run(now, now);
+
+    const putSettings = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: 'jf-key-req-filter',
+        jellyfinExcludedLibraryIds: ['lib-private'],
+        jellyfinExcludedTags: ['private'],
+      }),
+    });
+    expect(putSettings.status).toBe(200);
+
+    // 1) Normal user Alice CAN request movie hidden by excluded library (not skipped as In Jellyfin)
+    const libHiddenReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100001',
+        title: 'Hidden Library Movie',
+        year: '2023',
+      }),
+    });
+    expect(libHiddenReq.status).toBe(201);
+    const libHiddenBody = (await libHiddenReq.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedLibraryCount: number;
+      skippedDuplicateCount: number;
+    };
+    expect(libHiddenBody.request).not.toBeNull();
+    expect(libHiddenBody.addedCount).toBe(1);
+    expect(libHiddenBody.skippedLibraryCount).toBe(0);
+
+    // 2) Normal user Alice CAN request movie hidden by excluded tag
+    const tagHiddenReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100002',
+        title: 'Hidden Tagged Movie',
+        year: '2024',
+      }),
+    });
+    expect(tagHiddenReq.status).toBe(201);
+    const tagHiddenBody = (await tagHiddenReq.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedLibraryCount: number;
+    };
+    expect(tagHiddenBody.request).not.toBeNull();
+    expect(tagHiddenBody.addedCount).toBe(1);
+    expect(tagHiddenBody.skippedLibraryCount).toBe(0);
+
+    // 3) Visible movie in included library without excluded tags is still skipped under skippedLibraryCount
+    const visibleReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100003',
+        title: 'Visible Movie',
+        year: '2024',
+      }),
+    });
+    expect(visibleReq.status).toBe(200);
+    expect(await visibleReq.json()).toEqual({
+      request: null,
+      addedCount: 0,
+      skippedDuplicateCount: 0,
+      skippedLibraryCount: 1,
+    });
+  });
 });

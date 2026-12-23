@@ -23,6 +23,36 @@ export interface JellyfinDraft {
   jellyfinUrl: string;
   apiKeyInput: string;
   clearApiKey: boolean;
+  jellyfinExcludedLibraryIds?: string[];
+  jellyfinExcludedTags?: string[];
+}
+
+export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawId of ids) {
+    const trimmed = rawId.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+export function normalizeExcludedTags(tags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawTag of tags) {
+    const cleaned = rawTag.trim().toLowerCase();
+    if (cleaned.length === 0 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+  }
+  return normalized;
+}
+
+export function parseExcludedTagInput(rawInput: string): string[] {
+  return normalizeExcludedTags(rawInput.split(','));
 }
 
 export interface DownloaderDraft {
@@ -75,6 +105,16 @@ export function buildJellyfinUpdatePayload(draft: JellyfinDraft): UpdateSettings
     payload.clearJellyfinApiKey = true;
   } else if (trimmedKey.length > 0) {
     payload.jellyfinApiKey = trimmedKey;
+  }
+
+  if (draft.jellyfinExcludedLibraryIds !== undefined) {
+    payload.jellyfinExcludedLibraryIds = normalizeExcludedLibraryIds(
+      draft.jellyfinExcludedLibraryIds,
+    );
+  }
+
+  if (draft.jellyfinExcludedTags !== undefined) {
+    payload.jellyfinExcludedTags = normalizeExcludedTags(draft.jellyfinExcludedTags);
   }
 
   return payload;

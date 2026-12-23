@@ -237,5 +237,93 @@ describe('Admin Write-Only Settings API', () => {
       body: JSON.stringify({ aiostreamsManifestUrl: null }),
     });
     expect(nullSecret.status).toBe(400);
+
+    const emptyExcludedLib = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ jellyfinExcludedLibraryIds: ['   '] }),
+    });
+    expect(emptyExcludedLib.status).toBe(400);
+
+    const emptyExcludedTag = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ jellyfinExcludedTags: [''] }),
+    });
+    expect(emptyExcludedTag.status).toBe(400);
+  });
+
+  test('persists, normalizes, and round-trips jellyfinExcludedLibraryIds and jellyfinExcludedTags', async () => {
+    const { app, db } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    // Defaults are empty arrays
+    const initRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as {
+      settings: {
+        jellyfinExcludedLibraryIds: string[];
+        jellyfinExcludedTags: string[];
+      };
+    };
+    expect(initBody.settings.jellyfinExcludedLibraryIds).toEqual([]);
+    expect(initBody.settings.jellyfinExcludedTags).toEqual([]);
+
+    // Trims, deduplicates, and normalizes tags to lowercase
+    const putRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinExcludedLibraryIds: [' lib-private ', 'lib-archive', 'lib-private'],
+        jellyfinExcludedTags: [' Private ', 'HIDDEN', 'private', 'Kids-Only '],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const putBody = (await putRes.json()) as {
+      settings: {
+        jellyfinExcludedLibraryIds: string[];
+        jellyfinExcludedTags: string[];
+      };
+    };
+    expect(putBody.settings.jellyfinExcludedLibraryIds).toEqual(['lib-private', 'lib-archive']);
+    expect(putBody.settings.jellyfinExcludedTags).toEqual(['private', 'hidden', 'kids-only']);
+
+    // Persisted in DB and preserved across unrelated PUT updates
+    const unrelatedRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 5 }),
+    });
+    expect(unrelatedRes.status).toBe(200);
+
+    const getRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      settings: {
+        jellyfinExcludedLibraryIds: string[];
+        jellyfinExcludedTags: string[];
+        maxConcurrentDownloads: number;
+      };
+    };
+    expect(getBody.settings.jellyfinExcludedLibraryIds).toEqual(['lib-private', 'lib-archive']);
+    expect(getBody.settings.jellyfinExcludedTags).toEqual(['private', 'hidden', 'kids-only']);
+    expect(getBody.settings.maxConcurrentDownloads).toBe(5);
+
+    const raw = getRawSettings(db);
+    expect(raw.jellyfinExcludedLibraryIds).toEqual(['lib-private', 'lib-archive']);
+    expect(raw.jellyfinExcludedTags).toEqual(['private', 'hidden', 'kids-only']);
+
+    // Explicit empty arrays clear exclusions
+    const clearRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinExcludedLibraryIds: [],
+        jellyfinExcludedTags: [],
+      }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(getRawSettings(db).jellyfinExcludedLibraryIds).toEqual([]);
+    expect(getRawSettings(db).jellyfinExcludedTags).toEqual([]);
   });
 });

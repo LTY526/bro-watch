@@ -29,7 +29,7 @@ import {
   type DownloadManager,
 } from './downloader';
 import {
-  checkJellyfinAvailability,
+  evaluateJellyfinAvailability,
   type JellyfinAvailabilityCache,
 } from './jellyfin';
 import {
@@ -620,10 +620,11 @@ export class RequestsService {
     }
 
     // Async cached Jellyfin + local library availability check before opening sync SQLite tx
-    const availability = await checkJellyfinAvailability(this.db, normalizedImdbId, {
+    const availabilityEval = await evaluateJellyfinAvailability(this.db, normalizedImdbId, {
       fetchFn: this.jellyfinFetch,
       cache: this.jellyfinAvailabilityCache,
     });
+    const availability = availabilityEval.result;
 
     const externalLibraryEpisodes = new Set<string>(
       availability.episodes.map((e) => `${e.season}:${e.episode}`),
@@ -657,7 +658,8 @@ export class RequestsService {
         }
       }
 
-      // Re-check local available items inside the transaction so concurrent completions are seen
+      // Re-check local available items inside the transaction so concurrent completions are seen,
+      // while never leaking items explicitly hidden by Jellyfin library/tag exclusion filters.
       const localAvailableRows = this.db
         .query<{ season_key: number; episode_key: number }, [string]>(
           `SELECT ri.season_key, ri.episode_key
@@ -671,9 +673,17 @@ export class RequestsService {
       const libraryEpisodeKeys = new Set<string>(externalLibraryEpisodes);
       for (const row of localAvailableRows) {
         if (row.season_key === -1 && row.episode_key === -1) {
-          movieInLibrary = true;
+          if (!availabilityEval.suppressLocalMovie) {
+            movieInLibrary = true;
+          }
         } else {
-          libraryEpisodeKeys.add(`${row.season_key}:${row.episode_key}`);
+          const epKey = `${row.season_key}:${row.episode_key}`;
+          if (
+            !availabilityEval.suppressAllLocalEpisodes &&
+            !availabilityEval.suppressedEpisodeKeys.has(epKey)
+          ) {
+            libraryEpisodeKeys.add(epKey);
+          }
         }
       }
 
