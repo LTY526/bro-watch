@@ -609,7 +609,7 @@ export class ShellComponent implements OnDestroy {
     while (active?.firstChild) {
       active = active.firstChild;
     }
-    const title = active?.snapshot.data['title'];
+    const title = active?.snapshot?.data?.['title'];
     return typeof title === 'string' && title.length > 0 ? title : 'bro-watch';
   }
 

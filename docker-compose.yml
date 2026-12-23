@@ -1,0 +1,26 @@
+services:
+  bro-watch:
+    image: ghcr.io/lty526/bro-watch:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: bro-watch
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - PUID=1000 # Use 99 on Unraid
+      - PGID=1000 # Use 100 on Unraid
+      - UMASK=022
+      - TZ=UTC
+      - MEDIA_ROOTS=/media/movies,/media/tv
+      - COOKIE_SECURE=auto
+      - TRUST_PROXY=true
+      # Optional first-run admin bootstrap (otherwise use the built-in web Setup Wizard):
+      # - ADMIN_USERNAME=admin
+      # - ADMIN_PASSWORD=change-me-at-least-8-chars
+    volumes:
+      # Store /config on a local SSD/cache drive (avoid network shares for SQLite WAL)
+      - ./data/config:/config
+      # Mount one or more media library roots matching your Jellyfin container layout
+      - ./data/media/movies:/media/movies
+      - ./data/media/tv:/media/tv

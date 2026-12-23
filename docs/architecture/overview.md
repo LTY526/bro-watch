@@ -1,0 +1,80 @@
+# bro-watch Architecture Overview
+
+`bro-watch` is a single-container self-hosted web application pairing a **Bun + TypeScript + Hono** backend with an embedded **SQLite** database (`bun:sqlite`), bundled **`aria2c`** download engine, and a static **Angular 22 + Spartan UI + Tailwind CSS v4** frontend.
+
+## System Topology
+
+```mermaid
+flowchart LR
+  Browser["Browser (Angular 22 SPA)"]
+  Proxy["Optional Reverse Proxy / LAN"]
+  Entry["PID 1: docker-entrypoint.sh"]
+  Bun["Bun + Hono Server (:8080)"]
+  Aria2["aria2c JSON-RPC (127.0.0.1:6800)"]
+  DB[("SQLite WAL (/config/bro-watch.db)")]
+  Media["Mounted Media Roots (/media/*)"]
+  Catalog["Catalog Metadata API"]
+  Streams["Configured HTTP Stream Manifest"]
+  Jellyfin["Jellyfin Server"]
+
+  Browser --> Proxy --> Bun
+  Entry --> Bun
+  Entry --> Aria2
+  Bun --> DB
+  Bun --> Aria2
+  Aria2 --> Media
+  Bun --> Media
+  Bun --> Catalog
+  Bun --> Streams
+  Bun --> Jellyfin
+```
+
+## Single-Container Process Supervision
+
+`docker-entrypoint.sh` acts as PID 1 inside the Alpine-based runtime image (`oven/bun:1-alpine`):
+
+1. Maps or creates a runtime group and user for any numeric `PUID`/`PGID` (defaults `99:100`), applies `UMASK`, and sets `HOME=/config`.
+2. Ensures `/config` is owned by `PUID:PGID` (`0700`) and validates that every configured media root (`MEDIA_ROOTS` or `MEDIA_DIR`) exists and is writable without ever running recursive `chown -R` on media libraries. Only `<root>/.incomplete` is created/owned for per-mount atomic staging.
+3. Persists a `0600` random `ARIA2_RPC_SECRET` in `/config/aria2-rpc-secret` unless explicitly supplied via environment variable.
+4. Launches `aria2c` under `su-exec` bound strictly to `127.0.0.1:6800` **without** `--save-session` or `--input-file` (SQLite is the single source of truth), waits for JSON-RPC readiness, and launches `bun run /app/server/src/index.ts`.
+5. Traps `SIGTERM` and `SIGINT` to stop Bun (which checkpoints SQLite WAL via `PRAGMA wal_checkpoint(TRUNCATE)`) and `aria2c` within 10 seconds, and actively monitors both child PIDs so unexpected termination of either process stops the sibling and exits non-zero immediately.
+
+Health endpoints distinguish liveness and readiness:
+- `GET /api/health` — minimal `200 { ok: true }` liveness probe.
+- `GET /api/ready` — verifies SQLite write readiness, `aria2c` JSON-RPC connectivity, and `/config` + `MEDIA_ROOTS` directory writability, returning `503` if any check fails (used by Docker `HEALTHCHECK`).
+
+## Backend Module Map (`server/src/`)
+
+| Path | Responsibility |
+| --- | --- |
+| [index.ts](../../server/src/index.ts) | Composition root: opens SQLite, seeds optional initial admin, reconciles requests/downloads, registers feature routers, serves static Angular SPA with traversal/symlink protection and JSON `404` on unknown `/api/*` routes. |
+| [config.ts](../../server/src/config.ts) | Zod-validated environment configuration (`PORT`, `CONFIG_DIR`, `MEDIA_ROOTS`, `MEDIA_DIR`, `STATIC_DIR`, `COOKIE_SECURE`, `TRUST_PROXY`, `ADMIN_*`, `ARIA2_*`). |
+| [db.ts](../../server/src/db.ts) | `bun:sqlite` bootstrap (`WAL`, `foreign_keys = ON`, `busy_timeout = 5000`), `withImmediateTx()` (`BEGIN IMMEDIATE` + nested savepoints), idempotent migrations with automatic `VACUUM INTO` pre-migration backups. |
+| [auth.ts](../../server/src/auth.ts) | Argon2id password hashing (`Bun.password`), SHA-256 hashed session tokens, `COOKIE_SECURE=auto|true|false` with `TRUST_PROXY`, per-IP/per-username rate limiter, `Origin`/`Sec-Fetch-Site` CSRF guard, RBAC middleware, and session revocation. |
+| [security/redact.ts](../../server/src/security/redact.ts) | Central secret scrubber removing manifest URLs, signed stream URLs, tokens, headers, and API keys from logs, errors, and persisted messages. |
+| [events/bus.ts](../../server/src/events/bus.ts) & [events/outbox.ts](../../server/src/events/outbox.ts) | Post-commit typed `DomainEventBus` (with listener error isolation) and durable SQLite `event_jobs` outbox supporting same-transaction insertion, dedupe coalescing, startup stale-lease recovery, exponential backoff, and dead-letter retry. |
+| [services/cinemeta.ts](../../server/src/services/cinemeta.ts) | Catalog search and title metadata client with 10-minute bounded TTL cache, IMDb ID validation (`^tt\d+$`), `Season 00` Specials, air-date flags, and episode deduplication. |
+| [services/aiostreams.ts](../../server/src/services/aiostreams.ts) | Manifest normalizer, structured stream metadata parser (`streamData` → `behaviorHints` → text fallbacks), HTTP(S)-only playable filter, header sanitizer, and per-season corroborated batch matcher. |
+| [services/filesystem.ts](../../server/src/services/filesystem.ts) | Multi-mount canonical path confinement (`realpath` ancestor resolution), `.incomplete` exclusion, shared deterministic Jellyfin filename sanitizer, no-clobber collision checks, and same-mount atomic move with `EXDEV` fallback. |
+| [services/media-validator.ts](../../server/src/services/media-validator.ts) | Pre-move completion validator checking absence of `.aria2` control files, symlinks, allowed media extensions, binary container magic bytes (rejecting HTML/XML/JSON/text error pages), minimum size, and expected-size ratio. |
+| [services/aria2.ts](../../server/src/services/aria2.ts) & [services/downloader.ts](../../server/src/services/downloader.ts) | `DownloaderAdapter` + `Aria2Adapter` JSON-RPC client and `DownloadManager` orchestrating staging, polling, validation, atomic moves, DB-authoritative startup reconciliation, fresh-URL retry re-fetching, and in-transaction linked request rollups. |
+| [services/request-rollup.ts](../../server/src/services/request-rollup.ts) & [services/requests.ts](../../server/src/services/requests.ts) | Deterministic parent request status/count rollups, graceful duplicate & Jellyfin-library deduplication, and single-transaction atomic fulfillment (`download`, `external`, `decline`, `pending`) with `Idempotency-Key` and optimistic `expectedVersion` locking. |
+| [services/jellyfin.ts](../../server/src/services/jellyfin.ts) & [listeners/jellyfin.ts](../../server/src/listeners/jellyfin.ts) | Cached Jellyfin IMDb library availability lookups, path-segment prefix mapping, and debounced per-root `/Library/Media/Updated` refresh worker (falling back to `/Library/Refresh` on transport/HTTP errors). |
+| [listeners/sse.ts](../../server/src/listeners/sse.ts) | Role-scoped per-user SSE broker (`/api/downloads/events` for admins, `/api/requests/events` for normal users) with 25s heartbeats, proxy buffering headers, 60s session/role revalidation, and immediate disconnect on session revocation. |
+| `routes/*.ts` | Thin Hono feature routers (`auth`, `users`, `settings`, `catalog`, `aiostreams`, `jellyfin`, `files`, `downloads`, `requests`, `outbox`). |
+
+## Frontend Module Map (`web/src/`)
+
+| Path | Responsibility |
+| --- | --- |
+| [app.routes.ts](../../web/src/app/app.routes.ts) | Lazy-loaded routes protected by functional guards (`noSetupGuard`, `guestGuard`, `authGuard`, `adminGuard`). |
+| `app/core/` | Typed API models (`models.ts`), HTTP client (`api.service.ts`), signal-based auth store (`auth.service.ts`), dark/light theme manager (`theme.service.ts`), live SSE + reconnect snapshot store (`downloads-store.service.ts`), and shell queue badge state (`queue-state.service.ts`). |
+| [layout/shell.component.ts](../../web/src/app/layout/shell.component.ts) | Responsive desktop collapsible sidebar, sticky topbar with slide-over Quick Queue sheet, and mobile horizontal tab navigation. |
+| `app/features/` | Lazy-loaded views for `auth` (`setup`, `login`), `search`, `title` (`title`, `source-picker`, `folder-browser`, `request-dialog`), `requests`, `downloads`, `users`, and `settings`. |
+| `web/libs/ui/` | Spartan UI Helm primitives styled with Tailwind CSS v4 (Midnight Slate dark palette, neutral light surfaces, Ocean Teal accent). |
+
+## Data Integrity & Transaction Contracts
+
+1. **Authoritative in-transaction rollups:** Every request item or linked download mutation runs inside `BEGIN IMMEDIATE` SQLite transactions that synchronously recompute `requests.status`, `requests.fulfillment_mode`, and `requests.version`. On boot, `reconcileRequestsOnStartup` repairs any drifted parent summary.
+2. **Post-commit side effects:** In-memory `DomainEventBus` listeners fire strictly after transaction commit, while durable external side effects (Jellyfin refreshes) are enqueued into `event_jobs` inside the same transaction.
+3. **Write-only secret hygiene:** `GET /api/settings` returns only boolean flags (`hasAIOStreamsUrl`, `hasJellyfinApiKey`) and a masked host hint (`aiostreamsHostHint`). All logs, error responses, and persisted failure strings pass through `redactSecrets()`.
