@@ -6,6 +6,9 @@ import {
   buildStreamAddonUpdatePayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  normalizeExcludedLibraryIds,
+  normalizeExcludedTags,
+  parseExcludedTagInput,
   slugifyRootId,
 } from './settings-payload';
 
@@ -153,5 +156,39 @@ describe('Write-Only Settings Payload Builders', () => {
     expect(slugifyRootId('Movies', [])).toBe('movies');
     expect(slugifyRootId('Movies', ['movies'])).toBe('movies-2');
     expect(slugifyRootId('4K Movies!', ['4k-movies', '4k-movies-2'])).toBe('4k-movies-3');
+  });
+
+  it('normalizes and serializes jellyfinExcludedLibraryIds and jellyfinExcludedTags in Jellyfin payload', () => {
+    const payload = buildJellyfinUpdatePayload({
+      jellyfinEnabled: true,
+      jellyfinUrl: 'http://192.168.1.10:8096',
+      apiKeyInput: '',
+      clearApiKey: false,
+      jellyfinExcludedLibraryIds: [' lib-private ', '', 'lib-archive', 'lib-private', '   '],
+      jellyfinExcludedTags: [' Private ', 'HIDDEN', 'private', '', 'Kids-Only '],
+    });
+
+    expect(payload).toEqual({
+      jellyfinEnabled: true,
+      jellyfinUrl: 'http://192.168.1.10:8096',
+      jellyfinExcludedLibraryIds: ['lib-private', 'lib-archive'],
+      jellyfinExcludedTags: ['private', 'hidden', 'kids-only'],
+    });
+  });
+
+  it('parses comma-separated excluded tag input and normalizes library IDs and tags', () => {
+    expect(parseExcludedTagInput(' Private, HIDDEN , , private ,  archive ')).toEqual([
+      'private',
+      'hidden',
+      'archive',
+    ]);
+    expect(normalizeExcludedLibraryIds([' lib-a ', 'lib-b', 'lib-a', ''])).toEqual([
+      'lib-a',
+      'lib-b',
+    ]);
+    expect(normalizeExcludedTags([' TagOne ', 'tagone', 'TAGTWO', '   '])).toEqual([
+      'tagone',
+      'tagtwo',
+    ]);
   });
 });

@@ -7,6 +7,7 @@ import { getRawSettings } from '../routes/settings';
 import {
   mapContainerToJellyfinPath,
   notifyJellyfinLibrary,
+  type JellyfinAvailabilityCache,
   type JellyfinFetchOptions,
 } from '../services/jellyfin';
 
@@ -30,6 +31,7 @@ export interface RegisterJellyfinListenerDeps extends JellyfinFetchOptions {
   db: Database;
   eventBus: DomainEventBus;
   outboxWorker: OutboxWorker;
+  availabilityCache?: JellyfinAvailabilityCache;
   debounceMs?: number;
 }
 
@@ -131,7 +133,7 @@ export function enqueueJellyfinRefresh(
 }
 
 export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): () => void {
-  const { db, eventBus, outboxWorker, fetchFn, timeoutMs, debounceMs } = deps;
+  const { db, eventBus, outboxWorker, availabilityCache, fetchFn, timeoutMs, debounceMs } = deps;
 
   outboxWorker.registerHandler(JELLYFIN_REFRESH_EVENT, async (_job, payload) => {
     const parsed = (payload ?? {}) as Partial<JellyfinRefreshJobPayload>;
@@ -140,9 +142,10 @@ export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): ()
         ? parsed.targetPath.trim()
         : '/';
     await notifyJellyfinLibrary(db, targetPath, { fetchFn, timeoutMs });
+    availabilityCache?.clear();
   });
 
-  const unsubscribe = eventBus.on('request.fulfilled', (payload) => {
+  const unsubscribeFulfilled = eventBus.on('request.fulfilled', (payload) => {
     if (
       !payload.triggerJellyfinRefresh ||
       payload.method === 'download' ||
@@ -162,7 +165,12 @@ export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): ()
     });
   });
 
+  const unsubscribeCompleted = eventBus.on('download.completed', () => {
+    availabilityCache?.clear();
+  });
+
   return () => {
-    unsubscribe();
+    unsubscribeFulfilled();
+    unsubscribeCompleted();
   };
 }

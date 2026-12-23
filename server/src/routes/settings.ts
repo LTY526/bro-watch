@@ -23,6 +23,8 @@ export interface RawSettings {
   jellyfinUrl: string | null;
   jellyfinApiKey: string | null;
   jellyfinNamingEnabled: boolean;
+  jellyfinExcludedLibraryIds: string[];
+  jellyfinExcludedTags: string[];
   libraryRoots: LibraryRootSetting[];
   maxConcurrentDownloads: number;
   downloadSplit: number;
@@ -37,6 +39,8 @@ export interface PublicSettings {
   jellyfinUrl: string | null;
   hasJellyfinApiKey: boolean;
   jellyfinNamingEnabled: boolean;
+  jellyfinExcludedLibraryIds: string[];
+  jellyfinExcludedTags: string[];
   libraryRoots: LibraryRootSetting[];
   maxConcurrentDownloads: number;
   downloadSplit: number;
@@ -46,6 +50,31 @@ export interface PublicSettings {
 
 export interface SettingsRouterDeps {
   db: Database;
+  onJellyfinSettingsChanged?: () => void;
+}
+
+export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawId of ids) {
+    const trimmed = rawId.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+export function normalizeExcludedTags(tags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawTag of tags) {
+    const cleaned = rawTag.trim().toLowerCase();
+    if (cleaned.length === 0 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+  }
+  return normalized;
 }
 
 const DEFAULT_RAW_SETTINGS: RawSettings = {
@@ -54,6 +83,8 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   jellyfinUrl: null,
   jellyfinApiKey: null,
   jellyfinNamingEnabled: true,
+  jellyfinExcludedLibraryIds: [],
+  jellyfinExcludedTags: [],
   libraryRoots: [],
   maxConcurrentDownloads: 3,
   downloadSplit: 16,
@@ -100,6 +131,16 @@ const putSettingsSchema = z
     jellyfinApiKey: z.string().max(512).optional(),
     clearJellyfinApiKey: z.boolean().optional(),
     jellyfinNamingEnabled: z.boolean().optional(),
+    jellyfinExcludedLibraryIds: z
+      .array(z.string().trim().min(1, 'Excluded library ID cannot be empty').max(128))
+      .max(200)
+      .transform((ids) => normalizeExcludedLibraryIds(ids))
+      .optional(),
+    jellyfinExcludedTags: z
+      .array(z.string().trim().min(1, 'Excluded tag cannot be empty').max(128))
+      .max(200)
+      .transform((tags) => normalizeExcludedTags(tags))
+      .optional(),
     libraryRoots: z
       .array(libraryRootSchema)
       .max(64)
@@ -185,6 +226,20 @@ export function getRawSettings(db: Database): RawSettings {
       ? (stored.get('jellyfinNamingEnabled') as boolean)
       : DEFAULT_RAW_SETTINGS.jellyfinNamingEnabled;
 
+  const rawExcludedLibraryIds = stored.get('jellyfinExcludedLibraryIds');
+  const jellyfinExcludedLibraryIds = Array.isArray(rawExcludedLibraryIds)
+    ? normalizeExcludedLibraryIds(
+        rawExcludedLibraryIds.filter((item): item is string => typeof item === 'string'),
+      )
+    : DEFAULT_RAW_SETTINGS.jellyfinExcludedLibraryIds;
+
+  const rawExcludedTags = stored.get('jellyfinExcludedTags');
+  const jellyfinExcludedTags = Array.isArray(rawExcludedTags)
+    ? normalizeExcludedTags(
+        rawExcludedTags.filter((item): item is string => typeof item === 'string'),
+      )
+    : DEFAULT_RAW_SETTINGS.jellyfinExcludedTags;
+
   const rawRoots = stored.get('libraryRoots');
   const parsedRoots = z.array(libraryRootSchema).safeParse(rawRoots);
   const libraryRoots = parsedRoots.success ? parsedRoots.data : DEFAULT_RAW_SETTINGS.libraryRoots;
@@ -215,6 +270,8 @@ export function getRawSettings(db: Database): RawSettings {
     jellyfinUrl,
     jellyfinApiKey,
     jellyfinNamingEnabled,
+    jellyfinExcludedLibraryIds,
+    jellyfinExcludedTags,
     libraryRoots,
     maxConcurrentDownloads,
     downloadSplit,
@@ -231,6 +288,8 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     jellyfinUrl: raw.jellyfinUrl,
     hasJellyfinApiKey: Boolean(raw.jellyfinApiKey),
     jellyfinNamingEnabled: raw.jellyfinNamingEnabled,
+    jellyfinExcludedLibraryIds: raw.jellyfinExcludedLibraryIds,
+    jellyfinExcludedTags: raw.jellyfinExcludedTags,
     libraryRoots: raw.libraryRoots,
     maxConcurrentDownloads: raw.maxConcurrentDownloads,
     downloadSplit: raw.downloadSplit,
@@ -264,7 +323,7 @@ function upsertSetting(db: Database, key: string, value: unknown, now: number): 
 export function createSettingsRouter(
   deps: SettingsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db } = deps;
+  const { db, onJellyfinSettingsChanged } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -333,6 +392,9 @@ export function createSettingsRouter(
         jellyfinUrl: nextJellyfinUrl,
         jellyfinApiKey: nextJellyfinApiKey,
         jellyfinNamingEnabled: input.jellyfinNamingEnabled ?? current.jellyfinNamingEnabled,
+        jellyfinExcludedLibraryIds:
+          input.jellyfinExcludedLibraryIds ?? current.jellyfinExcludedLibraryIds,
+        jellyfinExcludedTags: input.jellyfinExcludedTags ?? current.jellyfinExcludedTags,
         libraryRoots: input.libraryRoots ?? current.libraryRoots,
         maxConcurrentDownloads: input.maxConcurrentDownloads ?? current.maxConcurrentDownloads,
         downloadSplit: input.downloadSplit ?? current.downloadSplit,
@@ -346,6 +408,18 @@ export function createSettingsRouter(
 
       return next;
     });
+
+    const touchedJellyfinSettings =
+      input.jellyfinEnabled !== undefined ||
+      input.jellyfinUrl !== undefined ||
+      input.jellyfinApiKey !== undefined ||
+      input.clearJellyfinApiKey !== undefined ||
+      input.jellyfinExcludedLibraryIds !== undefined ||
+      input.jellyfinExcludedTags !== undefined;
+
+    if (touchedJellyfinSettings) {
+      onJellyfinSettingsChanged?.();
+    }
 
     return c.json({ settings: toPublicSettings(updatedRaw) }, 200);
   });

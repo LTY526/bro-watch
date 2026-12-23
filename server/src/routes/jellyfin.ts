@@ -7,7 +7,9 @@ import {
   type AuthVariables,
 } from '../auth';
 import {
+  JellyfinServiceError,
   checkJellyfinAvailability,
+  listJellyfinLibraries,
   testJellyfinConnection,
   type JellyfinAvailabilityCache,
 } from '../services/jellyfin';
@@ -59,6 +61,63 @@ export function createJellyfinTestRouter(
 
     const result = await testJellyfinConnection(db, parsed.data, { fetchFn, timeoutMs });
     return c.json(result, 200);
+  });
+
+  return router;
+}
+
+export function createJellyfinAdminRouter(
+  deps: JellyfinRoutesDeps,
+): Hono<{ Variables: AuthVariables }> {
+  const { db, fetchFn, timeoutMs } = deps;
+  const router = new Hono<{ Variables: AuthVariables }>();
+  const requireAuth = createRequireAuth(db);
+  const requireAdmin = createRequireAdmin();
+
+  router.use('*', requireAuth, requireAdmin);
+
+  router.get('/libraries', async (c) => {
+    try {
+      const libraries = await listJellyfinLibraries(db, undefined, { fetchFn, timeoutMs });
+      return c.json({ libraries }, 200);
+    } catch (err) {
+      if (err instanceof JellyfinServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      return c.json({ error: 'Failed to load Jellyfin libraries' }, 502);
+    }
+  });
+
+  router.post('/libraries', async (c) => {
+    let body: unknown = {};
+    const contentLength = c.req.header('content-length');
+    const contentType = c.req.header('content-type') ?? '';
+
+    if (contentType.includes('application/json') || (contentLength && Number(contentLength) > 0)) {
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'Invalid JSON body' }, 400);
+      }
+    }
+
+    const parsed = testJellyfinSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid Jellyfin libraries payload' },
+        400,
+      );
+    }
+
+    try {
+      const libraries = await listJellyfinLibraries(db, parsed.data, { fetchFn, timeoutMs });
+      return c.json({ libraries }, 200);
+    } catch (err) {
+      if (err instanceof JellyfinServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      return c.json({ error: 'Failed to load Jellyfin libraries' }, 502);
+    }
   });
 
   return router;

@@ -218,31 +218,42 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
   test('gracefully deduplicates user requests and skips Jellyfin library items without double-counting or 409', async () => {
     const mockJellyfin = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('AnyProviderIdEquals=imdb.tt0133093')) {
-        return new Response(
-          JSON.stringify({ Items: [{ Id: 'm-1', Type: 'Movie', Name: 'The Matrix' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.includes('AnyProviderIdEquals=imdb.tt0903747')) {
-        return new Response(
-          JSON.stringify({ Items: [{ Id: 's-1', Type: 'Series', Name: 'Test Drama' }] }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (url.includes('ParentId=s-1')) {
+      const parsed = new URL(String(input));
+      if (parsed.pathname === '/Items' && parsed.searchParams.get('ParentId') === 's-1') {
         return new Response(
           JSON.stringify({
             Items: [
               { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1 },
               { Id: 'ep-3', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 3 },
             ],
+            TotalRecordCount: 2,
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+      if (parsed.pathname === '/Items') {
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm-1',
+                Type: 'Movie',
+                Name: 'The Matrix',
+                ProviderIds: { Imdb: 'tt0133093' },
+              },
+              {
+                Id: 's-1',
+                Type: 'Series',
+                Name: 'Test Drama',
+                ProviderIds: { Imdb: 'tt0903747' },
+              },
+            ],
+            TotalRecordCount: 2,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ Items: [], TotalRecordCount: 0 }), { status: 200 });
     }) as typeof fetch;
 
     const { runtime, adminCookie, aliceCookie } = await setupRuntime({
@@ -1313,5 +1324,179 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     } finally {
       db.close();
     }
+  });
+
+  test('normal users can request titles hidden via excluded Jellyfin libraries or tags (without local availability leak)', async () => {
+    const mockJellyfin = (async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input));
+
+      if (parsed.pathname === '/Library/VirtualFolders') {
+        return new Response(
+          JSON.stringify([
+            { ItemId: 'lib-movies', Name: 'Movies', CollectionType: 'movies', Locations: ['/movies'] },
+            { ItemId: 'lib-private', Name: 'Private', CollectionType: 'movies', Locations: ['/private'] },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      if (parsed.pathname === '/Items') {
+        const parentId = parsed.searchParams.get('ParentId');
+
+        // lib-movies holds tt7100002 (tagged "Private") and tt7100003 (public)
+        if (parentId === 'lib-movies') {
+          return new Response(
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'm-tagged',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt7100002' },
+                  Tags: ['Private'],
+                },
+                {
+                  Id: 'm-visible',
+                  Type: 'Movie',
+                  ProviderIds: { Imdb: 'tt7100003' },
+                  Tags: ['Public'],
+                },
+              ],
+              TotalRecordCount: 2,
+            }),
+            { status: 200 },
+          );
+        }
+
+        // Unscoped /Items returns all libraries including tt7100001 in lib-private
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm-priv',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100001' },
+                Tags: [],
+              },
+              {
+                Id: 'm-tagged',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100002' },
+                Tags: ['Private'],
+              },
+              {
+                Id: 'm-visible',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt7100003' },
+                Tags: ['Public'],
+              },
+            ],
+            TotalRecordCount: 3,
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    const { runtime, adminCookie, aliceCookie, bobId } = await setupRuntime({
+      jellyfinFetch: mockJellyfin,
+    });
+    const { app, db } = runtime;
+
+    // Seed a prior completed request by Bob for tt7100001 and tt7100002 to prove local DB does NOT leak hidden items
+    const now = Date.now();
+    db.query(
+      `INSERT INTO requests (user_id, media_type, imdb_id, title, status, created_at, updated_at)
+       VALUES (?, 'movie', 'tt7100001', 'Hidden Library Movie', 'available', ?, ?)`,
+    ).run(bobId, now, now);
+    db.query(
+      `INSERT INTO request_items (request_id, season_key, episode_key, status, fulfillment_method, created_at, updated_at)
+       VALUES (1, -1, -1, 'available', 'external', ?, ?)`,
+    ).run(now, now);
+
+    db.query(
+      `INSERT INTO requests (user_id, media_type, imdb_id, title, status, created_at, updated_at)
+       VALUES (?, 'movie', 'tt7100002', 'Hidden Tagged Movie', 'available', ?, ?)`,
+    ).run(bobId, now, now);
+    db.query(
+      `INSERT INTO request_items (request_id, season_key, episode_key, status, fulfillment_method, created_at, updated_at)
+       VALUES (2, -1, -1, 'available', 'external', ?, ?)`,
+    ).run(now, now);
+
+    const putSettings = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: 'jf-key-req-filter',
+        jellyfinExcludedLibraryIds: ['lib-private'],
+        jellyfinExcludedTags: ['private'],
+      }),
+    });
+    expect(putSettings.status).toBe(200);
+
+    // 1) Normal user Alice CAN request movie hidden by excluded library (not skipped as In Jellyfin)
+    const libHiddenReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100001',
+        title: 'Hidden Library Movie',
+        year: '2023',
+      }),
+    });
+    expect(libHiddenReq.status).toBe(201);
+    const libHiddenBody = (await libHiddenReq.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedLibraryCount: number;
+      skippedDuplicateCount: number;
+    };
+    expect(libHiddenBody.request).not.toBeNull();
+    expect(libHiddenBody.addedCount).toBe(1);
+    expect(libHiddenBody.skippedLibraryCount).toBe(0);
+
+    // 2) Normal user Alice CAN request movie hidden by excluded tag
+    const tagHiddenReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100002',
+        title: 'Hidden Tagged Movie',
+        year: '2024',
+      }),
+    });
+    expect(tagHiddenReq.status).toBe(201);
+    const tagHiddenBody = (await tagHiddenReq.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedLibraryCount: number;
+    };
+    expect(tagHiddenBody.request).not.toBeNull();
+    expect(tagHiddenBody.addedCount).toBe(1);
+    expect(tagHiddenBody.skippedLibraryCount).toBe(0);
+
+    // 3) Visible movie in included library without excluded tags is still skipped under skippedLibraryCount
+    const visibleReq = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt7100003',
+        title: 'Visible Movie',
+        year: '2024',
+      }),
+    });
+    expect(visibleReq.status).toBe(200);
+    expect(await visibleReq.json()).toEqual({
+      request: null,
+      addedCount: 0,
+      skippedDuplicateCount: 0,
+      skippedLibraryCount: 1,
+    });
   });
 });

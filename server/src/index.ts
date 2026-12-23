@@ -26,7 +26,11 @@ import { createAuthRouter } from './routes/auth';
 import { createCatalogRouter } from './routes/catalog';
 import { createDownloadsRouter } from './routes/downloads';
 import { createFilesRouter } from './routes/files';
-import { createJellyfinTestRouter, createLibraryRouter } from './routes/jellyfin';
+import {
+  createJellyfinAdminRouter,
+  createJellyfinTestRouter,
+  createLibraryRouter,
+} from './routes/jellyfin';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
@@ -40,7 +44,7 @@ import {
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
 import { DownloadError, DownloadManager } from './services/downloader';
-import type { JellyfinAvailabilityCache } from './services/jellyfin';
+import { JellyfinAvailabilityCache } from './services/jellyfin';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
 export interface ReadinessCheckResult {
@@ -77,6 +81,7 @@ export interface AppRuntimeContext {
   downloadManager: DownloadManager;
   requestsService: RequestsService;
   sseBroker: SseBroker;
+  jellyfinAvailabilityCache: JellyfinAvailabilityCache;
 }
 
 export interface AppRuntime extends AppRuntimeContext {
@@ -323,6 +328,9 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       },
     });
 
+  const jellyfinAvailabilityCache =
+    options.jellyfinAvailabilityCache ?? new JellyfinAvailabilityCache();
+
   const requestsService =
     options.requestsService ??
     new RequestsService({
@@ -331,7 +339,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       downloadManager,
       eventBus,
       jellyfinFetch: options.jellyfinFetch,
-      jellyfinAvailabilityCache: options.jellyfinAvailabilityCache,
+      jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
     });
 
@@ -348,6 +356,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     db,
     eventBus,
     outboxWorker,
+    availabilityCache: jellyfinAvailabilityCache,
     fetchFn: options.jellyfinFetch,
     debounceMs: options.jellyfinDebounceMs,
   });
@@ -363,6 +372,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     downloadManager,
     requestsService,
     sseBroker,
+    jellyfinAvailabilityCache,
   };
 
   let closed = false;
@@ -436,13 +446,23 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     '/api/settings/test-jellyfin',
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
   );
-  app.route('/api/settings', createSettingsRouter({ db }));
+  app.route(
+    '/api/settings',
+    createSettingsRouter({
+      db,
+      onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
+    }),
+  );
+  app.route(
+    '/api/jellyfin',
+    createJellyfinAdminRouter({ db, fetchFn: options.jellyfinFetch }),
+  );
   app.route(
     '/api/library',
     createLibraryRouter({
       db,
       fetchFn: options.jellyfinFetch,
-      availabilityCache: options.jellyfinAvailabilityCache,
+      availabilityCache: jellyfinAvailabilityCache,
     }),
   );
   app.route('/api/files', createFilesRouter({ db, config }));

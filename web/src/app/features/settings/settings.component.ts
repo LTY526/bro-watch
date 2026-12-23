@@ -2,15 +2,19 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
-  lucideAlertTriangle,
   lucideCheckCircle2,
+  lucideEyeOff,
+  lucideFolder,
   lucideFolderPlus,
   lucideHardDrive,
+  lucideInfo,
   lucidePlus,
   lucideRefreshCw,
   lucideRotateCcw,
   lucideServer,
+  lucideTag,
   lucideTrash2,
+  lucideX,
 } from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
 import { HlmBadge } from '@spartan-ng/helm/badge';
@@ -21,6 +25,8 @@ import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { HlmTabs, HlmTabsContent, HlmTabsList, HlmTabsTrigger } from '@spartan-ng/helm/tabs';
 import { ApiError, ApiService } from '../../core/api.service';
 import type {
+  JellyfinLibrariesResponse,
+  JellyfinLibraryDTO,
   JellyfinTestResult,
   ManifestTestResult,
   MediaRootInfo,
@@ -39,6 +45,9 @@ import {
   buildStreamAddonUpdatePayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  normalizeExcludedLibraryIds,
+  normalizeExcludedTags,
+  parseExcludedTagInput,
   slugifyRootId,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
@@ -69,14 +78,18 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
     provideIcons({
       lucideCheckCircle2,
       lucideAlertCircle,
-      lucideAlertTriangle,
+      lucideInfo,
       lucidePlus,
       lucideTrash2,
       lucideRefreshCw,
       lucideRotateCcw,
       lucideHardDrive,
+      lucideFolder,
       lucideFolderPlus,
       lucideServer,
+      lucideEyeOff,
+      lucideTag,
+      lucideX,
     }),
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -489,7 +502,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                 placeholder="http://192.168.1.10:8096"
                 class="w-full font-mono text-xs"
                 [value]="jellyfinUrl()"
-                (input)="jellyfinUrl.set(asInputValue($event)); jellyfinTestResult.set(null)"
+                (input)="jellyfinUrl.set(asInputValue($event)); jellyfinTestResult.set(null); librariesError.set(null)"
               />
             </div>
 
@@ -541,12 +554,198 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               }
             </div>
 
-            <div hlmAlert class="border-amber-500/40 bg-amber-500/10">
-              <ng-icon name="lucideAlertTriangle" size="16" class="text-amber-500" />
-              <h3 hlmAlertTitle>Path mapping &amp; HTTP 204 caveat</h3>
-              <p hlmAlertDescription class="text-xs">
-                Jellyfin's <code class="font-mono">/Library/Media/Updated</code> endpoint returns HTTP <strong>204 No Content</strong> even when the reported path is not visible inside the Jellyfin container. Make sure each Library Root's <strong>Jellyfin Path</strong> under <em>Storage &amp; Naming</em> matches Jellyfin's mount layout on path-segment boundaries.
-              </p>
+            <div class="flex items-start gap-2.5 rounded-xl border border-border bg-muted/30 px-3.5 py-3 text-xs text-muted-foreground">
+              <ng-icon name="lucideInfo" size="15" class="mt-0.5 shrink-0 text-muted-foreground" />
+              <div class="space-y-0.5">
+                <div class="font-medium text-foreground">Tip: Auto library refresh path mapping</div>
+                <p>
+                  This is an informational note (not an error): if your Jellyfin container mounts media at a different path than <code class="font-mono text-foreground">bro-watch</code>, set each Library Root's optional <strong>Jellyfin Path</strong> under <em>Storage &amp; Naming</em> so automatic library refresh notifications target the exact path Jellyfin sees.
+                </p>
+              </div>
+            </div>
+
+            <!-- Availability Visibility (Hide Existing Media) -->
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <ng-icon name="lucideEyeOff" size="15" class="text-muted-foreground" />
+                  <h3 class="text-sm font-semibold">Availability Visibility (Hide Existing Media)</h3>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  Exclude specific Jellyfin libraries or item tags from <code class="font-mono text-foreground">In Jellyfin</code> badges and normal-user duplicate skipping. Hidden titles can still be requested normally.
+                </p>
+              </div>
+
+              <!-- Hidden Jellyfin Libraries -->
+              <div class="space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-semibold text-foreground">Hidden Jellyfin Libraries</div>
+                    <p class="text-[11px] text-muted-foreground">
+                      Check any library to hide its movies and shows from availability checks.
+                    </p>
+                  </div>
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    [disabled]="loadingLibraries()"
+                    (click)="loadJellyfinLibraries()"
+                  >
+                    <ng-icon
+                      name="lucideRefreshCw"
+                      size="13"
+                      [class.animate-spin]="loadingLibraries()"
+                    />
+                    {{ loadingLibraries() ? 'Loading…' : 'Load Libraries' }}
+                  </button>
+                </div>
+
+                @if (librariesError()) {
+                  <div hlmAlert variant="destructive">
+                    <ng-icon name="lucideAlertCircle" size="15" />
+                    <p hlmAlertDescription class="text-xs">{{ librariesError() }}</p>
+                  </div>
+                }
+
+                @if (librariesLoaded()) {
+                  @if (jellyfinLibraries().length === 0) {
+                    <div class="rounded-lg border border-dashed border-border bg-background/50 px-3 py-3 text-xs text-muted-foreground">
+                      No Jellyfin libraries were returned by the server.
+                    </div>
+                  } @else {
+                    <div class="grid gap-2 sm:grid-cols-2">
+                      @for (lib of jellyfinLibraries(); track lib.id) {
+                        <label
+                          class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-background/60 px-3 py-2.5 transition-colors hover:bg-muted/40"
+                        >
+                          <input
+                            type="checkbox"
+                            class="mt-0.5 h-4 w-4 rounded border-border accent-cyan-500"
+                            [checked]="isLibraryExcluded(lib.id)"
+                            (change)="toggleExcludedLibrary(lib.id, $event)"
+                          />
+                          <div class="min-w-0 flex-1 space-y-0.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <ng-icon name="lucideFolder" size="13" class="shrink-0 text-muted-foreground" />
+                              <span class="truncate text-xs font-medium text-foreground">{{ lib.name }}</span>
+                              @if (lib.collectionType) {
+                                <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                                  {{ lib.collectionType }}
+                                </span>
+                              }
+                            </div>
+                            @if (lib.locations.length > 0) {
+                              <div class="truncate font-mono text-[11px] text-muted-foreground">
+                                {{ lib.locations.join(', ') }}
+                              </div>
+                            }
+                            <div class="truncate font-mono text-[10px] text-muted-foreground/80">
+                              ID: {{ lib.id }}
+                            </div>
+                          </div>
+                        </label>
+                      }
+                    </div>
+                  }
+                }
+
+                @if (unmatchedExcludedLibraryIds().length > 0) {
+                  <div class="space-y-1.5">
+                    <div class="text-[11px] font-medium text-muted-foreground">
+                      {{
+                        librariesLoaded()
+                          ? 'Saved excluded library IDs not present on server:'
+                          : 'Saved excluded library IDs (click Load Libraries to view names):'
+                      }}
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      @for (libId of unmatchedExcludedLibraryIds(); track libId) {
+                        <span
+                          hlmBadge
+                          variant="secondary"
+                          class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 font-mono text-[11px]"
+                        >
+                          <span>{{ libId }}</span>
+                          <button
+                            type="button"
+                            class="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                            [attr.aria-label]="'Remove excluded library ID ' + libId"
+                            (click)="removeExcludedLibraryId(libId)"
+                          >
+                            <ng-icon name="lucideX" size="12" />
+                          </button>
+                        </span>
+                      }
+                    </div>
+                  </div>
+                }
+              </div>
+
+              <!-- Hidden Jellyfin Tags -->
+              <div class="space-y-2.5 border-t border-border/60 pt-3.5">
+                <div>
+                  <label for="jellyfin-excluded-tag-input" class="block text-xs font-semibold text-foreground">
+                    Hidden Jellyfin Tags
+                  </label>
+                  <p class="text-[11px] text-muted-foreground">
+                    Movies, shows, or episodes matching any tag below (case-insensitive) are hidden from availability checks.
+                  </p>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    hlmInput
+                    id="jellyfin-excluded-tag-input"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="e.g. private, hidden"
+                    class="min-w-[200px] flex-1 font-mono text-xs"
+                    [value]="excludedTagInput()"
+                    (input)="onExcludedTagInput($event)"
+                    (keydown)="onExcludedTagKeydown($event)"
+                  />
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    [disabled]="excludedTagInput().trim().length === 0"
+                    (click)="addExcludedTagsFromInput()"
+                  >
+                    <ng-icon name="lucidePlus" size="13" />
+                    Add
+                  </button>
+                </div>
+
+                @if (jellyfinExcludedTags().length === 0) {
+                  <p class="text-[11px] text-muted-foreground">
+                    No hidden tags configured. Press Enter or comma to add tags.
+                  </p>
+                } @else {
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (tag of jellyfinExcludedTags(); track tag) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 font-mono text-[11px]"
+                      >
+                        <ng-icon name="lucideTag" size="11" class="text-muted-foreground" />
+                        <span>{{ tag }}</span>
+                        <button
+                          type="button"
+                          class="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                          [attr.aria-label]="'Remove hidden tag ' + tag"
+                          (click)="removeExcludedTag(tag)"
+                        >
+                          <ng-icon name="lucideX" size="12" />
+                        </button>
+                      </span>
+                    }
+                  </div>
+                }
+              </div>
             </div>
 
             @if (jellyfinTestResult(); as result) {
@@ -823,9 +1022,21 @@ export class SettingsComponent implements OnInit {
   protected readonly jellyfinUrl = signal<string>('');
   protected readonly jellyfinApiKeyInput = signal<string>('');
   protected readonly clearJellyfinKey = signal<boolean>(false);
+  protected readonly jellyfinExcludedLibraryIds = signal<string[]>([]);
+  protected readonly jellyfinExcludedTags = signal<string[]>([]);
+  protected readonly excludedTagInput = signal<string>('');
+  protected readonly jellyfinLibraries = signal<JellyfinLibraryDTO[]>([]);
+  protected readonly librariesLoaded = signal<boolean>(false);
+  protected readonly loadingLibraries = signal<boolean>(false);
+  protected readonly librariesError = signal<string | null>(null);
   protected readonly savingJellyfin = signal<boolean>(false);
   protected readonly testingJellyfin = signal<boolean>(false);
   protected readonly jellyfinTestResult = signal<JellyfinTestResult | null>(null);
+
+  protected readonly unmatchedExcludedLibraryIds = computed(() => {
+    const loadedIds = new Set(this.jellyfinLibraries().map((lib) => lib.id));
+    return this.jellyfinExcludedLibraryIds().filter((id) => !loadedIds.has(id));
+  });
 
   // Downloader form state
   protected readonly maxConcurrentDownloads = signal<number>(3);
@@ -1012,6 +1223,7 @@ export class SettingsComponent implements OnInit {
       this.clearJellyfinKey.set(false);
     }
     this.jellyfinTestResult.set(null);
+    this.librariesError.set(null);
   }
 
   protected onClearJellyfinKeyToggle(event: Event): void {
@@ -1022,7 +1234,78 @@ export class SettingsComponent implements OnInit {
     }
   }
 
+  protected isLibraryExcluded(libraryId: string): boolean {
+    return this.jellyfinExcludedLibraryIds().includes(libraryId);
+  }
+
+  protected toggleExcludedLibrary(libraryId: string, event: Event): void {
+    const checked = (event.target as HTMLInputElement).checked;
+    this.jellyfinExcludedLibraryIds.update((list) =>
+      checked
+        ? normalizeExcludedLibraryIds([...list, libraryId])
+        : list.filter((id) => id !== libraryId),
+    );
+  }
+
+  protected removeExcludedLibraryId(libraryId: string): void {
+    this.jellyfinExcludedLibraryIds.update((list) => list.filter((id) => id !== libraryId));
+  }
+
+  protected async loadJellyfinLibraries(): Promise<void> {
+    this.loadingLibraries.set(true);
+    this.librariesError.set(null);
+    try {
+      const payload = buildTestJellyfinPayload(this.jellyfinUrl(), this.jellyfinApiKeyInput());
+      const res = await this.api.post<JellyfinLibrariesResponse>('/api/jellyfin/libraries', payload);
+      this.jellyfinLibraries.set(res.libraries);
+      this.librariesLoaded.set(true);
+    } catch (err) {
+      this.librariesError.set(
+        err instanceof ApiError ? err.message : 'Failed to load Jellyfin libraries.',
+      );
+    } finally {
+      this.loadingLibraries.set(false);
+    }
+  }
+
+  protected onExcludedTagInput(event: Event): void {
+    const val = this.asInputValue(event);
+    if (val.includes(',')) {
+      const parts = val.split(',');
+      const trailing = parts.pop() ?? '';
+      const toAdd = parseExcludedTagInput(parts.join(','));
+      if (toAdd.length > 0) {
+        this.jellyfinExcludedTags.update((list) => normalizeExcludedTags([...list, ...toAdd]));
+      }
+      this.excludedTagInput.set(trailing);
+      return;
+    }
+    this.excludedTagInput.set(val);
+  }
+
+  protected onExcludedTagKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' || event.key === ',') {
+      event.preventDefault();
+      this.addExcludedTagsFromInput();
+    }
+  }
+
+  protected addExcludedTagsFromInput(): void {
+    const parsed = parseExcludedTagInput(this.excludedTagInput());
+    if (parsed.length > 0) {
+      this.jellyfinExcludedTags.update((list) => normalizeExcludedTags([...list, ...parsed]));
+    }
+    this.excludedTagInput.set('');
+  }
+
+  protected removeExcludedTag(tag: string): void {
+    this.jellyfinExcludedTags.update((list) => list.filter((item) => item !== tag));
+  }
+
   protected async saveJellyfinSettings(): Promise<void> {
+    if (this.excludedTagInput().trim().length > 0) {
+      this.addExcludedTagsFromInput();
+    }
     this.savingJellyfin.set(true);
     try {
       const payload = buildJellyfinUpdatePayload({
@@ -1030,6 +1313,8 @@ export class SettingsComponent implements OnInit {
         jellyfinUrl: this.jellyfinUrl(),
         apiKeyInput: this.jellyfinApiKeyInput(),
         clearApiKey: this.clearJellyfinKey(),
+        jellyfinExcludedLibraryIds: this.jellyfinExcludedLibraryIds(),
+        jellyfinExcludedTags: this.jellyfinExcludedTags(),
       });
       const res = await this.api.put<SettingsResponse>('/api/settings', payload);
       this.hydrateFromPublicSettings(res.settings);
@@ -1173,6 +1458,9 @@ export class SettingsComponent implements OnInit {
     this.jellyfinUrl.set(s.jellyfinUrl ?? '');
     this.jellyfinApiKeyInput.set('');
     this.clearJellyfinKey.set(false);
+    this.jellyfinExcludedLibraryIds.set(normalizeExcludedLibraryIds(s.jellyfinExcludedLibraryIds ?? []));
+    this.jellyfinExcludedTags.set(normalizeExcludedTags(s.jellyfinExcludedTags ?? []));
+    this.excludedTagInput.set('');
 
     this.maxConcurrentDownloads.set(s.maxConcurrentDownloads);
     this.downloadSplit.set(s.downloadSplit);

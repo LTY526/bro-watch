@@ -59,6 +59,8 @@ export interface PublicSettings {
   jellyfinUrl: string | null;
   hasJellyfinApiKey: boolean;
   jellyfinNamingEnabled: boolean;
+  jellyfinExcludedLibraryIds: string[];
+  jellyfinExcludedTags: string[];
   libraryRoots: LibraryRootSetting[];
   maxConcurrentDownloads: number;
   downloadSplit: number;
@@ -78,6 +80,8 @@ export interface UpdateSettingsPayload {
   jellyfinApiKey?: string;
   clearJellyfinApiKey?: boolean;
   jellyfinNamingEnabled?: boolean;
+  jellyfinExcludedLibraryIds?: string[];
+  jellyfinExcludedTags?: string[];
   libraryRoots?: LibraryRootSetting[];
   maxConcurrentDownloads?: number;
   downloadSplit?: number;
@@ -109,6 +113,17 @@ export interface JellyfinTestResult {
   serverName?: string;
   version?: string;
   error?: string;
+}
+
+export interface JellyfinLibraryDTO {
+  id: string;
+  name: string;
+  collectionType: string | null;
+  locations: string[];
+}
+
+export interface JellyfinLibrariesResponse {
+  libraries: JellyfinLibraryDTO[];
 }
 
 export type OutboxJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'dead';
