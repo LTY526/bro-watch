@@ -230,5 +230,12 @@ describe('Admin Write-Only Settings API', () => {
       }),
     });
     expect(duplicateRootIds.status).toBe(400);
+
+    const nullSecret = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ aiostreamsManifestUrl: null }),
+    });
+    expect(nullSecret.status).toBe(400);
   });
 });

@@ -317,7 +317,14 @@ function tryChmod(targetPath: string, mode: number): void {
   }
 }
 
-export function withImmediateTx<T>(db: Database, fn: () => T): T {
+export type SyncOnlyResult<T> = T extends PromiseLike<unknown> ? never : T;
+
+/**
+ * Executes a strictly synchronous SQLite write transaction using `BEGIN IMMEDIATE`
+ * (or a `SAVEPOINT` when nested). Callbacks must not return a Promise or start
+ * unawaited asynchronous database work.
+ */
+export function withImmediateTx<T>(db: Database, fn: () => SyncOnlyResult<T>): SyncOnlyResult<T> {
   if (fn.constructor?.name === 'AsyncFunction') {
     throw new Error('withImmediateTx callback must be synchronous');
   }

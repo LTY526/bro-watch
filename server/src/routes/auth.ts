@@ -63,12 +63,11 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
 
   router.post('/setup', async (c) => {
     const ipKey = `setup:${extractClientIp(c, config.trustProxy)}`;
-    const rateCheck = rateLimiter.check(ipKey);
+    const rateCheck = rateLimiter.consume(ipKey);
     if (!rateCheck.allowed) {
       c.header('Retry-After', String(rateCheck.retryAfterSeconds));
       return c.json({ error: 'Too many requests. Please try again later.' }, 429);
     }
-    rateLimiter.record(ipKey);
 
     let body: unknown;
     try {
@@ -135,7 +134,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
   router.post('/login', async (c) => {
     const clientIp = extractClientIp(c, config.trustProxy);
     const ipKey = `login:ip:${clientIp}`;
-    const ipCheck = rateLimiter.check(ipKey);
+    const ipCheck = rateLimiter.consume(ipKey);
     if (!ipCheck.allowed) {
       c.header('Retry-After', String(ipCheck.retryAfterSeconds));
       return c.json({ error: 'Too many requests. Please try again later.' }, 429);
@@ -145,18 +144,16 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
     try {
       body = await c.req.json();
     } catch {
-      rateLimiter.record(ipKey);
       return c.json({ error: 'Invalid JSON body' }, 400);
     }
 
     const parsed = loginSchema.safeParse(body);
     if (!parsed.success) {
-      rateLimiter.record(ipKey);
       return c.json({ error: 'Invalid username or password' }, 401);
     }
 
     const userKey = `login:user:${parsed.data.username.toLowerCase()}`;
-    const userCheck = rateLimiter.check(userKey);
+    const userCheck = rateLimiter.consume(userKey);
     if (!userCheck.allowed) {
       c.header('Retry-After', String(userCheck.retryAfterSeconds));
       return c.json({ error: 'Too many requests. Please try again later.' }, 429);
@@ -174,11 +171,10 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
     );
 
     if (!userRow || !passwordValid) {
-      rateLimiter.record(ipKey);
-      rateLimiter.record(userKey);
       return c.json({ error: 'Invalid username or password' }, 401);
     }
 
+    rateLimiter.refundOne(ipKey);
     rateLimiter.reset(userKey);
     const session = createSession(db, userRow.id, sessionTtlMs);
     const secure = isRequestSecure(c, config);

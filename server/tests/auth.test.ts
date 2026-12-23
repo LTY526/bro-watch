@@ -387,6 +387,46 @@ describe('Auth setup, startup seed, and session security', () => {
       body: JSON.stringify({ username: 'admin', password: 'ValidPassword123!' }),
     });
     expect(throttledSetup.status).toBe(429);
+
+    // Concurrent burst from same IP cannot bypass maxAttempts=1
+    const burstIpRuntime = makeRuntime({
+      env: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Password123!', TRUST_PROXY: 'true' },
+      rateLimiter: new AuthRateLimiter({ maxAttempts: 1, windowMs: 60_000 }),
+    });
+    const sameIpBurst = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        burstIpRuntime.app.request('/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '10.9.9.9',
+          },
+          body: JSON.stringify({ username: `user${i}`, password: 'wrong-password' }),
+        }),
+      ),
+    );
+    expect(sameIpBurst.filter((r) => r.status === 401).length).toBe(1);
+    expect(sameIpBurst.filter((r) => r.status === 429).length).toBe(4);
+
+    // Concurrent burst across distinct IPs targeting same username cannot bypass maxAttempts=1
+    const burstUserRuntime = makeRuntime({
+      env: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Password123!', TRUST_PROXY: 'true' },
+      rateLimiter: new AuthRateLimiter({ maxAttempts: 1, windowMs: 60_000 }),
+    });
+    const sameUserBurst = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        burstUserRuntime.app.request('/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': `10.8.8.${i + 1}`,
+          },
+          body: JSON.stringify({ username: 'admin', password: 'wrong-password' }),
+        }),
+      ),
+    );
+    expect(sameUserBurst.filter((r) => r.status === 401).length).toBe(1);
+    expect(sameUserBurst.filter((r) => r.status === 429).length).toBe(4);
   });
 
   test('Origin / Sec-Fetch-Site / Referer CSRF guard rejects cross-origin mutations and allows proxy + LAN', async () => {
@@ -473,6 +513,21 @@ describe('Auth setup, startup seed, and session security', () => {
       body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
     });
     expect(lanAllowed.status).toBe(200);
+
+    // Angular dev proxy (changeOrigin: false, xfwd: true) allowed
+    const devProxyAllowed = await app.request('http://127.0.0.1:8080/api/auth/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: 'localhost:4200',
+        'X-Forwarded-Host': 'localhost:4200',
+        'X-Forwarded-Proto': 'http',
+        Origin: 'http://localhost:4200',
+        'Sec-Fetch-Site': 'same-origin',
+      },
+      body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
+    });
+    expect(devProxyAllowed.status).toBe(200);
 
     // Spoofed X-Forwarded-Host rejected when TRUST_PROXY=false
     const noProxy = makeRuntime({

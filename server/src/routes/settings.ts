@@ -90,17 +90,14 @@ const libraryRootSchema = z.object({
 
 const putSettingsSchema = z
   .object({
-    aiostreamsManifestUrl: z
-      .union([z.literal(''), httpUrlSchema])
-      .nullable()
-      .optional(),
+    aiostreamsManifestUrl: z.union([z.literal(''), httpUrlSchema]).optional(),
     clearAIOStreamsUrl: z.boolean().optional(),
     jellyfinEnabled: z.boolean().optional(),
     jellyfinUrl: z
       .union([z.literal(''), httpUrlSchema])
       .nullable()
       .optional(),
-    jellyfinApiKey: z.string().max(512).nullable().optional(),
+    jellyfinApiKey: z.string().max(512).optional(),
     clearJellyfinApiKey: z.boolean().optional(),
     jellyfinNamingEnabled: z.boolean().optional(),
     libraryRoots: z

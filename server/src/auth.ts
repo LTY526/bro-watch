@@ -371,6 +371,47 @@ export class AuthRateLimiter {
     };
   }
 
+  consume(key: string): RateLimitCheckResult {
+    const current = this.now();
+    const cutoff = current - this.windowMs;
+    const entries = (this.buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+
+    if (entries.length >= this.maxAttempts) {
+      this.buckets.set(key, entries);
+      const oldest = entries[0] ?? current;
+      const retryAfterMs = Math.max(1000, oldest + this.windowMs - current);
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+        remaining: 0,
+      };
+    }
+
+    entries.push(current);
+    this.buckets.set(key, entries);
+
+    if (this.buckets.size > 10_000) {
+      this.prune(cutoff);
+    }
+
+    return {
+      allowed: true,
+      retryAfterSeconds: 0,
+      remaining: Math.max(0, this.maxAttempts - entries.length),
+    };
+  }
+
+  refundOne(key: string): void {
+    const entries = this.buckets.get(key);
+    if (!entries || entries.length === 0) return;
+    entries.pop();
+    if (entries.length === 0) {
+      this.buckets.delete(key);
+    } else {
+      this.buckets.set(key, entries);
+    }
+  }
+
   record(key: string): void {
     const current = this.now();
     const cutoff = current - this.windowMs;

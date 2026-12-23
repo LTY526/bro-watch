@@ -7,7 +7,7 @@ Establish the persistent backend foundation in `server/src/` on top of `bun:sqli
 1. **SQLite Durability, Transactions, and Versioned Migrations (`server/src/db.ts`):**
    - Open SQLite with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA synchronous = NORMAL`.
    - Enforce all schema timestamps as integer Unix epoch milliseconds (`INTEGER NOT NULL`).
-   - Provide `withImmediateTx(db, fn)` using `BEGIN IMMEDIATE` (with nested savepoint support and async-callback rejection) so every write transaction acquires the write lock upfront without mid-transaction upgrade deadlocks.
+   - Provide `withImmediateTx(db, fn)` using `BEGIN IMMEDIATE` (with nested savepoint support, compile-time `PromiseLike` return rejection, and runtime `AsyncFunction`/thenable guards) so every write transaction acquires the write lock upfront without mid-transaction upgrade deadlocks.
    - Automatically take an online pre-migration backup via `VACUUM INTO` into `<configDir>/backups/` whenever pending migrations apply to an existing non-empty database file.
    - Provision all core tables in versioned idempotent migrations (`schema_migrations`, `users`, `sessions`, `settings`, `requests`, `request_items`, `downloads`, `idempotency_keys`, `event_jobs`) with indexes ready for catalog/download/request workflows (`T03`–`T05`).
 
