@@ -6,6 +6,7 @@ import type {
 } from './models';
 
 export const DEFAULT_MAX_SEARCH_CACHE_ENTRIES = 20;
+export const SEARCH_BATCH_SIZE = 20;
 const MAX_AVAILABILITY_CACHE_ENTRIES = 250;
 
 export interface SearchSnapshot {
@@ -15,6 +16,7 @@ export interface SearchSnapshot {
   results: CatalogSearchCard[];
   availabilityByImdb: Record<string, LibraryAvailabilityResult>;
   hasSearched: boolean;
+  visibleCount: number;
   scrollY: number;
 }
 
@@ -24,6 +26,7 @@ export interface SaveSearchInput {
   person: string | null;
   results: readonly CatalogSearchCard[];
   hasSearched: boolean;
+  visibleCount?: number;
   scrollY?: number;
 }
 
@@ -45,6 +48,7 @@ interface CachedSearchEntry {
   person: string | null;
   results: CatalogSearchCard[];
   hasSearched: boolean;
+  visibleCount: number;
   scrollY: number;
 }
 
@@ -116,6 +120,20 @@ function clampScrollY(value: number): number {
   return Math.round(value);
 }
 
+export function clampVisibleCount(
+  visibleCount: number | undefined,
+  totalResults: number,
+  batchSize = SEARCH_BATCH_SIZE,
+): number {
+  const safeTotal = Math.max(0, Math.floor(Number.isFinite(totalResults) ? totalResults : 0));
+  if (safeTotal === 0) return 0;
+  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SEARCH_BATCH_SIZE));
+  if (visibleCount === undefined || !Number.isFinite(visibleCount) || visibleCount <= 0) {
+    return Math.min(safeTotal, safeBatch);
+  }
+  return Math.min(safeTotal, Math.max(1, Math.floor(visibleCount)));
+}
+
 @Injectable({ providedIn: 'root' })
 export class SearchStateService {
   private readonly cache = new Map<string, CachedSearchEntry>();
@@ -139,6 +157,10 @@ export class SearchStateService {
         : existing
           ? existing.scrollY
           : 0;
+    const visibleCount = clampVisibleCount(
+      input.visibleCount !== undefined ? input.visibleCount : existing?.visibleCount,
+      input.results.length,
+    );
 
     const entry: CachedSearchEntry = {
       query,
@@ -146,6 +168,7 @@ export class SearchStateService {
       person,
       results: [...input.results],
       hasSearched: input.hasSearched,
+      visibleCount,
       scrollY,
     };
 
@@ -205,6 +228,39 @@ export class SearchStateService {
     }
   }
 
+  updateVisibleCount(
+    visibleCount: number,
+    target?: { query: string; type: CatalogSearchType },
+  ): void {
+    if (target) {
+      const key = buildSearchCacheKey(target.type, target.query);
+      const cached = this.cache.get(key);
+      if (cached) {
+        cached.visibleCount = clampVisibleCount(visibleCount, cached.results.length);
+      }
+      if (
+        this.activeEntry &&
+        buildSearchCacheKey(this.activeEntry.type, this.activeEntry.query) === key
+      ) {
+        this.activeEntry.visibleCount = clampVisibleCount(
+          visibleCount,
+          this.activeEntry.results.length,
+        );
+      }
+      return;
+    }
+
+    if (this.activeEntry) {
+      const clamped = clampVisibleCount(visibleCount, this.activeEntry.results.length);
+      this.activeEntry.visibleCount = clamped;
+      const key = buildSearchCacheKey(this.activeEntry.type, this.activeEntry.query);
+      const cached = this.cache.get(key);
+      if (cached) {
+        cached.visibleCount = clampVisibleCount(visibleCount, cached.results.length);
+      }
+    }
+  }
+
   preparePersonSearch(personName: string): void {
     const trimmed = personName.trim();
     if (!trimmed) return;
@@ -212,6 +268,7 @@ export class SearchStateService {
     const cached = this.cache.get(key);
     if (cached) {
       cached.scrollY = 0;
+      cached.visibleCount = clampVisibleCount(SEARCH_BATCH_SIZE, cached.results.length);
       cached.person = trimmed;
     }
   }
@@ -285,6 +342,7 @@ export class SearchStateService {
       results: [...entry.results],
       availabilityByImdb: this.getAvailabilityRecord(),
       hasSearched: entry.hasSearched,
+      visibleCount: clampVisibleCount(entry.visibleCount, entry.results.length),
       scrollY: entry.scrollY,
     };
   }

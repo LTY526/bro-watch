@@ -420,8 +420,25 @@ export interface DownloadDTO {
   completedAt: number | null;
 }
 
+export interface PaginationMeta {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface RequestStatusCounts {
+  all: number;
+  pending: number;
+  active: number;
+  partialFailed: number;
+  completed: number;
+  declined: number;
+}
+
 export interface DownloadsListResponse {
   downloads: DownloadDTO[];
+  pagination?: PaginationMeta;
 }
 
 export interface DownloadResponse {
@@ -545,6 +562,8 @@ export interface RequestDTO {
 
 export interface RequestsListResponse {
   requests: RequestDTO[];
+  pagination?: PaginationMeta;
+  statusCounts?: RequestStatusCounts;
 }
 
 export interface RequestResponse {

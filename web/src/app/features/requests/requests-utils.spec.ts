@@ -13,6 +13,8 @@ import {
   formatRequestTimestamp,
   formatStatusLabel,
   getMovieInlineDetails,
+  getRequestTabCount,
+  getRequestTabStatusQuery,
   matchesRequestTab,
   shouldShowExpandToggle,
   type TimestampFormatOptions,
@@ -428,5 +430,30 @@ describe('requests.utils', () => {
     expect(failed?.label).toBe('Failed');
     expect(failed?.epochMs).toBe(UPDATED_AT);
     expect(failed?.tone).toBe('destructive');
+  });
+
+  it('maps request tabs to backend status query filters and global statusCounts', () => {
+    expect(getRequestTabStatusQuery('all')).toBeNull();
+    expect(getRequestTabStatusQuery('pending')).toBe('pending');
+    expect(getRequestTabStatusQuery('active')).toBe('downloading');
+    expect(getRequestTabStatusQuery('partial_failed')).toBe('partial,failed');
+    expect(getRequestTabStatusQuery('completed')).toBe('available');
+    expect(getRequestTabStatusQuery('declined')).toBe('declined,cancelled');
+
+    const counts = {
+      all: 25,
+      pending: 6,
+      active: 2,
+      partialFailed: 4,
+      completed: 10,
+      declined: 3,
+    };
+    expect(getRequestTabCount(counts, 'all')).toBe(25);
+    expect(getRequestTabCount(counts, 'pending')).toBe(6);
+    expect(getRequestTabCount(counts, 'active')).toBe(2);
+    expect(getRequestTabCount(counts, 'partial_failed')).toBe(4);
+    expect(getRequestTabCount(counts, 'completed')).toBe(10);
+    expect(getRequestTabCount(counts, 'declined')).toBe(3);
+    expect(getRequestTabCount(null, 'pending')).toBe(0);
   });
 });

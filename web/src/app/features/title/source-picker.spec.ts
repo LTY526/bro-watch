@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'bun:test';
 import type { BatchMatchEpisodeResult, ParsedStreamDTO } from '../../core/models';
 import {
+  SOURCE_PICKER_BATCH_SIZE,
   applyAlternativeSelection,
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
   groupSelectionsBySeason,
+  nextStreamBatchLimit,
   requiresUncachedConfirmation,
   shouldShowAlternativeSelector,
+  sliceVisibleStreams,
 } from './source-picker.utils';
 
 function makeStream(overrides: Partial<ParsedStreamDTO> = {}): ParsedStreamDTO {
@@ -221,5 +224,60 @@ describe('source-picker.utils', () => {
 
     // Zero-alternative unmatched row falls back to Fetch Streams button
     expect(shouldShowAlternativeSelector(rows[3])).toBe(false);
+  });
+
+  it('slices large filtered stream lists in batches of 25 and resets cleanly after filter changes', () => {
+    const streams = Array.from({ length: 60 }, (_, idx) =>
+      makeStream({
+        id: `s-${idx + 1}`,
+        resolution: idx % 2 === 0 ? '2160p' : '1080p',
+        filename: `Show.S01E01.${idx + 1}.mkv`,
+      }),
+    );
+
+    expect(SOURCE_PICKER_BATCH_SIZE).toBe(25);
+
+    // Batch 1: first 25 streams, 35 remaining
+    const batch1 = sliceVisibleStreams(streams, SOURCE_PICKER_BATCH_SIZE);
+    expect(batch1.items.length).toBe(25);
+    expect(batch1.visibleCount).toBe(25);
+    expect(batch1.totalCount).toBe(60);
+    expect(batch1.remainingCount).toBe(35);
+    expect(batch1.hasMore).toBe(true);
+
+    // Batch 2: nextStreamBatchLimit advances 25 -> 50
+    const limit2 = nextStreamBatchLimit(SOURCE_PICKER_BATCH_SIZE, streams.length);
+    expect(limit2).toBe(50);
+    const batch2 = sliceVisibleStreams(streams, limit2);
+    expect(batch2.items.length).toBe(50);
+    expect(batch2.remainingCount).toBe(10);
+    expect(batch2.hasMore).toBe(true);
+
+    // Batch 3: clamps cleanly at total count (60)
+    const limit3 = nextStreamBatchLimit(limit2, streams.length);
+    expect(limit3).toBe(60);
+    const batch3 = sliceVisibleStreams(streams, limit3);
+    expect(batch3.items.length).toBe(60);
+    expect(batch3.remainingCount).toBe(0);
+    expect(batch3.hasMore).toBe(false);
+
+    // Short list (<= 25) has no "Show more" button
+    const smallSlice = sliceVisibleStreams(streams.slice(0, 12), SOURCE_PICKER_BATCH_SIZE);
+    expect(smallSlice.visibleCount).toBe(12);
+    expect(smallSlice.remainingCount).toBe(0);
+    expect(smallSlice.hasMore).toBe(false);
+
+    // Filtering + resetting limit to SOURCE_PICKER_BATCH_SIZE yields first 25 filtered streams
+    const only4k = filterAndSortStreams(streams, {
+      resolution: '2160p',
+      cachedOnly: true,
+      query: '',
+      sort: 'addon',
+    });
+    expect(only4k.length).toBe(30);
+    const resetSlice = sliceVisibleStreams(only4k, SOURCE_PICKER_BATCH_SIZE);
+    expect(resetSlice.visibleCount).toBe(25);
+    expect(resetSlice.remainingCount).toBe(5);
+    expect(resetSlice.hasMore).toBe(true);
   });
 });

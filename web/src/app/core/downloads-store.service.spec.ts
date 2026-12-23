@@ -309,4 +309,40 @@ describe('DownloadsStoreService', () => {
     expect(queueState.items()).toEqual([]);
     expect(queueState.isLive()).toBe(false);
   });
+
+  it('increments requestsRevision and downloadsHistoryRevision on SSE lifecycle events and reconnects', async () => {
+    const { store, createdSources } = createHarness({
+      downloadsResponses: [[makeDownload()]],
+      requestsResponses: [[makeRequest()]],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+
+    const es = createdSources[0];
+    es.emitOpen();
+
+    const initialReqRev = store.requestsRevision();
+    const initialHistRev = store.downloadsHistoryRevision();
+
+    // Terminal download event triggers debounced bumps for both requests & history
+    es.emitEvent('download.completed', { downloadId: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    expect(store.requestsRevision() > initialReqRev).toBe(true);
+    expect(store.downloadsHistoryRevision() > initialHistRev).toBe(true);
+
+    const beforeReconnectReqRev = store.requestsRevision();
+    const beforeReconnectHistRev = store.downloadsHistoryRevision();
+
+    // Reconnect after drop also increments both revisions
+    es.emitError(0);
+    es.emitOpen();
+    await flushMicrotasks();
+
+    expect(store.requestsRevision() > beforeReconnectReqRev).toBe(true);
+    expect(store.downloadsHistoryRevision() > beforeReconnectHistRev).toBe(true);
+
+    store.disconnect(true);
+  });
 });

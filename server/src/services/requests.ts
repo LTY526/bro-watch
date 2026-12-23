@@ -21,6 +21,12 @@ import {
   enqueueJellyfinRefresh,
 } from '../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../routes/settings';
+import {
+  DEFAULT_PAGE_SIZE,
+  MAX_LEGACY_LIMIT,
+  buildPaginationMeta,
+  type PaginationMeta,
+} from '../routes/pagination';
 import { redactSecrets } from '../security/redact';
 import {
   ACTIVE_DOWNLOAD_STATUSES,
@@ -201,6 +207,21 @@ export interface DeclineRequestInput {
 export interface ReopenRequestInput {
   expectedVersion?: number;
   requestItemIds?: number[];
+}
+
+export interface RequestStatusCounts {
+  all: number;
+  pending: number;
+  active: number;
+  partialFailed: number;
+  completed: number;
+  declined: number;
+}
+
+export interface PaginatedRequestsResult {
+  requests: RequestDTO[];
+  pagination: PaginationMeta;
+  statusCounts: RequestStatusCounts;
 }
 
 export interface RequestsServiceOptions {
@@ -827,67 +848,121 @@ export class RequestsService {
 
   listRequests(
     actor: AuthUser,
-    options?: { statuses?: RequestStatus[]; limit?: number },
+    options?: { statuses?: RequestStatus[]; limit?: number; offset?: number },
   ): RequestDTO[] {
+    const pageSize = Math.max(1, Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    return this.listRequestsPaginated(actor, {
+      statuses: options?.statuses,
+      page: Math.floor(offset / pageSize) + 1,
+      pageSize,
+      offset,
+    }).requests;
+  }
+
+  listRequestsPaginated(
+    actor: AuthUser,
+    options?: {
+      statuses?: RequestStatus[];
+      page?: number;
+      pageSize?: number;
+      offset?: number;
+    },
+  ): PaginatedRequestsResult {
     const isAdmin = actor.role === 'admin';
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 100)));
+    const pageSize = Math.max(
+      1,
+      Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.pageSize ?? DEFAULT_PAGE_SIZE)),
+    );
+    const page = Math.max(1, Math.floor(options?.page ?? 1));
+    const offset =
+      options?.offset !== undefined
+        ? Math.max(0, Math.floor(options.offset))
+        : (page - 1) * pageSize;
     const statuses = options?.statuses && options.statuses.length > 0 ? options.statuses : null;
 
-    let rows: RequestWithUserRow[];
-    if (isAdmin) {
-      if (statuses) {
-        const placeholders = statuses.map(() => '?').join(', ');
-        rows = this.db
-          .query<RequestWithUserRow, [...RequestStatus[], number]>(
-            `SELECT r.*, u.username
-             FROM requests r
-             INNER JOIN users u ON u.id = r.user_id
-             WHERE r.status IN (${placeholders})
-             ORDER BY r.created_at DESC, r.id DESC
-             LIMIT ?`,
-          )
-          .all(...statuses, safeLimit);
-      } else {
-        rows = this.db
-          .query<RequestWithUserRow, [number]>(
-            `SELECT r.*, u.username
-             FROM requests r
-             INNER JOIN users u ON u.id = r.user_id
-             ORDER BY r.created_at DESC, r.id DESC
-             LIMIT ?`,
-          )
-          .all(safeLimit);
-      }
-    } else if (statuses) {
-      const placeholders = statuses.map(() => '?').join(', ');
-      rows = this.db
-        .query<RequestWithUserRow, [number, ...RequestStatus[], number]>(
-          `SELECT r.*, u.username
-           FROM requests r
-           INNER JOIN users u ON u.id = r.user_id
-           WHERE r.user_id = ? AND r.status IN (${placeholders})
-           ORDER BY r.created_at DESC, r.id DESC
-           LIMIT ?`,
-        )
-        .all(actor.id, ...statuses, safeLimit);
-    } else {
-      rows = this.db
-        .query<RequestWithUserRow, [number, number]>(
-          `SELECT r.*, u.username
-           FROM requests r
-           INNER JOIN users u ON u.id = r.user_id
-           WHERE r.user_id = ?
-           ORDER BY r.created_at DESC, r.id DESC
-           LIMIT ?`,
-        )
-        .all(actor.id, safeLimit);
+    const whereClauses: string[] = [];
+    const whereParams: Array<number | RequestStatus> = [];
+
+    if (!isAdmin) {
+      whereClauses.push('r.user_id = ?');
+      whereParams.push(actor.id);
     }
+    if (statuses) {
+      const placeholders = statuses.map(() => '?').join(', ');
+      whereClauses.push(`r.status IN (${placeholders})`);
+      whereParams.push(...statuses);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+    const countRow = this.db
+      .query<{ count: number }, Array<number | RequestStatus>>(
+        `SELECT COUNT(*) AS count FROM requests r ${whereSql}`,
+      )
+      .get(...whereParams);
+    const total = Number(countRow?.count ?? 0);
+
+    const statusRows = isAdmin
+      ? this.db
+          .query<{ status: RequestStatus; count: number }, []>(
+            'SELECT status, COUNT(*) AS count FROM requests GROUP BY status',
+          )
+          .all()
+      : this.db
+          .query<{ status: RequestStatus; count: number }, [number]>(
+            'SELECT status, COUNT(*) AS count FROM requests WHERE user_id = ? GROUP BY status',
+          )
+          .all(actor.id);
+
+    const statusCounts: RequestStatusCounts = {
+      all: 0,
+      pending: 0,
+      active: 0,
+      partialFailed: 0,
+      completed: 0,
+      declined: 0,
+    };
+    for (const row of statusRows) {
+      const count = Number(row.count) || 0;
+      statusCounts.all += count;
+      switch (row.status) {
+        case 'pending':
+          statusCounts.pending += count;
+          break;
+        case 'downloading':
+          statusCounts.active += count;
+          break;
+        case 'partial':
+        case 'failed':
+          statusCounts.partialFailed += count;
+          break;
+        case 'available':
+          statusCounts.completed += count;
+          break;
+        case 'declined':
+        case 'cancelled':
+          statusCounts.declined += count;
+          break;
+      }
+    }
+
+    const rows = this.db
+      .query<RequestWithUserRow, Array<number | RequestStatus>>(
+        `SELECT r.*, u.username
+         FROM requests r
+         INNER JOIN users u ON u.id = r.user_id
+         ${whereSql}
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...whereParams, pageSize, offset);
 
     const requestIds = rows.map((r) => r.id);
     const itemsByReq = this.loadItemsForRequestIds(requestIds);
     const overlapsByReq = isAdmin ? this.computeCrossUserOverlaps(rows, itemsByReq) : null;
 
-    return rows.map((row) =>
+    const requests = rows.map((row) =>
       this.buildRequestDTO(
         row,
         itemsByReq.get(row.id) ?? [],
@@ -895,6 +970,12 @@ export class RequestsService {
         overlapsByReq?.get(row.id),
       ),
     );
+
+    return {
+      requests,
+      pagination: buildPaginationMeta(page, pageSize, total),
+      statusCounts,
+    };
   }
 
   getRequest(actor: AuthUser, requestId: number): RequestDTO {

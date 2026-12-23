@@ -1,8 +1,10 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  OnDestroy,
   OnInit,
   computed,
+  effect,
   inject,
   signal,
 } from '@angular/core';
@@ -29,11 +31,18 @@ import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
 import { HlmSwitch } from '@spartan-ng/helm/switch';
-import { ApiError } from '../../core/api.service';
+import { ApiError, ApiService } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
-import type { CatalogMediaType, RequestDTO, RequestItemDTO } from '../../core/models';
+import type {
+  CatalogMediaType,
+  RequestDTO,
+  RequestItemDTO,
+  RequestStatusCounts,
+  RequestsListResponse,
+} from '../../core/models';
 import { ToastService } from '../../core/toast.service';
+import { PaginationComponent } from '../../shared/pagination.component';
 import { SourcePickerComponent, type SourcePickerContext } from '../title/source-picker.component';
 import {
   type MovieInlineDetails,
@@ -46,7 +55,8 @@ import {
   formatRequestSummaryCounts,
   formatStatusLabel,
   getMovieInlineDetails,
-  matchesRequestTab,
+  getRequestTabCount,
+  getRequestTabStatusQuery,
   shouldShowExpandToggle,
 } from './requests.utils';
 
@@ -66,6 +76,7 @@ import {
     HlmProgressIndicator,
     HlmSwitch,
     NgIcon,
+    PaginationComponent,
     SourcePickerComponent,
   ],
   viewProviders: [
@@ -116,10 +127,10 @@ import {
             type="button"
             variant="outline"
             size="sm"
-            [disabled]="store.loadingRequests()"
-            (click)="store.refreshRequests()"
+            [disabled]="loading()"
+            (click)="refreshCurrentPage()"
           >
-            <ng-icon name="lucideRefreshCw" size="14" [class.animate-spin]="store.loadingRequests()" />
+            <ng-icon name="lucideRefreshCw" size="14" [class.animate-spin]="loading()" />
             Refresh
           </button>
         </div>
@@ -134,7 +145,7 @@ import {
             size="sm"
             class="shrink-0 rounded-full"
             [variant]="activeTab() === tab.key ? 'default' : 'outline'"
-            (click)="activeTab.set(tab.key)"
+            (click)="selectTab(tab.key)"
           >
             {{ tab.label }}
             <span class="ml-1 font-mono text-[10px] opacity-75">({{ tabCount(tab.key) }})</span>
@@ -142,9 +153,15 @@ import {
         }
       </div>
 
+      @if (loadError()) {
+        <div hlmAlert variant="destructive">
+          <div hlmAlertDescription>{{ loadError() }}</div>
+        </div>
+      }
+
       <!-- Requests List -->
       <div class="space-y-3">
-        @for (req of filteredRequests(); track req.id) {
+        @for (req of requests(); track req.id) {
           @let expandable = canExpand(req);
           @let isOpen = expandable && expandedIds().has(req.id);
           @let timeline = requestTimeline(req);
@@ -480,24 +497,40 @@ import {
             }
           </section>
         } @empty {
-          <div class="rounded-2xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
-            <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
-              <ng-icon name="lucideInbox" size="20" />
+          @if (loading()) {
+            <div class="flex items-center justify-center gap-2 rounded-2xl border border-border bg-muted/20 px-6 py-12 text-xs text-muted-foreground">
+              <ng-icon name="lucideRefreshCw" size="15" class="animate-spin" />
+              Loading requests...
             </div>
-            <h2 class="mt-3 text-sm font-semibold text-foreground">No requests in this view</h2>
-            <p class="mt-1 text-xs text-muted-foreground">
-              @if (auth.isAdmin()) {
-                User media requests will appear here automatically via live updates.
-              } @else {
-                Search the catalog to request movies or TV episodes for your library.
-              }
-            </p>
-            <div class="mt-4">
-              <a hlmBtn routerLink="/search" size="sm">Browse Catalog</a>
+          } @else {
+            <div class="rounded-2xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
+              <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                <ng-icon name="lucideInbox" size="20" />
+              </div>
+              <h2 class="mt-3 text-sm font-semibold text-foreground">No requests in this view</h2>
+              <p class="mt-1 text-xs text-muted-foreground">
+                @if (auth.isAdmin()) {
+                  User media requests will appear here automatically via live updates.
+                } @else {
+                  Search the catalog to request movies or TV episodes for your library.
+                }
+              </p>
+              <div class="mt-4">
+                <a hlmBtn routerLink="/search" size="sm">Browse Catalog</a>
+              </div>
             </div>
-          </div>
+          }
         }
       </div>
+
+      <app-pagination
+        [page]="page()"
+        [pageSize]="pageSize"
+        [total]="total()"
+        [totalPages]="totalPages()"
+        [disabled]="loading()"
+        (pageChange)="onPageChange($event)"
+      />
     </div>
 
     <!-- Admin: Mark Fulfilled Externally Modal -->
@@ -697,12 +730,14 @@ import {
     }
   `,
 })
-export class RequestsComponent implements OnInit {
+export class RequestsComponent implements OnInit, OnDestroy {
   protected readonly auth = inject(AuthService);
   protected readonly store = inject(DownloadsStoreService);
+  private readonly api = inject(ApiService);
   private readonly toast = inject(ToastService);
 
   protected readonly Math = Math;
+  protected readonly pageSize = 20;
 
   protected readonly filterTabs: ReadonlyArray<{ key: RequestFilterTab; label: string }> = [
     { key: 'all', label: 'All' },
@@ -720,6 +755,20 @@ export class RequestsComponent implements OnInit {
   ];
 
   protected readonly activeTab = signal<RequestFilterTab>('all');
+  protected readonly page = signal<number>(1);
+  protected readonly total = signal<number>(0);
+  protected readonly totalPages = signal<number>(1);
+  protected readonly statusCounts = signal<RequestStatusCounts>({
+    all: 0,
+    pending: 0,
+    active: 0,
+    partialFailed: 0,
+    completed: 0,
+    declined: 0,
+  });
+  protected readonly requests = signal<RequestDTO[]>([]);
+  protected readonly loading = signal<boolean>(false);
+  protected readonly loadError = signal<string | null>(null);
   protected readonly expandedIds = signal<Set<number>>(new Set());
   protected readonly busyRequestId = signal<number | null>(null);
 
@@ -732,9 +781,9 @@ export class RequestsComponent implements OnInit {
   protected readonly modalSubmitting = signal<boolean>(false);
   protected readonly modalError = signal<string | null>(null);
 
-  protected readonly filteredRequests = computed(() =>
-    this.store.requests().filter((req) => matchesRequestTab(req, this.activeTab())),
-  );
+  private loadSeq = 0;
+  private liveReloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastRequestsRevision = this.store.requestsRevision();
 
   protected readonly externalEligibleItems = computed<RequestItemDTO[]>(() => {
     const req = this.externalModalReq();
@@ -750,12 +799,126 @@ export class RequestsComponent implements OnInit {
     return req.items.filter((i) => i.status === 'pending' || i.status === 'failed');
   });
 
+  constructor() {
+    effect(() => {
+      const rev = this.store.requestsRevision();
+      if (rev === this.lastRequestsRevision) return;
+      this.lastRequestsRevision = rev;
+      this.scheduleLiveReload();
+    });
+  }
+
   ngOnInit(): void {
-    void this.store.refreshRequests();
+    void this.loadPage(1);
+  }
+
+  ngOnDestroy(): void {
+    this.loadSeq += 1;
+    if (this.liveReloadTimer) {
+      clearTimeout(this.liveReloadTimer);
+      this.liveReloadTimer = null;
+    }
   }
 
   protected tabCount(tab: RequestFilterTab): number {
-    return this.store.requests().filter((r) => matchesRequestTab(r, tab)).length;
+    return getRequestTabCount(this.statusCounts(), tab);
+  }
+
+  protected selectTab(tab: RequestFilterTab): void {
+    if (this.activeTab() === tab) return;
+    this.activeTab.set(tab);
+    this.page.set(1);
+    void this.loadPage(1);
+  }
+
+  protected onPageChange(nextPage: number): void {
+    this.page.set(nextPage);
+    void this.loadPage(nextPage, { scrollTop: true });
+  }
+
+  protected refreshCurrentPage(): void {
+    void this.loadPage(this.page());
+    void this.store.refreshRequests();
+  }
+
+  private scheduleLiveReload(): void {
+    if (this.liveReloadTimer) return;
+    this.liveReloadTimer = setTimeout(() => {
+      this.liveReloadTimer = null;
+      void this.loadPage(this.page(), { silent: true });
+    }, 150);
+  }
+
+  private async loadPage(
+    targetPage: number,
+    options?: { silent?: boolean; allowClamp?: boolean; scrollTop?: boolean },
+  ): Promise<void> {
+    const seq = ++this.loadSeq;
+    const silent = options?.silent ?? false;
+    const allowClamp = options?.allowClamp ?? true;
+    const statusQuery = getRequestTabStatusQuery(this.activeTab());
+
+    if (!silent) {
+      this.loading.set(true);
+    }
+
+    try {
+      const params: Record<string, string | number> = {
+        page: targetPage,
+        pageSize: this.pageSize,
+      };
+      if (statusQuery) {
+        params['status'] = statusQuery;
+      }
+
+      const res = await this.api.get<RequestsListResponse>('/api/requests', params);
+      if (seq !== this.loadSeq) return;
+
+      if (res.statusCounts) {
+        this.statusCounts.set(res.statusCounts);
+      }
+
+      const pagination = res.pagination ?? {
+        page: targetPage,
+        pageSize: this.pageSize,
+        total: res.requests.length,
+        totalPages: 1,
+      };
+
+      if (res.requests.length === 0 && targetPage > 1 && allowClamp) {
+        const clampedPage = Math.max(1, Math.min(targetPage - 1, pagination.totalPages));
+        if (clampedPage !== targetPage) {
+          this.page.set(clampedPage);
+          await this.loadPage(clampedPage, { silent, allowClamp: false });
+          return;
+        }
+      }
+
+      this.requests.set(res.requests);
+      this.page.set(pagination.page);
+      this.total.set(pagination.total);
+      this.totalPages.set(pagination.totalPages);
+      this.loadError.set(null);
+
+      if (options?.scrollTop && typeof globalThis.window?.scrollTo === 'function') {
+        try {
+          globalThis.window.scrollTo({ top: 0, behavior: 'smooth' });
+        } catch {
+          globalThis.window.scrollTo(0, 0);
+        }
+      }
+    } catch (err) {
+      if (seq !== this.loadSeq) return;
+      if (!silent) {
+        this.loadError.set(
+          err instanceof ApiError ? err.message : 'Unable to load requests right now.',
+        );
+      }
+    } finally {
+      if (seq === this.loadSeq && !silent) {
+        this.loading.set(false);
+      }
+    }
   }
 
   protected mediaTypeLabel(mediaType: CatalogMediaType): 'MOVIE' | 'SERIES' {
@@ -856,6 +1019,7 @@ export class RequestsComponent implements OnInit {
   }
 
   protected onFulfillmentCompleted(): void {
+    void this.loadPage(this.page(), { silent: true });
     void this.store.refreshRequests();
   }
 
@@ -903,11 +1067,13 @@ export class RequestsComponent implements OnInit {
       });
       this.toast.success(`Marked ${ids.length} item(s) externally fulfilled`);
       this.externalModalReq.set(null);
+      void this.loadPage(this.page(), { silent: true });
     } catch (err) {
       this.modalError.set(
         err instanceof ApiError ? err.message : 'Unable to mark items as externally fulfilled.',
       );
       if (err instanceof ApiError && err.status === 409) {
+        void this.loadPage(this.page(), { silent: true });
         void this.store.refreshRequests();
       }
     } finally {
@@ -934,11 +1100,13 @@ export class RequestsComponent implements OnInit {
         this.expandedIds.update((prev) => new Set(prev).add(req.id));
       }
       this.rejectModalReq.set(null);
+      void this.loadPage(this.page(), { silent: true });
     } catch (err) {
       this.modalError.set(
         err instanceof ApiError ? err.message : 'Unable to reject selected items.',
       );
       if (err instanceof ApiError && err.status === 409) {
+        void this.loadPage(this.page(), { silent: true });
         void this.store.refreshRequests();
       }
     } finally {
@@ -955,9 +1123,11 @@ export class RequestsComponent implements OnInit {
         ...(itemIds && itemIds.length > 0 ? { requestItemIds: itemIds } : {}),
       });
       this.toast.success(`Reopened declined item(s) for ${req.title}`);
+      void this.loadPage(this.page(), { silent: true });
     } catch (err) {
       this.toast.error(err instanceof ApiError ? err.message : 'Could not reopen declined items.');
       if (err instanceof ApiError && err.status === 409) {
+        void this.loadPage(this.page(), { silent: true });
         void this.store.refreshRequests();
       }
     } finally {
@@ -971,6 +1141,7 @@ export class RequestsComponent implements OnInit {
     try {
       await this.store.cancelRequest(req.id);
       this.toast.info(`Cancelled request for ${req.title}`);
+      void this.loadPage(this.page(), { silent: true });
     } catch (err) {
       this.toast.error(err instanceof ApiError ? err.message : 'Unable to cancel request.');
     } finally {

@@ -20,6 +20,12 @@ import {
   enqueueJellyfinRefresh,
 } from '../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../routes/settings';
+import {
+  DEFAULT_PAGE_SIZE,
+  MAX_LEGACY_LIMIT,
+  buildPaginationMeta,
+  type PaginationMeta,
+} from '../routes/pagination';
 import { redactSecrets, sanitizeErrorMessage } from '../security/redact';
 import {
   validateProxyHeaders,
@@ -165,6 +171,11 @@ export interface DownloadManagerOptions {
 }
 
 export type LinkedRequestRollup = RequestRollup;
+
+export interface PaginatedDownloadsResult {
+  downloads: DownloadDTO[];
+  pagination: PaginationMeta;
+}
 
 export function toDownloadDTO(row: DownloadRow): DownloadDTO {
   let fingerprint: Record<string, unknown> | null = null;
@@ -504,24 +515,70 @@ export class DownloadManager {
     return results;
   }
 
-  listDownloads(options?: { status?: DownloadStatus[]; limit?: number }): DownloadDTO[] {
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 200)));
-    if (options?.status && options.status.length > 0) {
-      const placeholders = options.status.map(() => '?').join(', ');
-      const rows = this.db
-        .query<DownloadRow, [...DownloadStatus[], number]>(
-          `SELECT * FROM downloads WHERE status IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ?`,
+  listDownloads(options?: { status?: DownloadStatus[]; limit?: number; offset?: number }): DownloadDTO[] {
+    const pageSize = Math.max(1, Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.limit ?? 200)));
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0));
+    return this.listDownloadsPaginated({
+      status: options?.status,
+      page: Math.floor(offset / pageSize) + 1,
+      pageSize,
+      offset,
+    }).downloads;
+  }
+
+  listDownloadsPaginated(options?: {
+    status?: DownloadStatus[];
+    page?: number;
+    pageSize?: number;
+    offset?: number;
+  }): PaginatedDownloadsResult {
+    const pageSize = Math.max(
+      1,
+      Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.pageSize ?? DEFAULT_PAGE_SIZE)),
+    );
+    const page = Math.max(1, Math.floor(options?.page ?? 1));
+    const offset =
+      options?.offset !== undefined
+        ? Math.max(0, Math.floor(options.offset))
+        : (page - 1) * pageSize;
+    const statuses = options?.status && options.status.length > 0 ? options.status : null;
+
+    if (statuses) {
+      const placeholders = statuses.map(() => '?').join(', ');
+      const countRow = this.db
+        .query<{ count: number }, DownloadStatus[]>(
+          `SELECT COUNT(*) AS count FROM downloads WHERE status IN (${placeholders})`,
         )
-        .all(...options.status, safeLimit);
-      return rows.map(toDownloadDTO);
+        .get(...statuses);
+      const total = Number(countRow?.count ?? 0);
+
+      const rows = this.db
+        .query<DownloadRow, [...DownloadStatus[], number, number]>(
+          `SELECT * FROM downloads WHERE status IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+        .all(...statuses, pageSize, offset);
+
+      return {
+        downloads: rows.map(toDownloadDTO),
+        pagination: buildPaginationMeta(page, pageSize, total),
+      };
     }
 
+    const countRow = this.db
+      .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM downloads')
+      .get();
+    const total = Number(countRow?.count ?? 0);
+
     const rows = this.db
-      .query<DownloadRow, [number]>(
-        'SELECT * FROM downloads ORDER BY created_at DESC, id DESC LIMIT ?',
+      .query<DownloadRow, [number, number]>(
+        'SELECT * FROM downloads ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
       )
-      .all(safeLimit);
-    return rows.map(toDownloadDTO);
+      .all(pageSize, offset);
+
+    return {
+      downloads: rows.map(toDownloadDTO),
+      pagination: buildPaginationMeta(page, pageSize, total),
+    };
   }
 
   getDownload(downloadId: number): DownloadDTO | null {

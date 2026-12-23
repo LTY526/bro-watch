@@ -43,6 +43,8 @@ const ACTIVE_STATUSES = new Set<DownloadStatus>([
   'moving',
 ]);
 
+const ACTIVE_STATUS_QUERY = 'queued,downloading,paused,validating,moving';
+
 const TERMINAL_STATUSES = new Set<DownloadStatus>(['completed', 'failed', 'cancelled']);
 
 interface DownloadProgressEventPayload {
@@ -87,11 +89,14 @@ export class DownloadsStoreService {
   private needsReconnectSnapshot = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private downloadsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private downloadsHistoryTimer: ReturnType<typeof setTimeout> | null = null;
   private requestsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private connectionGeneration = 0;
 
   readonly downloads = signal<DownloadDTO[]>([]);
   readonly requests = signal<RequestDTO[]>([]);
+  readonly requestsRevision = signal<number>(0);
+  readonly downloadsHistoryRevision = signal<number>(0);
   readonly connected = signal<boolean>(false);
   readonly reconnecting = signal<boolean>(false);
   readonly loadingDownloads = signal<boolean>(false);
@@ -176,7 +181,10 @@ export class DownloadsStoreService {
     const gen = this.connectionGeneration;
     this.loadingDownloads.set(true);
     try {
-      const res = await this.api.get<DownloadsListResponse>('/api/downloads');
+      const res = await this.api.get<DownloadsListResponse>('/api/downloads', {
+        status: ACTIVE_STATUS_QUERY,
+        limit: 500,
+      });
       if (gen !== this.connectionGeneration) return [];
       this.downloads.set(res.downloads);
       this.pushQueueSnapshot();
@@ -199,7 +207,9 @@ export class DownloadsStoreService {
     const gen = this.connectionGeneration;
     this.loadingRequests.set(true);
     try {
-      const res = await this.api.get<RequestsListResponse>('/api/requests');
+      const res = await this.api.get<RequestsListResponse>('/api/requests', {
+        limit: 200,
+      });
       if (gen !== this.connectionGeneration) return [];
       this.requests.set(res.requests);
       return res.requests;
@@ -325,6 +335,10 @@ export class DownloadsStoreService {
 
       if (shouldRefetch) {
         void this.refreshAll();
+        this.requestsRevision.update((v) => v + 1);
+        if (user.role === 'admin') {
+          this.downloadsHistoryRevision.update((v) => v + 1);
+        }
       }
     };
 
@@ -367,6 +381,9 @@ export class DownloadsStoreService {
           if (gen !== this.connectionGeneration) return;
           this.scheduleDownloadsRefresh();
           this.scheduleRequestsRefresh();
+          if (eventName !== 'download.queued') {
+            this.scheduleDownloadsHistoryRefresh();
+          }
         });
       }
     }
@@ -430,10 +447,19 @@ export class DownloadsStoreService {
     }, delayMs);
   }
 
+  private scheduleDownloadsHistoryRefresh(delayMs = 120): void {
+    if (this.downloadsHistoryTimer) return;
+    this.downloadsHistoryTimer = setTimeout(() => {
+      this.downloadsHistoryTimer = null;
+      this.downloadsHistoryRevision.update((v) => v + 1);
+    }, delayMs);
+  }
+
   private scheduleRequestsRefresh(delayMs = 120): void {
     if (this.requestsRefreshTimer) return;
     this.requestsRefreshTimer = setTimeout(() => {
       this.requestsRefreshTimer = null;
+      this.requestsRevision.update((v) => v + 1);
       void this.refreshRequests();
     }, delayMs);
   }
@@ -477,6 +503,10 @@ export class DownloadsStoreService {
     if (this.downloadsRefreshTimer) {
       clearTimeout(this.downloadsRefreshTimer);
       this.downloadsRefreshTimer = null;
+    }
+    if (this.downloadsHistoryTimer) {
+      clearTimeout(this.downloadsHistoryTimer);
+      this.downloadsHistoryTimer = null;
     }
     if (this.requestsRefreshTimer) {
       clearTimeout(this.requestsRefreshTimer);

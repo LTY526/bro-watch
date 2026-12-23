@@ -9,6 +9,7 @@ import {
 import type { RequestStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
 import { RequestError, type RequestsService } from '../services/requests';
+import { parsePaginationQuery } from './pagination';
 
 export interface RequestsRouterDeps {
   db: Database;
@@ -251,7 +252,6 @@ export function createRequestsRouter(
 
   router.get('/', (c) => {
     const rawStatus = c.req.query('status');
-    const rawLimit = c.req.query('limit');
     let statuses: RequestStatus[] | undefined;
 
     if (rawStatus && rawStatus.trim().length > 0) {
@@ -267,18 +267,19 @@ export function createRequestsRouter(
       statuses = requested as RequestStatus[];
     }
 
-    let limit: number | undefined;
-    if (rawLimit !== undefined && rawLimit.trim().length > 0) {
-      const parsed = Number(rawLimit);
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
-        return c.json({ error: 'limit must be an integer between 1 and 500' }, 400);
-      }
-      limit = parsed;
+    const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
+    if (!parsedPagination.ok) {
+      return c.json({ error: parsedPagination.error }, 400);
     }
 
     const user = c.get('user');
-    const requests = requestsService.listRequests(user, { statuses, limit });
-    return c.json({ requests }, 200);
+    const result = requestsService.listRequestsPaginated(user, {
+      statuses,
+      page: parsedPagination.value.page,
+      pageSize: parsedPagination.value.pageSize,
+      offset: parsedPagination.value.offset,
+    });
+    return c.json(result, 200);
   });
 
   router.get('/:id', (c) => {

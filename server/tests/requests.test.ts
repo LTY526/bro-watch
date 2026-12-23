@@ -1506,4 +1506,210 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       skippedLibraryCount: 1,
     });
   });
+
+  test('T12: GET /api/requests supports pagination, global statusCounts, user isolation, legacy limit/offset, and 400 validation', async () => {
+    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId, bobId } = await setupRuntime();
+    const { app, db } = runtime;
+
+    type PaginatedRequestsResponse = {
+      requests: RequestDTO[];
+      pagination: { page: number; pageSize: number; total: number; totalPages: number };
+      statusCounts: {
+        all: number;
+        pending: number;
+        active: number;
+        partialFailed: number;
+        completed: number;
+        declined: number;
+      };
+    };
+
+    // 1) Empty DB returns total: 0, totalPages: 1, and zeroed statusCounts
+    const emptyRes = await app.request('/api/requests', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(emptyRes.status).toBe(200);
+    const emptyBody = (await emptyRes.json()) as PaginatedRequestsResponse;
+    expect(emptyBody.requests).toEqual([]);
+    expect(emptyBody.pagination).toEqual({ page: 1, pageSize: 20, total: 0, totalPages: 1 });
+    expect(emptyBody.statusCounts).toEqual({
+      all: 0,
+      pending: 0,
+      active: 0,
+      partialFailed: 0,
+      completed: 0,
+      declined: 0,
+    });
+
+    // Seed 9 requests across Alice (5) and Bob (4) covering every status bucket
+    const seedSpecs: Array<{
+      userId: number;
+      imdbId: string;
+      title: string;
+      status: RequestRow['status'];
+      createdAt: number;
+    }> = [
+      { userId: aliceId, imdbId: 'tt9000001', title: 'Alice Pending 1', status: 'pending', createdAt: 1001 },
+      { userId: aliceId, imdbId: 'tt9000002', title: 'Alice Downloading', status: 'downloading', createdAt: 1002 },
+      { userId: aliceId, imdbId: 'tt9000003', title: 'Alice Partial', status: 'partial', createdAt: 1003 },
+      { userId: aliceId, imdbId: 'tt9000004', title: 'Alice Available', status: 'available', createdAt: 1004 },
+      { userId: aliceId, imdbId: 'tt9000005', title: 'Alice Declined', status: 'declined', createdAt: 1005 },
+      { userId: bobId, imdbId: 'tt9000006', title: 'Bob Pending 1', status: 'pending', createdAt: 1006 },
+      { userId: bobId, imdbId: 'tt9000007', title: 'Bob Pending 2', status: 'pending', createdAt: 1007 },
+      { userId: bobId, imdbId: 'tt9000008', title: 'Bob Failed', status: 'failed', createdAt: 1008 },
+      { userId: bobId, imdbId: 'tt9000009', title: 'Bob Cancelled', status: 'cancelled', createdAt: 1009 },
+    ];
+
+    for (const spec of seedSpecs) {
+      const inserted = db
+        .query(
+          `INSERT INTO requests (
+            user_id, media_type, imdb_id, title, year, poster_url, status, version, created_at, updated_at
+          ) VALUES (?, 'movie', ?, ?, '2024', NULL, ?, 1, ?, ?)`,
+        )
+        .run(spec.userId, spec.imdbId, spec.title, spec.status, spec.createdAt, spec.createdAt);
+      const reqId = Number(inserted.lastInsertRowid);
+      const itemStatus =
+        spec.status === 'partial'
+          ? 'failed'
+          : spec.status === 'downloading'
+            ? 'downloading'
+            : spec.status;
+      db.query(
+        `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+         VALUES (?, -1, -1, ?, ?, ?)`,
+      ).run(reqId, itemStatus, spec.createdAt, spec.createdAt);
+    }
+
+    // 2) Admin page 1 & page 2 with pageSize=4
+    const adminPage1 = (await (
+      await app.request('/api/requests?page=1&pageSize=4', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(adminPage1.requests.map((r) => r.title)).toEqual([
+      'Bob Cancelled',
+      'Bob Failed',
+      'Bob Pending 2',
+      'Bob Pending 1',
+    ]);
+    expect(adminPage1.pagination).toEqual({ page: 1, pageSize: 4, total: 9, totalPages: 3 });
+    expect(adminPage1.statusCounts).toEqual({
+      all: 9,
+      pending: 3,
+      active: 1,
+      partialFailed: 2,
+      completed: 1,
+      declined: 2,
+    });
+
+    const adminPage3 = (await (
+      await app.request('/api/requests?page=3&pageSize=4', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(adminPage3.requests.map((r) => r.title)).toEqual(['Alice Pending 1']);
+    expect(adminPage3.pagination).toEqual({ page: 3, pageSize: 4, total: 9, totalPages: 3 });
+
+    // 3) Page beyond totalPages returns empty array alongside accurate total & totalPages
+    const beyondRes = (await (
+      await app.request('/api/requests?page=99&pageSize=4', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(beyondRes.requests).toEqual([]);
+    expect(beyondRes.pagination).toEqual({ page: 99, pageSize: 4, total: 9, totalPages: 3 });
+    expect(beyondRes.statusCounts.all).toBe(9);
+
+    // 4) Status filter scopes pagination.total to filter while keeping statusCounts global
+    const pendingFiltered = (await (
+      await app.request('/api/requests?status=pending&page=1&pageSize=2', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(pendingFiltered.requests.map((r) => r.title)).toEqual(['Bob Pending 2', 'Bob Pending 1']);
+    expect(pendingFiltered.pagination).toEqual({ page: 1, pageSize: 2, total: 3, totalPages: 2 });
+    expect(pendingFiltered.statusCounts).toEqual({
+      all: 9,
+      pending: 3,
+      active: 1,
+      partialFailed: 2,
+      completed: 1,
+      declined: 2,
+    });
+
+    const partialFailedFiltered = (await (
+      await app.request('/api/requests?status=partial,failed&page=1&pageSize=10', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(partialFailedFiltered.requests.map((r) => r.title)).toEqual(['Bob Failed', 'Alice Partial']);
+    expect(partialFailedFiltered.pagination).toEqual({ page: 1, pageSize: 10, total: 2, totalPages: 1 });
+
+    // 5) Strict user isolation on requests, pagination.total, totalPages, and statusCounts
+    const alicePage = (await (
+      await app.request('/api/requests?page=1&pageSize=2', {
+        headers: { Cookie: aliceCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(alicePage.requests.map((r) => r.title)).toEqual(['Alice Declined', 'Alice Available']);
+    expect(alicePage.pagination).toEqual({ page: 1, pageSize: 2, total: 5, totalPages: 3 });
+    expect(alicePage.statusCounts).toEqual({
+      all: 5,
+      pending: 1,
+      active: 1,
+      partialFailed: 1,
+      completed: 1,
+      declined: 1,
+    });
+
+    const bobPage = (await (
+      await app.request('/api/requests?status=pending&page=1&pageSize=10', {
+        headers: { Cookie: bobCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(bobPage.requests.map((r) => r.title)).toEqual(['Bob Pending 2', 'Bob Pending 1']);
+    expect(bobPage.pagination).toEqual({ page: 1, pageSize: 10, total: 2, totalPages: 1 });
+    expect(bobPage.statusCounts).toEqual({
+      all: 4,
+      pending: 2,
+      active: 0,
+      partialFailed: 1,
+      completed: 0,
+      declined: 1,
+    });
+
+    // 6) Legacy limit + offset compatibility
+    const legacyRes = (await (
+      await app.request('/api/requests?limit=3&offset=3', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedRequestsResponse;
+    expect(legacyRes.requests.map((r) => r.title)).toEqual([
+      'Bob Pending 1',
+      'Alice Declined',
+      'Alice Available',
+    ]);
+    expect(legacyRes.pagination).toEqual({ page: 2, pageSize: 3, total: 9, totalPages: 3 });
+
+    // 7) Validation errors return 400
+    for (const invalidQuery of [
+      'page=0',
+      'page=-1',
+      'page=abc',
+      'page=1.5',
+      'pageSize=0',
+      'pageSize=101',
+      'pageSize=abc',
+      'limit=0',
+      'limit=501',
+      'offset=-1',
+      'offset=xyz',
+    ]) {
+      const badRes = await app.request(`/api/requests?${invalidQuery}`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

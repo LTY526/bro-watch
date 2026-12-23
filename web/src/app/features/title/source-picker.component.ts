@@ -49,6 +49,7 @@ import { FolderBrowserComponent } from './folder-browser.component';
 import {
   type BatchEpisodeSelection,
   type BatchReviewRow,
+  SOURCE_PICKER_BATCH_SIZE,
   type StreamSortOrder,
   applyAlternativeSelection,
   buildDirectDownloadPayloads,
@@ -58,8 +59,10 @@ import {
   filterAndSortStreams,
   formatUnsupportedReason,
   groupSelectionsBySeason,
+  nextStreamBatchLimit,
   requiresUncachedConfirmation,
   shouldShowAlternativeSelector,
+  sliceVisibleStreams,
 } from './source-picker.utils';
 
 export interface SourcePickerContext {
@@ -218,12 +221,12 @@ export interface SourcePickerContext {
                     class="h-8 w-full pl-8 text-xs"
                     placeholder="Filter release, group, codec..."
                     [value]="streamQuery()"
-                    (input)="streamQuery.set($any($event.target).value)"
+                    (input)="onStreamQueryChange($any($event.target).value)"
                   />
                 </div>
 
                 <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-muted-foreground">
-                  <hlm-switch [checked]="cachedOnly()" (checkedChange)="cachedOnly.set($event)" />
+                  <hlm-switch [checked]="cachedOnly()" (checkedChange)="onCachedOnlyChange($event)" />
                   Cached only
                 </label>
 
@@ -235,7 +238,7 @@ export interface SourcePickerContext {
                       size="sm"
                       class="h-7 rounded-full px-2.5 text-xs"
                       [variant]="resFilter() === res ? 'default' : 'outline'"
-                      (click)="resFilter.set(res)"
+                      (click)="onResFilterChange(res)"
                     >
                       {{ res === 'all' ? 'All Res' : res }}
                     </button>
@@ -246,7 +249,7 @@ export interface SourcePickerContext {
                   aria-label="Sort streams"
                   class="ml-auto h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
                   [value]="sortOrder()"
-                  (change)="sortOrder.set($any($event.target).value)"
+                  (change)="onSortOrderChange($any($event.target).value)"
                 >
                   <option value="addon">Addon Order</option>
                   <option value="size_desc">Size (Largest)</option>
@@ -455,6 +458,24 @@ export interface SourcePickerContext {
                       @if (cachedOnly()) {
                         Try turning off <strong>Cached only</strong> to inspect uncached or unknown streams.
                       }
+                    </div>
+                  }
+
+                  @if (streamBatch().hasMore) {
+                    <div class="flex flex-col items-center gap-1 pt-2">
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        class="w-full sm:w-auto"
+                        (click)="showMoreStreams()"
+                      >
+                        Show more streams ({{ streamBatch().remainingCount }} remaining)
+                      </button>
+                      <span class="text-[11px] text-muted-foreground tabular-nums">
+                        Showing {{ streamBatch().visibleCount }} of {{ streamBatch().totalCount }} streams
+                      </span>
                     </div>
                   }
                 </div>
@@ -917,6 +938,7 @@ export class SourcePickerComponent {
   protected readonly resFilter = signal<string>('all');
   protected readonly streamQuery = signal<string>('');
   protected readonly sortOrder = signal<StreamSortOrder>('addon');
+  protected readonly streamVisibleLimit = signal<number>(SOURCE_PICKER_BATCH_SIZE);
   protected readonly selectedStreamId = signal<string | null>(null);
   protected readonly rawOpenId = signal<string | null>(null);
   protected readonly allowUncached = signal<boolean>(false);
@@ -973,7 +995,7 @@ export class SourcePickerComponent {
     () => this.allStreams().filter((s) => s.playable && Boolean(s.url)).length,
   );
 
-  protected readonly visibleStreams = computed(() =>
+  protected readonly filteredStreams = computed(() =>
     filterAndSortStreams(this.allStreams(), {
       resolution: this.resFilter(),
       cachedOnly: this.cachedOnly(),
@@ -981,6 +1003,16 @@ export class SourcePickerComponent {
       sort: this.sortOrder(),
     }),
   );
+
+  protected readonly streamBatch = computed(() =>
+    sliceVisibleStreams(
+      this.filteredStreams(),
+      this.streamVisibleLimit(),
+      SOURCE_PICKER_BATCH_SIZE,
+    ),
+  );
+
+  protected readonly visibleStreams = computed(() => this.streamBatch().items);
 
   protected readonly selectedStream = computed(() => {
     const id = this.selectedStreamId();
@@ -1137,6 +1169,36 @@ export class SourcePickerComponent {
     void this.refreshPathPreview();
   }
 
+  protected onStreamQueryChange(value: string): void {
+    this.streamQuery.set(value);
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+  }
+
+  protected onCachedOnlyChange(enabled: boolean): void {
+    this.cachedOnly.set(enabled);
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+  }
+
+  protected onResFilterChange(resolution: string): void {
+    this.resFilter.set(resolution);
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+  }
+
+  protected onSortOrderChange(sort: StreamSortOrder): void {
+    this.sortOrder.set(sort);
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+  }
+
+  protected showMoreStreams(): void {
+    this.streamVisibleLimit.set(
+      nextStreamBatchLimit(
+        this.streamVisibleLimit(),
+        this.filteredStreams().length,
+        SOURCE_PICKER_BATCH_SIZE,
+      ),
+    );
+  }
+
   protected toggleRawDetails(id: string): void {
     this.rawOpenId.set(this.rawOpenId() === id ? null : id);
   }
@@ -1145,6 +1207,7 @@ export class SourcePickerComponent {
     if (this.activeSeason() === season) return;
     this.activeSeason.set(season);
     this.step.set('anchor');
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
     this.selectedStreamId.set(null);
     this.rawOpenId.set(null);
     this.allowUncached.set(false);
@@ -1155,6 +1218,7 @@ export class SourcePickerComponent {
   protected changeAnchorEpisode(episode: number): void {
     const season = this.activeSeason();
     this.anchorEpisodeBySeason.update((prev) => ({ ...prev, [season]: episode }));
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
     this.selectedStreamId.set(null);
     this.rawOpenId.set(null);
     this.allowUncached.set(false);
@@ -1200,6 +1264,7 @@ export class SourcePickerComponent {
       );
       if (seq !== this.streamsReqSeq) return;
       this.allStreams.set(res.streams);
+      this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
 
       // Keep selection if still present, otherwise auto-select first visible cached playable stream if none
       const currentSel = this.selectedStreamId();
@@ -1587,6 +1652,7 @@ export class SourcePickerComponent {
     this.resFilter.set('all');
     this.streamQuery.set('');
     this.sortOrder.set('addon');
+    this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
     this.allowUncached.set(false);
     this.collisionPolicy.set('error');
     this.submitError.set(null);
