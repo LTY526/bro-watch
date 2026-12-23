@@ -1,5 +1,12 @@
 import type { Database } from 'bun:sqlite';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
 import {
@@ -42,6 +49,22 @@ export interface ReadinessCheckResult {
 }
 
 export type ReadinessCheck = () => ReadinessCheckResult | Promise<ReadinessCheckResult>;
+
+export function checkStorageReadiness(config: AppConfig): ReadinessCheckResult {
+  const dirsToCheck = [config.configDir, ...config.mediaRoots];
+  for (const dir of dirsToCheck) {
+    try {
+      const resolved = realpathSync(dir);
+      if (!statSync(resolved).isDirectory()) {
+        return { ok: false, detail: 'Configured storage path is not a directory' };
+      }
+      accessSync(resolved, fsConstants.R_OK | fsConstants.W_OK);
+    } catch {
+      return { ok: false, detail: 'Configured storage path is unavailable or not writable' };
+    }
+  }
+  return { ok: true };
+}
 
 export interface AppRuntimeContext {
   config: AppConfig;
@@ -549,6 +572,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     }
     if (ownsDb) {
       try {
+        db.run('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Best-effort WAL checkpoint before closing
+      }
+      try {
         db.close();
       } catch {
         // Ignore if already closed
@@ -572,9 +600,13 @@ if (import.meta.main) {
   const runtime = createAppRuntime({
     config,
     startBackgroundWorkers: true,
+    readinessChecks: {
+      storage: () => checkStorageReadiness(config),
+    },
   });
   const server = Bun.serve({
     port: config.port,
+    idleTimeout: 0,
     fetch: runtime.app.fetch,
   });
   console.log(`bro-watch server listening on http://127.0.0.1:${server.port}`);

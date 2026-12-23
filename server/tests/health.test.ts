@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config';
-import { createApp } from '../src/index';
+import { checkStorageReadiness, createApp } from '../src/index';
 
 describe('loadConfig', () => {
   test('applies sensible defaults when env is empty', () => {
@@ -265,5 +265,47 @@ describe('createApp API & static SPA serving', () => {
 
     const backslashTraversalRes = await app.request('http://localhost/%2e%2e%5csecret.txt');
     expect(backslashTraversalRes.status).toBe(400);
+  });
+
+  test('checkStorageReadiness verifies CONFIG_DIR and all MEDIA_ROOTS exist and are writable', () => {
+    const cfgDir = path.join(rootTempDir, 'ready-cfg');
+    const moviesDir = path.join(rootTempDir, 'ready-movies');
+    const tvDir = path.join(rootTempDir, 'ready-tv');
+    mkdirSync(cfgDir, { recursive: true });
+    mkdirSync(moviesDir, { recursive: true });
+    mkdirSync(tvDir, { recursive: true });
+
+    const okResult = checkStorageReadiness(
+      loadConfig({
+        CONFIG_DIR: cfgDir,
+        MEDIA_ROOTS: `${moviesDir},${tvDir}`,
+      }),
+    );
+    expect(okResult).toEqual({ ok: true });
+
+    const missingResult = checkStorageReadiness(
+      loadConfig({
+        CONFIG_DIR: cfgDir,
+        MEDIA_ROOTS: `${moviesDir},${path.join(rootTempDir, 'does-not-exist')}`,
+      }),
+    );
+    expect(missingResult.ok).toBe(false);
+
+    const roDir = path.join(rootTempDir, 'ready-ro');
+    mkdirSync(roDir, { recursive: true });
+    chmodSync(roDir, 0o555);
+    try {
+      const roResult = checkStorageReadiness(
+        loadConfig({
+          CONFIG_DIR: cfgDir,
+          MEDIA_ROOTS: roDir,
+        }),
+      );
+      if (process.getuid?.() !== 0) {
+        expect(roResult.ok).toBe(false);
+      }
+    } finally {
+      chmodSync(roDir, 0o755);
+    }
   });
 });
