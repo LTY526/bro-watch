@@ -155,3 +155,457 @@ export interface QueueSummaryItem {
   progressPercent: number;
   speedLabel?: string;
 }
+
+/* ---------- Catalog (server/src/routes/catalog.ts) ---------- */
+
+export type CatalogMediaType = 'movie' | 'series';
+export type CatalogSearchType = 'all' | CatalogMediaType;
+
+export interface CatalogSearchCard {
+  imdbId: string;
+  mediaType: CatalogMediaType;
+  title: string;
+  year: string | null;
+  posterUrl: string | null;
+  overview?: string;
+}
+
+export interface CatalogSearchResponse {
+  query: string;
+  type: CatalogSearchType;
+  results: CatalogSearchCard[];
+}
+
+export interface CatalogEpisodeDTO {
+  stremioId: string;
+  season: number;
+  episode: number;
+  title: string;
+  overview: string | null;
+  thumbnailUrl: string | null;
+  released: string | null;
+  isUnreleased: boolean;
+}
+
+export interface CatalogSeasonDTO {
+  season: number;
+  label: string;
+  isSpecials: boolean;
+  episodeCount: number;
+  episodes: CatalogEpisodeDTO[];
+}
+
+export interface CatalogMetaDTO {
+  imdbId: string;
+  mediaType: CatalogMediaType;
+  title: string;
+  year: string | null;
+  posterUrl: string | null;
+  backgroundUrl: string | null;
+  overview: string | null;
+  genres: string[];
+  imdbRating: string | null;
+  runtime: string | null;
+  status: string | null;
+  seasons?: CatalogSeasonDTO[];
+  warnings?: string[];
+}
+
+export interface CatalogMetaResponse {
+  meta: CatalogMetaDTO;
+}
+
+/* ---------- Library Availability (server/src/routes/jellyfin.ts) ---------- */
+
+export interface AvailableEpisode {
+  season: number;
+  episode: number;
+}
+
+export interface LibraryAvailabilityResult {
+  imdbId: string;
+  inLibrary: boolean;
+  movieAvailable: boolean;
+  episodes: AvailableEpisode[];
+  source: 'jellyfin' | 'local' | 'hybrid';
+}
+
+/* ---------- Stream Addon & Batch Matching (server/src/routes/aiostreams.ts) ---------- */
+
+export type CacheStatus = 'cached' | 'uncached' | 'unknown';
+
+export type UnsupportedReason =
+  | 'infoHash'
+  | 'nzb'
+  | 'youtube'
+  | 'external'
+  | 'archive'
+  | 'error_row'
+  | 'invalid_url'
+  | null;
+
+export type BatchConfidence = 'high' | 'medium' | 'none';
+
+export interface SourceFingerprint {
+  releaseGroup: string | null;
+  resolution: string | null;
+  codec: string | null;
+  hdr: string[];
+  audio: string[];
+  sizeBytes: number | null;
+  bingeGroup: string | null;
+  filename: string | null;
+  cacheStatus?: CacheStatus;
+}
+
+export interface ParsedStreamDTO {
+  id: string;
+  playable: boolean;
+  unsupportedReason: UnsupportedReason;
+  url: string | null;
+  proxyHeaders: Record<string, string> | null;
+  rejectedHeaders: string[];
+  filename: string | null;
+  sizeBytes: number | null;
+  resolution: string | null;
+  codec: string | null;
+  hdr: string[];
+  audio: string[];
+  releaseGroup: string | null;
+  bingeGroup: string | null;
+  cacheStatus: CacheStatus;
+  addonName: string | null;
+  rawName: string;
+  rawDescription: string;
+  sourceFingerprint: SourceFingerprint;
+}
+
+export interface StreamsResponse {
+  type: CatalogMediaType;
+  id: string;
+  streams: ParsedStreamDTO[];
+}
+
+export interface BatchMatchRequestPayload {
+  imdbId: string;
+  season: number;
+  anchorEpisode: number;
+  anchorFingerprint: SourceFingerprint;
+  anchorBingeGroup?: string | null;
+  targetEpisodes: number[];
+  preferCached?: boolean;
+}
+
+export interface BatchMatchEpisodeResult {
+  episode: number;
+  confidence: BatchConfidence;
+  matchedStream: ParsedStreamDTO | null;
+  alternatives: ParsedStreamDTO[];
+  error?: string;
+}
+
+export interface BatchMatchResponse {
+  results: BatchMatchEpisodeResult[];
+}
+
+/* ---------- Filesystem & Path Preview (server/src/routes/files.ts) ---------- */
+
+export type CollisionPolicy = 'error' | 'suffix' | 'overwrite';
+
+export interface MediaDirEntry {
+  name: string;
+  path: string;
+  type: 'directory' | 'file';
+  sizeBytes?: number;
+}
+
+export interface BrowseMediaResult {
+  path: string;
+  mountRoot: string;
+  parentPath: string | null;
+  directories: MediaDirEntry[];
+  files: MediaDirEntry[];
+}
+
+export interface CreatedMediaDirResult {
+  path: string;
+  mountRoot: string;
+  name: string;
+}
+
+export interface PreviewPathPayload {
+  baseDir: string;
+  mediaType: CatalogMediaType;
+  title: string;
+  year?: string | number | null;
+  season?: number | null;
+  episode?: number | null;
+  originalFilename?: string | null;
+  extension?: string | null;
+  useJellyfinNaming: boolean;
+  collisionPolicy?: CollisionPolicy;
+}
+
+export interface PreviewPathResponse {
+  mountRoot: string;
+  baseDir: string;
+  directoryPath: string;
+  filename: string;
+  fullPath: string;
+  relativePath: string;
+  exists: boolean;
+  collision: boolean;
+  resolvedPath: string;
+}
+
+/* ---------- Downloads (server/src/routes/downloads.ts) ---------- */
+
+export type DownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'paused'
+  | 'validating'
+  | 'moving'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface DownloadDTO {
+  id: number;
+  requestId: number | null;
+  requestItemId: number | null;
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  title: string;
+  seasonKey: number;
+  episodeKey: number;
+  status: DownloadStatus;
+  aria2Gid: string | null;
+  sourceUrlRedacted: string | null;
+  sourceFingerprint: Record<string, unknown> | null;
+  destinationRoot: string;
+  destinationPath: string;
+  stagingDir: string;
+  collisionPolicy: CollisionPolicy;
+  jellyfinNaming: boolean;
+  expectedBytes: number | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytes: number;
+  etaSeconds: number | null;
+  errorMessage: string | null;
+  createdBy: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface DownloadsListResponse {
+  downloads: DownloadDTO[];
+}
+
+export interface DownloadResponse {
+  download: DownloadDTO;
+}
+
+export interface EnqueueDownloadPayload {
+  requestId?: number | null;
+  requestItemId?: number | null;
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  title: string;
+  year?: string | number | null;
+  season?: number | null;
+  episode?: number | null;
+  sourceUrl: string;
+  sourceHeaders?: Record<string, string> | null;
+  sourceFingerprint?: Record<string, unknown> | null;
+  destinationBaseDir: string;
+  originalFilename?: string | null;
+  extension?: string | null;
+  useJellyfinNaming?: boolean;
+  collisionPolicy?: CollisionPolicy;
+  expectedBytes?: number | null;
+}
+
+export interface BatchEnqueueDownloadPayload {
+  items: EnqueueDownloadPayload[];
+}
+
+export interface RetryDownloadPayload {
+  url?: string;
+  headers?: Record<string, string> | null;
+  expectedBytes?: number | null;
+  collisionPolicy?: CollisionPolicy;
+  sourceFingerprint?: Record<string, unknown> | null;
+}
+
+/* ---------- Requests (server/src/routes/requests.ts) ---------- */
+
+export type RequestStatus =
+  | 'pending'
+  | 'downloading'
+  | 'available'
+  | 'partial'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+
+export type RequestItemStatus =
+  | 'pending'
+  | 'queued'
+  | 'downloading'
+  | 'available'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+
+export type FulfillmentMethod = 'download' | 'external';
+export type FulfillmentMode = 'download' | 'external' | 'mixed';
+
+export interface RequestCounts {
+  total: number;
+  available: number;
+  downloading: number;
+  pending: number;
+  failed: number;
+  declined: number;
+  cancelled: number;
+}
+
+export interface RequestItemDTO {
+  id: number;
+  requestId: number;
+  season: number;
+  episode: number;
+  episodeTitle: string | null;
+  status: RequestItemStatus;
+  fulfillmentMethod: FulfillmentMethod | null;
+  fulfillmentNote: string | null;
+  declineReason: string | null;
+  resolvedBy: number | null;
+  resolvedAt: number | null;
+  progress: number;
+  createdAt: number;
+  updatedAt: number;
+  downloadId?: number | null;
+}
+
+export interface RequestOverlapInfo {
+  requestId: number;
+  userId: number;
+  username: string;
+  status: RequestStatus;
+  overlappingItems: Array<{ season: number; episode: number }>;
+}
+
+export interface RequestDTO {
+  id: number;
+  userId: number;
+  username?: string;
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  title: string;
+  year: string | null;
+  posterUrl: string | null;
+  note: string | null;
+  status: RequestStatus;
+  fulfillmentMode: FulfillmentMode | null;
+  fulfillmentNote: string | null;
+  declineReason: string | null;
+  version: number;
+  counts: RequestCounts;
+  progress: number;
+  items: RequestItemDTO[];
+  createdAt: number;
+  updatedAt: number;
+  hasOverlap?: boolean;
+  overlappingRequests?: RequestOverlapInfo[];
+}
+
+export interface RequestsListResponse {
+  requests: RequestDTO[];
+}
+
+export interface RequestResponse {
+  request: RequestDTO;
+}
+
+export interface CreateRequestEpisodePayload {
+  season: number;
+  episode: number;
+  episodeTitle?: string | null;
+}
+
+export interface CreateRequestPayload {
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  title: string;
+  year?: string | null;
+  posterUrl?: string | null;
+  note?: string | null;
+  episodes?: CreateRequestEpisodePayload[];
+}
+
+export interface CreateRequestResponse {
+  request: RequestDTO | null;
+  addedCount: number;
+  skippedDuplicateCount: number;
+  skippedLibraryCount: number;
+}
+
+export type FulfillAction = 'download' | 'external' | 'decline' | 'pending';
+
+export interface FulfillStreamPayload {
+  url: string;
+  headers?: Record<string, string> | null;
+  sourceName?: string | null;
+  expectedBytes?: number | null;
+  fingerprint?: Record<string, unknown> | null;
+  originalFilename?: string | null;
+  extension?: string | null;
+}
+
+export interface FulfillDestinationPayload {
+  dir: string;
+  useJellyfinNaming?: boolean;
+  collisionPolicy?: CollisionPolicy;
+}
+
+export interface FulfillDispositionPayload {
+  requestItemId: number;
+  action: FulfillAction;
+  stream?: FulfillStreamPayload;
+  destination?: FulfillDestinationPayload;
+  note?: string | null;
+  reason?: string | null;
+}
+
+export interface FulfillRequestPayload {
+  expectedVersion?: number;
+  triggerJellyfinRefresh?: boolean;
+  dispositions: FulfillDispositionPayload[];
+}
+
+export interface FulfillRequestResponse {
+  request: RequestDTO;
+  queuedDownloads: DownloadDTO[];
+}
+
+export interface FulfillExternalPayload {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+  note?: string | null;
+  triggerJellyfinRefresh?: boolean;
+}
+
+export interface DeclineRequestPayload {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+  reason: string;
+}
+
+export interface ReopenRequestPayload {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+}

@@ -1,23 +1,41 @@
-import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpHeaders, HttpParams } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
+
+export interface ApiRequestOptions {
+  headers?: Record<string, string>;
+}
 
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
   readonly retryAfterSeconds?: number;
+  readonly details?: Record<string, unknown>;
 
   constructor(
     message: string,
     status: number,
-    options?: { code?: string; retryAfterSeconds?: number },
+    options?: {
+      code?: string;
+      retryAfterSeconds?: number;
+      details?: Record<string, unknown>;
+    },
   ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = options?.code;
     this.retryAfterSeconds = options?.retryAfterSeconds;
+    this.details = options?.details;
   }
+}
+
+export function createIdempotencyKey(prefix = 'bw'): string {
+  const randomUuid = globalThis.crypto?.randomUUID?.();
+  if (randomUuid) {
+    return `${prefix}-${randomUuid}`;
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function extractApiError(err: unknown): ApiError {
@@ -29,9 +47,11 @@ export function extractApiError(err: unknown): ApiError {
     const body = err.error;
     let message = 'Request failed';
     let code: string | undefined;
+    let details: Record<string, unknown> | undefined;
 
     if (body && typeof body === 'object') {
       const record = body as Record<string, unknown>;
+      details = record;
       if (typeof record['error'] === 'string' && record['error'].trim().length > 0) {
         message = record['error'].trim();
       } else if (typeof record['message'] === 'string' && record['message'].trim().length > 0) {
@@ -57,7 +77,7 @@ export function extractApiError(err: unknown): ApiError {
       }
     }
 
-    return new ApiError(message, err.status, { code, retryAfterSeconds });
+    return new ApiError(message, err.status, { code, retryAfterSeconds, details });
   }
 
   if (err instanceof Error) {
@@ -90,11 +110,12 @@ export class ApiService {
     }
   }
 
-  async post<T>(path: string, body?: unknown): Promise<T> {
+  async post<T>(path: string, body?: unknown, options?: ApiRequestOptions): Promise<T> {
     try {
       return await firstValueFrom(
         this.http.post<T>(path, body ?? {}, {
           withCredentials: true,
+          headers: options?.headers ? new HttpHeaders(options.headers) : undefined,
         }),
       );
     } catch (err) {
@@ -102,11 +123,12 @@ export class ApiService {
     }
   }
 
-  async put<T>(path: string, body: unknown): Promise<T> {
+  async put<T>(path: string, body: unknown, options?: ApiRequestOptions): Promise<T> {
     try {
       return await firstValueFrom(
         this.http.put<T>(path, body, {
           withCredentials: true,
+          headers: options?.headers ? new HttpHeaders(options.headers) : undefined,
         }),
       );
     } catch (err) {
@@ -114,11 +136,12 @@ export class ApiService {
     }
   }
 
-  async patch<T>(path: string, body: unknown): Promise<T> {
+  async patch<T>(path: string, body: unknown, options?: ApiRequestOptions): Promise<T> {
     try {
       return await firstValueFrom(
         this.http.patch<T>(path, body, {
           withCredentials: true,
+          headers: options?.headers ? new HttpHeaders(options.headers) : undefined,
         }),
       );
     } catch (err) {
@@ -126,11 +149,12 @@ export class ApiService {
     }
   }
 
-  async delete<T>(path: string): Promise<T> {
+  async delete<T>(path: string, options?: ApiRequestOptions): Promise<T> {
     try {
       return await firstValueFrom(
         this.http.delete<T>(path, {
           withCredentials: true,
+          headers: options?.headers ? new HttpHeaders(options.headers) : undefined,
         }),
       );
     } catch (err) {

@@ -1,0 +1,486 @@
+import { Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
+import { ApiService, createIdempotencyKey } from './api.service';
+import type {
+  AuthUser,
+  DeclineRequestPayload,
+  DownloadDTO,
+  DownloadResponse,
+  DownloadStatus,
+  DownloadsListResponse,
+  FulfillExternalPayload,
+  OkResponse,
+  QueueSummaryItem,
+  ReopenRequestPayload,
+  RequestDTO,
+  RequestResponse,
+  RequestsListResponse,
+  RetryDownloadPayload,
+} from './models';
+import { QueueStateService } from './queue-state.service';
+
+export interface EventSourceLike {
+  readonly url: string;
+  readonly readyState: number;
+  onopen: ((event: Event) => unknown) | null;
+  onerror: ((event: Event) => unknown) | null;
+  addEventListener(type: string, listener: (event: MessageEvent) => void): void;
+  removeEventListener(type: string, listener: (event: MessageEvent) => void): void;
+  close(): void;
+}
+
+export type EventSourceFactory = (url: string) => EventSourceLike;
+
+export const EVENT_SOURCE_FACTORY = new InjectionToken<EventSourceFactory>('EVENT_SOURCE_FACTORY', {
+  providedIn: 'root',
+  factory: () => (url: string) => new EventSource(url, { withCredentials: true }),
+});
+
+const ACTIVE_STATUSES = new Set<DownloadStatus>([
+  'queued',
+  'downloading',
+  'paused',
+  'validating',
+  'moving',
+]);
+
+const TERMINAL_STATUSES = new Set<DownloadStatus>(['completed', 'failed', 'cancelled']);
+
+interface DownloadProgressEventPayload {
+  downloadId: number;
+  requestId?: number | null;
+  requestItemId?: number | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedBytes: number;
+  etaSeconds?: number | null;
+}
+
+export function formatSpeedLabel(speedBytes: number): string | undefined {
+  if (!Number.isFinite(speedBytes) || speedBytes <= 0) return undefined;
+  const mbps = speedBytes / (1024 * 1024);
+  if (mbps >= 1) {
+    return `${mbps.toFixed(1)} MB/s`;
+  }
+  const kbps = speedBytes / 1024;
+  return `${Math.max(1, Math.round(kbps))} KB/s`;
+}
+
+export function computeDownloadPercent(download: Pick<DownloadDTO, 'downloadedBytes' | 'totalBytes' | 'expectedBytes' | 'status'>): number {
+  if (download.status === 'completed') return 100;
+  const denom = download.totalBytes > 0 ? download.totalBytes : (download.expectedBytes ?? 0);
+  if (denom <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((download.downloadedBytes / denom) * 100)));
+}
+
+export function formatEpisodeTag(season: number, episode: number): string {
+  return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+}
+
+@Injectable({ providedIn: 'root' })
+export class DownloadsStoreService {
+  private readonly api = inject(ApiService);
+  private readonly queueState = inject(QueueStateService);
+  private readonly createEventSource = inject(EVENT_SOURCE_FACTORY);
+
+  private activeUser: AuthUser | null = null;
+  private eventSource: EventSourceLike | null = null;
+  private needsReconnectSnapshot = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private downloadsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private requestsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectionGeneration = 0;
+
+  readonly downloads = signal<DownloadDTO[]>([]);
+  readonly requests = signal<RequestDTO[]>([]);
+  readonly connected = signal<boolean>(false);
+  readonly reconnecting = signal<boolean>(false);
+  readonly loadingDownloads = signal<boolean>(false);
+  readonly loadingRequests = signal<boolean>(false);
+
+  readonly activeDownloads = computed(() =>
+    this.downloads().filter((item) => ACTIVE_STATUSES.has(item.status)),
+  );
+
+  readonly historyDownloads = computed(() =>
+    this.downloads().filter((item) => TERMINAL_STATUSES.has(item.status)),
+  );
+
+  syncForUser(user: AuthUser | null): void {
+    if (!user) {
+      this.disconnect(true);
+      return;
+    }
+
+    if (
+      this.activeUser &&
+      this.activeUser.id === user.id &&
+      this.activeUser.role === user.role &&
+      this.eventSource
+    ) {
+      return;
+    }
+
+    this.disconnect(false);
+    this.activeUser = user;
+    this.needsReconnectSnapshot = false;
+    this.openEventStream(user);
+    void this.refreshAll();
+  }
+
+  disconnect(clearData = true): void {
+    this.connectionGeneration += 1;
+    this.clearTimers();
+
+    if (this.eventSource) {
+      try {
+        this.eventSource.onopen = null;
+        this.eventSource.onerror = null;
+        this.eventSource.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.eventSource = null;
+    }
+
+    this.activeUser = null;
+    this.needsReconnectSnapshot = false;
+    this.connected.set(false);
+    this.reconnecting.set(false);
+
+    if (clearData) {
+      this.downloads.set([]);
+      this.requests.set([]);
+      this.queueState.reset();
+    }
+  }
+
+  async refreshAll(): Promise<void> {
+    const user = this.activeUser;
+    if (!user) return;
+
+    if (user.role === 'admin') {
+      await Promise.all([this.refreshDownloads(), this.refreshRequests()]);
+    } else {
+      this.downloads.set([]);
+      this.queueState.reset();
+      await this.refreshRequests();
+    }
+  }
+
+  async refreshDownloads(): Promise<DownloadDTO[]> {
+    const user = this.activeUser;
+    if (!user || user.role !== 'admin') {
+      return [];
+    }
+
+    const gen = this.connectionGeneration;
+    this.loadingDownloads.set(true);
+    try {
+      const res = await this.api.get<DownloadsListResponse>('/api/downloads');
+      if (gen !== this.connectionGeneration) return [];
+      this.downloads.set(res.downloads);
+      this.pushQueueSnapshot();
+      return res.downloads;
+    } catch {
+      return this.downloads();
+    } finally {
+      if (gen === this.connectionGeneration) {
+        this.loadingDownloads.set(false);
+      }
+    }
+  }
+
+  async refreshRequests(): Promise<RequestDTO[]> {
+    const user = this.activeUser;
+    if (!user) {
+      return [];
+    }
+
+    const gen = this.connectionGeneration;
+    this.loadingRequests.set(true);
+    try {
+      const res = await this.api.get<RequestsListResponse>('/api/requests');
+      if (gen !== this.connectionGeneration) return [];
+      this.requests.set(res.requests);
+      return res.requests;
+    } catch {
+      return this.requests();
+    } finally {
+      if (gen === this.connectionGeneration) {
+        this.loadingRequests.set(false);
+      }
+    }
+  }
+
+  async pauseDownload(id: number): Promise<DownloadDTO> {
+    const res = await this.api.post<DownloadResponse>(`/api/downloads/${id}/pause`);
+    this.upsertDownload(res.download);
+    return res.download;
+  }
+
+  async resumeDownload(id: number): Promise<DownloadDTO> {
+    const res = await this.api.post<DownloadResponse>(`/api/downloads/${id}/resume`);
+    this.upsertDownload(res.download);
+    return res.download;
+  }
+
+  async cancelDownload(id: number): Promise<DownloadDTO> {
+    const res = await this.api.post<DownloadResponse>(`/api/downloads/${id}/cancel`);
+    this.upsertDownload(res.download);
+    void this.refreshRequests();
+    return res.download;
+  }
+
+  async retryDownload(id: number, payload: RetryDownloadPayload = {}): Promise<DownloadDTO> {
+    const res = await this.api.post<DownloadResponse>(`/api/downloads/${id}/retry`, payload);
+    this.upsertDownload(res.download);
+    void this.refreshRequests();
+    return res.download;
+  }
+
+  async deleteDownloadHistory(id: number): Promise<void> {
+    await this.api.delete<OkResponse>(`/api/downloads/${id}`);
+    this.downloads.update((list) => list.filter((item) => item.id !== id));
+    this.pushQueueSnapshot();
+  }
+
+  async cancelRequest(id: number): Promise<RequestDTO> {
+    const res = await this.api.delete<RequestResponse>(`/api/requests/${id}`);
+    this.upsertRequest(res.request);
+    if (this.activeUser?.role === 'admin') {
+      void this.refreshDownloads();
+    }
+    return res.request;
+  }
+
+  async fulfillExternal(id: number, payload: FulfillExternalPayload): Promise<RequestDTO> {
+    const res = await this.api.post<RequestResponse>(`/api/requests/${id}/fulfill-external`, payload, {
+      headers: { 'Idempotency-Key': createIdempotencyKey('ext') },
+    });
+    this.upsertRequest(res.request);
+    return res.request;
+  }
+
+  async declineRequest(id: number, payload: DeclineRequestPayload): Promise<RequestDTO> {
+    const res = await this.api.post<RequestResponse>(`/api/requests/${id}/decline`, payload, {
+      headers: { 'Idempotency-Key': createIdempotencyKey('dec') },
+    });
+    this.upsertRequest(res.request);
+    return res.request;
+  }
+
+  async reopenRequest(id: number, payload: ReopenRequestPayload): Promise<RequestDTO> {
+    const res = await this.api.post<RequestResponse>(`/api/requests/${id}/reopen`, payload);
+    this.upsertRequest(res.request);
+    return res.request;
+  }
+
+  upsertRequest(updated: RequestDTO): void {
+    this.requests.update((list) => {
+      const idx = list.findIndex((item) => item.id === updated.id);
+      if (idx === -1) {
+        return [updated, ...list];
+      }
+      return list.map((item, i) => (i === idx ? updated : item));
+    });
+  }
+
+  upsertDownload(updated: DownloadDTO): void {
+    this.downloads.update((list) => {
+      const idx = list.findIndex((item) => item.id === updated.id);
+      if (idx === -1) {
+        return [updated, ...list];
+      }
+      return list.map((item, i) => (i === idx ? updated : item));
+    });
+    this.pushQueueSnapshot();
+  }
+
+  private openEventStream(user: AuthUser): void {
+    if (typeof EventSource === 'undefined' && this.createEventSource.length === 0) {
+      return;
+    }
+
+    const gen = this.connectionGeneration;
+    const url = user.role === 'admin' ? '/api/downloads/events' : '/api/requests/events';
+
+    let es: EventSourceLike;
+    try {
+      es = this.createEventSource(url);
+    } catch {
+      this.connected.set(false);
+      this.reconnecting.set(false);
+      return;
+    }
+
+    this.eventSource = es;
+
+    es.onopen = () => {
+      if (gen !== this.connectionGeneration) return;
+      const shouldRefetch = this.needsReconnectSnapshot;
+      this.needsReconnectSnapshot = false;
+      this.connected.set(true);
+      this.reconnecting.set(false);
+      this.pushQueueSnapshot();
+
+      if (shouldRefetch) {
+        void this.refreshAll();
+      }
+    };
+
+    es.onerror = () => {
+      if (gen !== this.connectionGeneration) return;
+      this.connected.set(false);
+      this.reconnecting.set(true);
+      this.needsReconnectSnapshot = true;
+      this.pushQueueSnapshot();
+
+      // Native EventSource reconnects automatically when CONNECTING (0);
+      // if CLOSED (2), schedule a manual reconnect while the user stays authenticated.
+      if (es.readyState === 2) {
+        try {
+          es.close();
+        } catch {
+          // Ignore close errors
+        }
+        if (this.eventSource === es) {
+          this.eventSource = null;
+        }
+        this.scheduleReconnect(gen);
+      }
+    };
+
+    if (user.role === 'admin') {
+      es.addEventListener('download.progress', (event) => {
+        if (gen !== this.connectionGeneration) return;
+        this.handleDownloadProgress(event);
+      });
+
+      const downloadLifecycleEvents = [
+        'download.queued',
+        'download.completed',
+        'download.failed',
+        'download.cancelled',
+      ];
+      for (const eventName of downloadLifecycleEvents) {
+        es.addEventListener(eventName, () => {
+          if (gen !== this.connectionGeneration) return;
+          this.scheduleDownloadsRefresh();
+          this.scheduleRequestsRefresh();
+        });
+      }
+    }
+
+    const requestEvents = [
+      'request.created',
+      'request.updated',
+      'request.fulfilled',
+      'request.declined',
+    ];
+    for (const eventName of requestEvents) {
+      es.addEventListener(eventName, () => {
+        if (gen !== this.connectionGeneration) return;
+        this.scheduleRequestsRefresh();
+      });
+    }
+  }
+
+  private handleDownloadProgress(event: MessageEvent): void {
+    let payload: DownloadProgressEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as DownloadProgressEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload.downloadId !== 'number') return;
+
+    let matched = false;
+    this.downloads.update((list) =>
+      list.map((item) => {
+        if (item.id !== payload!.downloadId) return item;
+        matched = true;
+        return {
+          ...item,
+          status: item.status === 'queued' ? 'downloading' : item.status,
+          downloadedBytes: payload!.downloadedBytes,
+          totalBytes: payload!.totalBytes > 0 ? payload!.totalBytes : item.totalBytes,
+          speedBytes: payload!.speedBytes,
+          etaSeconds: payload!.etaSeconds ?? null,
+          updatedAt: Date.now(),
+        };
+      }),
+    );
+
+    if (!matched) {
+      this.scheduleDownloadsRefresh();
+    } else {
+      this.pushQueueSnapshot();
+    }
+
+    if (payload.requestId) {
+      this.scheduleRequestsRefresh(800);
+    }
+  }
+
+  private scheduleDownloadsRefresh(delayMs = 120): void {
+    if (this.downloadsRefreshTimer) return;
+    this.downloadsRefreshTimer = setTimeout(() => {
+      this.downloadsRefreshTimer = null;
+      void this.refreshDownloads();
+    }, delayMs);
+  }
+
+  private scheduleRequestsRefresh(delayMs = 120): void {
+    if (this.requestsRefreshTimer) return;
+    this.requestsRefreshTimer = setTimeout(() => {
+      this.requestsRefreshTimer = null;
+      void this.refreshRequests();
+    }, delayMs);
+  }
+
+  private scheduleReconnect(gen: number): void {
+    if (this.reconnectTimer || !this.activeUser) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (gen !== this.connectionGeneration || !this.activeUser) return;
+      this.openEventStream(this.activeUser);
+    }, 3000);
+  }
+
+  private pushQueueSnapshot(): void {
+    if (!this.activeUser || this.activeUser.role !== 'admin') {
+      this.queueState.reset();
+      return;
+    }
+
+    const active = this.activeDownloads();
+    const summary: QueueSummaryItem[] = active.map((item) => ({
+      id: item.id,
+      title: item.title,
+      subtitle:
+        item.mediaType === 'series' && item.seasonKey >= 0 && item.episodeKey >= 0
+          ? formatEpisodeTag(item.seasonKey, item.episodeKey)
+          : undefined,
+      status: item.status,
+      progressPercent: computeDownloadPercent(item),
+      speedLabel: formatSpeedLabel(item.speedBytes),
+    }));
+
+    this.queueState.setSnapshot(summary, summary.length, this.connected());
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.downloadsRefreshTimer) {
+      clearTimeout(this.downloadsRefreshTimer);
+      this.downloadsRefreshTimer = null;
+    }
+    if (this.requestsRefreshTimer) {
+      clearTimeout(this.requestsRefreshTimer);
+      this.requestsRefreshTimer = null;
+    }
+  }
+}

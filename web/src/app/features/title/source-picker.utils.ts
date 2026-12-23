@@ -1,0 +1,365 @@
+import type {
+  BatchConfidence,
+  BatchMatchEpisodeResult,
+  CatalogMediaType,
+  CollisionPolicy,
+  EnqueueDownloadPayload,
+  FulfillAction,
+  FulfillDispositionPayload,
+  FulfillRequestPayload,
+  ParsedStreamDTO,
+  UnsupportedReason,
+} from '../../core/models';
+
+export type StreamSortOrder = 'addon' | 'size_desc' | 'size_asc';
+
+export interface StreamFilterCriteria {
+  resolution: string;
+  cachedOnly: boolean;
+  query: string;
+  sort: StreamSortOrder;
+}
+
+export interface BatchEpisodeSelection {
+  season: number;
+  episode: number;
+  episodeTitle?: string | null;
+  requestItemId?: number;
+}
+
+export interface BatchReviewRow {
+  season: number;
+  episode: number;
+  episodeTitle: string;
+  requestItemId?: number;
+  confidence: BatchConfidence;
+  selectedStream: ParsedStreamDTO | null;
+  alternatives: ParsedStreamDTO[];
+  action: FulfillAction;
+  note: string;
+  reason: string;
+  loadingStreams?: boolean;
+  error?: string;
+}
+
+export function normalizeResolutionTag(res: string | null | undefined): string {
+  if (!res) return '';
+  const lower = res.trim().toLowerCase();
+  if (lower === '4k' || lower === 'uhd' || lower === '2160p') return '2160p';
+  if (lower === '1080p' || lower === 'fhd') return '1080p';
+  if (lower === '720p' || lower === 'hd') return '720p';
+  if (lower === '480p' || lower === 'sd') return '480p';
+  return lower;
+}
+
+export function filterAndSortStreams(
+  streams: readonly ParsedStreamDTO[],
+  criteria: StreamFilterCriteria,
+): ParsedStreamDTO[] {
+  const targetRes = criteria.resolution === 'all' ? 'all' : normalizeResolutionTag(criteria.resolution);
+  const query = criteria.query.trim().toLowerCase();
+
+  const filtered = streams.filter((stream) => {
+    if (criteria.cachedOnly && stream.playable && stream.cacheStatus !== 'cached') {
+      return false;
+    }
+
+    if (targetRes !== 'all') {
+      if (!stream.playable) return false;
+      if (normalizeResolutionTag(stream.resolution) !== targetRes) {
+        return false;
+      }
+    }
+
+    if (query.length > 0) {
+      const haystack = [
+        stream.filename,
+        stream.releaseGroup,
+        stream.rawName,
+        stream.rawDescription,
+        stream.addonName,
+        stream.resolution,
+        stream.codec,
+        ...stream.hdr,
+        ...stream.audio,
+      ]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join(' ')
+        .toLowerCase();
+
+      if (!haystack.includes(query)) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  if (criteria.sort === 'addon') {
+    return filtered;
+  }
+
+  return [...filtered].sort((a, b) => {
+    // Keep playable items before unsupported/error entries when sorting by size
+    if (a.playable !== b.playable) {
+      return a.playable ? -1 : 1;
+    }
+    const sizeA = a.sizeBytes ?? -1;
+    const sizeB = b.sizeBytes ?? -1;
+    if (sizeA === -1 && sizeB === -1) return 0;
+    if (sizeA === -1) return 1;
+    if (sizeB === -1) return -1;
+    return criteria.sort === 'size_desc' ? sizeB - sizeA : sizeA - sizeB;
+  });
+}
+
+export function requiresUncachedConfirmation(stream: ParsedStreamDTO | null | undefined): boolean {
+  return Boolean(stream && stream.playable && stream.cacheStatus === 'uncached');
+}
+
+export function formatUnsupportedReason(reason: UnsupportedReason): string {
+  switch (reason) {
+    case 'infoHash':
+      return 'Direct HTTP stream required (non-HTTP source cannot be queued)';
+    case 'nzb':
+      return 'Direct HTTP stream required (newsgroup link cannot be queued)';
+    case 'youtube':
+      return 'External video link cannot be queued as a media file';
+    case 'external':
+      return 'External web link (not a direct HTTP stream)';
+    case 'archive':
+      return 'Compressed archive streams are not supported';
+    case 'error_row':
+      return 'Stream addon returned an informational or error row';
+    case 'invalid_url':
+      return 'Missing or invalid HTTP stream URL';
+    default:
+      return 'Unsupported stream entry';
+  }
+}
+
+export function extractFileExtension(filename: string | null | undefined): string | null {
+  if (!filename) return null;
+  const trimmed = filename.trim();
+  const lastDot = trimmed.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === trimmed.length - 1) return null;
+  const ext = trimmed.slice(lastDot + 1).toLowerCase();
+  return /^[a-z0-9]{1,8}$/.test(ext) ? ext : null;
+}
+
+export function groupSelectionsBySeason(
+  selections: readonly BatchEpisodeSelection[],
+): Map<number, BatchEpisodeSelection[]> {
+  const grouped = new Map<number, BatchEpisodeSelection[]>();
+  const sorted = [...selections].sort((a, b) => {
+    if (a.season !== b.season) {
+      if (a.season === 0) return 1;
+      if (b.season === 0) return -1;
+      return a.season - b.season;
+    }
+    return a.episode - b.episode;
+  });
+
+  for (const item of sorted) {
+    const list = grouped.get(item.season) ?? [];
+    if (!list.some((existing) => existing.episode === item.episode)) {
+      list.push(item);
+      grouped.set(item.season, list);
+    }
+  }
+  return grouped;
+}
+
+export function createBatchReviewRows(
+  season: number,
+  episodes: readonly BatchEpisodeSelection[],
+  anchorEpisode: number,
+  anchorStream: ParsedStreamDTO,
+  anchorAlternatives: readonly ParsedStreamDTO[],
+  matchResults: readonly BatchMatchEpisodeResult[],
+  isRequestFulfillment: boolean,
+): BatchReviewRow[] {
+  const resultMap = new Map<number, BatchMatchEpisodeResult>();
+  for (const res of matchResults) {
+    resultMap.set(res.episode, res);
+  }
+
+  return [...episodes]
+    .sort((a, b) => a.episode - b.episode)
+    .map((ep) => {
+      const epTitle = ep.episodeTitle?.trim() || `Episode ${ep.episode}`;
+
+      if (ep.episode === anchorEpisode) {
+        const playableAlts = anchorAlternatives.filter((s) => s.playable && s.url);
+        const dedupedAlts = playableAlts.some((s) => s.id === anchorStream.id)
+          ? playableAlts
+          : [anchorStream, ...playableAlts];
+        return {
+          season,
+          episode: ep.episode,
+          episodeTitle: epTitle,
+          requestItemId: ep.requestItemId,
+          confidence: 'high' as BatchConfidence,
+          selectedStream: anchorStream,
+          alternatives: dedupedAlts,
+          action: 'download' as FulfillAction,
+          note: '',
+          reason: '',
+        };
+      }
+
+      const match = resultMap.get(ep.episode);
+      const matchedStream =
+        match?.matchedStream && match.matchedStream.playable && match.matchedStream.url
+          ? match.matchedStream
+          : null;
+      const playableAlts = (match?.alternatives ?? []).filter((s) => s.playable && s.url);
+      if (matchedStream && !playableAlts.some((s) => s.id === matchedStream.id)) {
+        playableAlts.unshift(matchedStream);
+      }
+
+      return {
+        season,
+        episode: ep.episode,
+        episodeTitle: epTitle,
+        requestItemId: ep.requestItemId,
+        confidence: matchedStream ? (match?.confidence ?? 'medium') : 'none',
+        selectedStream: matchedStream,
+        alternatives: playableAlts,
+        action: matchedStream ? 'download' : isRequestFulfillment ? 'pending' : 'pending',
+        note: '',
+        reason: '',
+        error: match?.error,
+      };
+    });
+}
+
+export function shouldShowAlternativeSelector(
+  row: Pick<BatchReviewRow, 'selectedStream' | 'alternatives'>,
+): boolean {
+  return row.alternatives.length > 1 || (!row.selectedStream && row.alternatives.length === 1);
+}
+
+export function applyAlternativeSelection(
+  row: BatchReviewRow,
+  streamId: string,
+): BatchReviewRow {
+  const nextStream = streamId
+    ? (row.alternatives.find((a) => a.id === streamId) ?? null)
+    : null;
+  return {
+    ...row,
+    selectedStream: nextStream,
+    action: nextStream ? 'download' : row.action === 'download' ? 'pending' : row.action,
+  };
+}
+
+export function buildFulfillRequestPayload(
+  rows: readonly BatchReviewRow[],
+  options: {
+    expectedVersion?: number;
+    destinationDir: string;
+    useJellyfinNaming: boolean;
+    collisionPolicy: CollisionPolicy;
+    triggerJellyfinRefresh?: boolean;
+  },
+): FulfillRequestPayload {
+  const dispositions: FulfillDispositionPayload[] = [];
+
+  for (const row of rows) {
+    if (typeof row.requestItemId !== 'number' || row.requestItemId <= 0) {
+      continue;
+    }
+
+    if (row.action === 'download') {
+      if (!row.selectedStream?.url) {
+        throw new Error(`Episode S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')} has no playable stream selected`);
+      }
+      const stream = row.selectedStream;
+      dispositions.push({
+        requestItemId: row.requestItemId,
+        action: 'download',
+        stream: {
+          url: stream.url!,
+          headers: stream.proxyHeaders ?? null,
+          sourceName: stream.filename ?? stream.rawName,
+          expectedBytes: stream.sizeBytes ?? null,
+          fingerprint: stream.sourceFingerprint as unknown as Record<string, unknown>,
+          originalFilename: stream.filename ?? null,
+          extension: extractFileExtension(stream.filename),
+        },
+        destination: {
+          dir: options.destinationDir,
+          useJellyfinNaming: options.useJellyfinNaming,
+          collisionPolicy: options.collisionPolicy,
+        },
+      });
+    } else if (row.action === 'external') {
+      dispositions.push({
+        requestItemId: row.requestItemId,
+        action: 'external',
+        note: row.note.trim() || null,
+      });
+    } else if (row.action === 'decline') {
+      const reason = row.reason.trim();
+      if (!reason) {
+        throw new Error(`Please enter a rejection reason for S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')}`);
+      }
+      dispositions.push({
+        requestItemId: row.requestItemId,
+        action: 'decline',
+        reason,
+      });
+    } else {
+      dispositions.push({
+        requestItemId: row.requestItemId,
+        action: 'pending',
+      });
+    }
+  }
+
+  return {
+    ...(options.expectedVersion !== undefined ? { expectedVersion: options.expectedVersion } : {}),
+    ...(options.triggerJellyfinRefresh !== undefined
+      ? { triggerJellyfinRefresh: options.triggerJellyfinRefresh }
+      : {}),
+    dispositions,
+  };
+}
+
+export function buildDirectDownloadPayloads(
+  rows: readonly BatchReviewRow[],
+  options: {
+    mediaType: CatalogMediaType;
+    imdbId: string;
+    title: string;
+    year?: string | null;
+    destinationDir: string;
+    useJellyfinNaming: boolean;
+    collisionPolicy: CollisionPolicy;
+  },
+): EnqueueDownloadPayload[] {
+  const payloads: EnqueueDownloadPayload[] = [];
+  for (const row of rows) {
+    if (row.action !== 'download' || !row.selectedStream?.url) continue;
+    const stream = row.selectedStream;
+    payloads.push({
+      mediaType: options.mediaType,
+      imdbId: options.imdbId,
+      title: options.title,
+      year: options.year ?? null,
+      season: options.mediaType === 'series' ? row.season : null,
+      episode: options.mediaType === 'series' ? row.episode : null,
+      sourceUrl: stream.url!,
+      sourceHeaders: stream.proxyHeaders ?? null,
+      sourceFingerprint: stream.sourceFingerprint as unknown as Record<string, unknown>,
+      destinationBaseDir: options.destinationDir,
+      originalFilename: stream.filename ?? null,
+      extension: extractFileExtension(stream.filename),
+      useJellyfinNaming: options.useJellyfinNaming,
+      collisionPolicy: options.collisionPolicy,
+      expectedBytes: stream.sizeBytes ?? null,
+    });
+  }
+  return payloads;
+}

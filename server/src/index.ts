@@ -22,17 +22,17 @@ import { createFilesRouter } from './routes/files';
 import { createJellyfinTestRouter, createLibraryRouter } from './routes/jellyfin';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
-import { createSettingsRouter, getKnownSecrets } from './routes/settings';
+import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
 import { createUsersRouter } from './routes/users';
-import { redactSecrets } from './security/redact';
-import { AioStreamsService } from './services/aiostreams';
+import { redactSecrets, sanitizeErrorMessage } from './security/redact';
+import { AioStreamsError, AioStreamsService, type SourceFingerprint } from './services/aiostreams';
 import {
   Aria2Adapter,
   UnconfiguredDownloaderAdapter,
   type DownloaderAdapter,
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
-import { DownloadManager } from './services/downloader';
+import { DownloadError, DownloadManager } from './services/downloader';
 import type { JellyfinAvailabilityCache } from './services/jellyfin';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
@@ -245,6 +245,59 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       eventBus,
       minMediaBytes: options.minMediaBytes,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
+      resolveFreshStreamUrl: async (download) => {
+        const rawSettings = getRawSettings(db);
+        const manifestUrl = rawSettings.aiostreamsManifestUrl;
+        if (!manifestUrl) return null;
+
+        const stremioId =
+          download.mediaType === 'series' && download.seasonKey >= 0 && download.episodeKey >= 0
+            ? `${download.imdbId}:${download.seasonKey}:${download.episodeKey}`
+            : download.imdbId;
+
+        const fpRaw = (download.sourceFingerprint ?? {}) as Partial<SourceFingerprint>;
+        const fingerprint: SourceFingerprint = {
+          releaseGroup: typeof fpRaw.releaseGroup === 'string' ? fpRaw.releaseGroup : null,
+          resolution: typeof fpRaw.resolution === 'string' ? fpRaw.resolution : null,
+          codec: typeof fpRaw.codec === 'string' ? fpRaw.codec : null,
+          hdr: Array.isArray(fpRaw.hdr)
+            ? fpRaw.hdr.filter((item): item is string => typeof item === 'string')
+            : [],
+          audio: Array.isArray(fpRaw.audio)
+            ? fpRaw.audio.filter((item): item is string => typeof item === 'string')
+            : [],
+          sizeBytes: typeof fpRaw.sizeBytes === 'number' ? fpRaw.sizeBytes : download.expectedBytes,
+          bingeGroup: typeof fpRaw.bingeGroup === 'string' ? fpRaw.bingeGroup : null,
+          filename: typeof fpRaw.filename === 'string' ? fpRaw.filename : null,
+          cacheStatus: fpRaw.cacheStatus,
+        };
+
+        const knownSecrets = [...getSecrets(), manifestUrl];
+        try {
+          const match = await aiostreamsService.matchSourceForRetry(
+            manifestUrl,
+            download.mediaType,
+            stremioId,
+            fingerprint,
+            {
+              preferCached: rawSettings.cachedOnlyDefault,
+              knownSecrets,
+            },
+          );
+          if (!match.matchedStream?.url) return null;
+          return {
+            url: match.matchedStream.url,
+            headers: match.matchedStream.proxyHeaders,
+            expectedBytes: match.matchedStream.sizeBytes,
+          };
+        } catch (err) {
+          const safeMessage = sanitizeErrorMessage(err, knownSecrets);
+          if (err instanceof AioStreamsError) {
+            throw new DownloadError(err.code, safeMessage, err.status);
+          }
+          throw new DownloadError('UPSTREAM_ERROR', safeMessage, 502);
+        }
+      },
     });
 
   const requestsService =

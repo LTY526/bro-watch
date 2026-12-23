@@ -1,0 +1,856 @@
+import {
+  ChangeDetectionStrategy,
+  Component,
+  OnInit,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
+import { RouterLink } from '@angular/router';
+import { NgIcon, provideIcons } from '@ng-icons/core';
+import {
+  lucideAlertTriangle,
+  lucideCheck,
+  lucideChevronDown,
+  lucideChevronUp,
+  lucideDownload,
+  lucideExternalLink,
+  lucideInbox,
+  lucideRefreshCw,
+  lucideRotateCcw,
+  lucideX,
+} from '@ng-icons/lucide';
+import { HlmAlert, HlmAlertDescription } from '@spartan-ng/helm/alert';
+import { HlmBadge } from '@spartan-ng/helm/badge';
+import { HlmButton } from '@spartan-ng/helm/button';
+import { HlmCard } from '@spartan-ng/helm/card';
+import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
+import { HlmInput } from '@spartan-ng/helm/input';
+import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
+import { HlmSwitch } from '@spartan-ng/helm/switch';
+import { ApiError } from '../../core/api.service';
+import { AuthService } from '../../core/auth.service';
+import { DownloadsStoreService } from '../../core/downloads-store.service';
+import type { RequestDTO, RequestItemDTO } from '../../core/models';
+import { ToastService } from '../../core/toast.service';
+import { SourcePickerComponent, type SourcePickerContext } from '../title/source-picker.component';
+import {
+  type RequestFilterTab,
+  formatEpisodeCode,
+  formatRequestSummaryCounts,
+  formatStatusLabel,
+  matchesRequestTab,
+} from './requests.utils';
+
+@Component({
+  selector: 'app-requests',
+  standalone: true,
+  imports: [
+    RouterLink,
+    HlmAlert,
+    HlmAlertDescription,
+    HlmBadge,
+    HlmButton,
+    HlmCard,
+    HlmCheckbox,
+    HlmInput,
+    HlmProgress,
+    HlmProgressIndicator,
+    HlmSwitch,
+    NgIcon,
+    SourcePickerComponent,
+  ],
+  viewProviders: [
+    provideIcons({
+      lucideInbox,
+      lucideRefreshCw,
+      lucideDownload,
+      lucideAlertTriangle,
+      lucideCheck,
+      lucideRotateCcw,
+      lucideChevronDown,
+      lucideChevronUp,
+      lucideExternalLink,
+      lucideX,
+    }),
+  ],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <div class="space-y-5">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 class="text-xl font-bold tracking-tight">
+            {{ auth.isAdmin() ? 'All Requests' : 'My Requests' }}
+          </h1>
+          <p class="mt-0.5 text-sm text-muted-foreground">
+            @if (auth.isAdmin()) {
+              Review user requests, fulfill with HTTP streams or external library uploads, reject with reason, or reopen declined items.
+            } @else {
+              Track live status and itemized episode progress for your media requests.
+            }
+          </p>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <span
+            hlmBadge
+            variant="secondary"
+            class="font-mono text-[10.5px]"
+            [class.bg-emerald-500/15]="store.connected()"
+            [class.text-emerald-600]="store.connected()"
+            [class.dark:text-emerald-400]="store.connected()"
+          >
+            {{ store.connected() ? '● LIVE' : store.reconnecting() ? '○ RECONNECTING' : '○ OFFLINE' }}
+          </span>
+          <button
+            hlmBtn
+            type="button"
+            variant="outline"
+            size="sm"
+            [disabled]="store.loadingRequests()"
+            (click)="store.refreshRequests()"
+          >
+            <ng-icon name="lucideRefreshCw" size="14" [class.animate-spin]="store.loadingRequests()" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <!-- Status Filter Tabs -->
+      <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+        @for (tab of filterTabs; track tab.key) {
+          <button
+            hlmBtn
+            type="button"
+            size="sm"
+            class="shrink-0 rounded-full"
+            [variant]="activeTab() === tab.key ? 'default' : 'outline'"
+            (click)="activeTab.set(tab.key)"
+          >
+            {{ tab.label }}
+            <span class="ml-1 font-mono text-[10px] opacity-75">({{ tabCount(tab.key) }})</span>
+          </button>
+        }
+      </div>
+
+      <!-- Requests List -->
+      <div class="space-y-3">
+        @for (req of filteredRequests(); track req.id) {
+          @let isOpen = expandedIds().has(req.id);
+          <section hlmCard class="overflow-hidden">
+            <div class="flex flex-wrap items-start gap-3.5 p-4">
+              <a
+                [routerLink]="['/title', req.mediaType, req.imdbId]"
+                class="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-border bg-muted shadow-xs"
+                style="background: linear-gradient(135deg, #0e4d64 0%, #0b1120 100%)"
+              >
+                @if (req.posterUrl) {
+                  <img
+                    [src]="req.posterUrl"
+                    [alt]="req.title"
+                    loading="lazy"
+                    class="h-full w-full object-cover"
+                    (error)="$any($event.target).style.display = 'none'"
+                  />
+                }
+              </a>
+
+              <div class="min-w-[200px] flex-1 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <a
+                    [routerLink]="['/title', req.mediaType, req.imdbId]"
+                    class="text-sm font-bold text-foreground hover:underline"
+                  >
+                    {{ req.title }}
+                  </a>
+                  @if (req.year) {
+                    <span class="text-xs text-muted-foreground">{{ req.year }}</span>
+                  }
+                  <span
+                    hlmBadge
+                    class="font-mono text-[10px]"
+                    [variant]="req.status === 'declined' || req.status === 'failed' ? 'destructive' : req.status === 'available' ? 'secondary' : 'outline'"
+                    [class.bg-emerald-500/15]="req.status === 'available'"
+                    [class.text-emerald-600]="req.status === 'available'"
+                    [class.dark:text-emerald-400]="req.status === 'available'"
+                    [class.bg-sky-500/15]="req.status === 'downloading'"
+                    [class.text-sky-600]="req.status === 'downloading'"
+                    [class.dark:text-sky-400]="req.status === 'downloading'"
+                  >
+                    {{ statusLabel(req.status) }}
+                    @if (auth.isAdmin() && req.fulfillmentMode === 'external') { · EXTERNAL }
+                    @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
+                  </span>
+
+                  @if (auth.isAdmin() && req.hasOverlap) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="gap-1 bg-amber-500/15 font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                      [title]="overlapTooltip(req)"
+                    >
+                      <ng-icon name="lucideAlertTriangle" size="11" />
+                      OVERLAP
+                    </span>
+                  }
+                </div>
+
+                <div class="text-xs text-muted-foreground">
+                  @if (auth.isAdmin() && req.username) {
+                    Requested by <strong class="text-foreground">{{ req.username }}</strong> ·
+                  }
+                  <span>{{ summaryCounts(req) }}</span>
+                </div>
+
+                @if (req.note) {
+                  <div class="text-xs text-muted-foreground/90">
+                    Note: "{{ req.note }}"
+                  </div>
+                }
+
+                @if (req.declineReason && req.items.length <= 1) {
+                  <div class="text-xs text-destructive">
+                    Reason: {{ req.declineReason }}
+                  </div>
+                }
+
+                @if (req.fulfillmentNote && req.items.length <= 1) {
+                  <div class="text-xs text-emerald-600 dark:text-emerald-400">
+                    Fulfillment note: {{ req.fulfillmentNote }}
+                  </div>
+                }
+
+                @if (auth.isAdmin() && req.hasOverlap && req.overlappingRequests && req.overlappingRequests.length > 0) {
+                  <div class="text-[11px] text-amber-600 dark:text-amber-400">
+                    Overlaps with {{ overlapTooltip(req) }}
+                  </div>
+                }
+
+                @if (req.status === 'downloading') {
+                  <div class="max-w-xs space-y-1 pt-1">
+                    <hlm-progress [value]="req.progress" [max]="100" class="h-1.5">
+                      <hlm-progress-indicator />
+                    </hlm-progress>
+                    <div class="font-mono text-[10.5px] text-muted-foreground">
+                      Downloading {{ Math.round(req.progress) }}%
+                    </div>
+                  </div>
+                }
+              </div>
+
+              <!-- Action Buttons (Strict RBAC separation) -->
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  (click)="toggleExpanded(req.id)"
+                >
+                  <ng-icon [name]="isOpen ? 'lucideChevronUp' : 'lucideChevronDown'" size="14" />
+                  {{ isOpen ? 'Hide' : 'Items (' + req.items.length + ')' }}
+                </button>
+
+                @if (auth.isAdmin()) {
+                  @if (req.counts.pending > 0 || req.counts.failed > 0) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="openFulfillPicker(req)"
+                    >
+                      <ng-icon name="lucideDownload" size="14" />
+                      Fulfill
+                    </button>
+                  }
+
+                  @if (hasExternalEligibleItems(req)) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="openExternalModal(req)"
+                    >
+                      External
+                    </button>
+                  }
+
+                  @if (hasDeclineEligibleItems(req)) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="destructive"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="openRejectModal(req)"
+                    >
+                      Reject
+                    </button>
+                  }
+
+                  @if (req.counts.declined > 0) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="reopenItems(req)"
+                    >
+                      <ng-icon name="lucideRotateCcw" size="13" />
+                      Reopen
+                    </button>
+                  }
+
+                  @if (canAdminCancel(req)) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      class="text-destructive hover:text-destructive"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="cancelRequest(req)"
+                    >
+                      Cancel
+                    </button>
+                  }
+                } @else if (req.status === 'pending') {
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    [disabled]="busyRequestId() === req.id"
+                    (click)="cancelRequest(req)"
+                  >
+                    Cancel
+                  </button>
+                }
+              </div>
+            </div>
+
+            <!-- Expandable Per-Item Details -->
+            @if (isOpen) {
+              <div class="border-t border-border bg-muted/30 px-4 py-3">
+                <div class="flex flex-wrap gap-2">
+                  @for (item of req.items; track item.id) {
+                    <div class="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs">
+                      <span class="font-mono font-semibold text-foreground">
+                        {{ episodeCode(item.season, item.episode) }}
+                      </span>
+                      @if (item.episodeTitle) {
+                        <span class="max-w-44 truncate text-muted-foreground">{{ item.episodeTitle }}</span>
+                      }
+                      <span
+                        hlmBadge
+                        class="font-mono text-[10px]"
+                        [variant]="item.status === 'declined' || item.status === 'failed' ? 'destructive' : 'secondary'"
+                        [class.bg-emerald-500/15]="item.status === 'available'"
+                        [class.text-emerald-600]="item.status === 'available'"
+                        [class.dark:text-emerald-400]="item.status === 'available'"
+                        [class.bg-sky-500/15]="item.status === 'downloading' || item.status === 'queued'"
+                        [class.text-sky-600]="item.status === 'downloading' || item.status === 'queued'"
+                        [class.dark:text-sky-400]="item.status === 'downloading' || item.status === 'queued'"
+                      >
+                        {{ statusLabel(item.status) }}
+                        @if (item.status === 'downloading' && item.progress > 0) {
+                          · {{ Math.round(item.progress) }}%
+                        }
+                        @if (auth.isAdmin() && item.fulfillmentMethod === 'external') {
+                          · EXT
+                        }
+                      </span>
+
+                      @if (item.declineReason) {
+                        <span class="break-words text-destructive">— {{ item.declineReason }}</span>
+                      }
+                      @if (item.fulfillmentNote) {
+                        <span class="break-words text-emerald-600 dark:text-emerald-400">— {{ item.fulfillmentNote }}</span>
+                      }
+
+                      @if (auth.isAdmin() && item.status === 'declined') {
+                        <button
+                          hlmBtn
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          class="h-6 px-2 text-[11px]"
+                          [disabled]="busyRequestId() === req.id"
+                          (click)="reopenItems(req, [item.id])"
+                        >
+                          <ng-icon name="lucideRotateCcw" size="11" />
+                          Reopen
+                        </button>
+                      }
+                    </div>
+                  }
+                </div>
+              </div>
+            }
+          </section>
+        } @empty {
+          <div class="rounded-2xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
+            <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
+              <ng-icon name="lucideInbox" size="20" />
+            </div>
+            <h2 class="mt-3 text-sm font-semibold text-foreground">No requests in this view</h2>
+            <p class="mt-1 text-xs text-muted-foreground">
+              @if (auth.isAdmin()) {
+                User media requests will appear here automatically via live updates.
+              } @else {
+                Search the catalog to request movies or TV episodes for your library.
+              }
+            </p>
+            <div class="mt-4">
+              <a hlmBtn routerLink="/search" size="sm">Browse Catalog</a>
+            </div>
+          </div>
+        }
+      </div>
+    </div>
+
+    <!-- Admin: Mark Fulfilled Externally Modal -->
+    @if (auth.isAdmin() && externalModalReq(); as req) {
+      <div
+        class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-xs sm:items-center sm:p-4"
+        (click)="externalModalReq.set(null)"
+      >
+        <div
+          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Mark Fulfilled Externally"
+          (click)="$event.stopPropagation()"
+        >
+          <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
+          <div class="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <h3 class="text-base font-semibold">Mark Fulfilled (External)</h3>
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close modal"
+              (click)="externalModalReq.set(null)"
+            >
+              <ng-icon name="lucideX" size="16" />
+            </button>
+          </div>
+          <div class="flex-1 space-y-3.5 overflow-y-auto p-5">
+            <p class="text-xs text-muted-foreground">
+              Select items for <strong>{{ req.title }}</strong> that were added to your media library outside the built-in downloader:
+            </p>
+            <div class="max-h-52 divide-y divide-border overflow-y-auto rounded-xl border border-border">
+              @for (item of externalEligibleItems(); track item.id) {
+                <label class="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted/40">
+                  <hlm-checkbox
+                    [checked]="modalSelectedItemIds().has(item.id)"
+                    (checkedChange)="toggleModalItem(item.id, $event)"
+                  />
+                  <span class="font-mono text-muted-foreground">{{ episodeCode(item.season, item.episode) }}</span>
+                  <span class="truncate font-medium text-foreground">
+                    {{ item.episodeTitle || req.title }}
+                  </span>
+                  <span hlmBadge variant="outline" class="ml-auto font-mono text-[9.5px]">
+                    {{ statusLabel(item.status) }}
+                  </span>
+                </label>
+              }
+            </div>
+
+            <div class="space-y-1.5">
+              <label for="ext-note" class="text-xs font-medium text-muted-foreground">Optional note</label>
+              <input
+                id="ext-note"
+                hlmInput
+                placeholder="e.g. Added manually to Jellyfin library"
+                [value]="modalText()"
+                (input)="modalText.set($any($event.target).value)"
+              />
+            </div>
+
+            <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <hlm-switch [checked]="modalTriggerRefresh()" (checkedChange)="modalTriggerRefresh.set($event)" />
+              Trigger Jellyfin library refresh
+            </label>
+
+            @if (modalError()) {
+              <div hlmAlert variant="destructive">
+                <div hlmAlertDescription>{{ modalError() }}</div>
+              </div>
+            }
+          </div>
+          <div class="flex justify-end gap-2 border-t border-border px-5 py-3">
+            <button hlmBtn type="button" variant="outline" [disabled]="modalSubmitting()" (click)="externalModalReq.set(null)">
+              Cancel
+            </button>
+            <button
+              hlmBtn
+              type="button"
+              [disabled]="modalSubmitting() || modalSelectedItemIds().size === 0"
+              (click)="submitExternalModal()"
+            >
+              <ng-icon name="lucideCheck" size="15" />
+              {{ modalSubmitting() ? 'Saving...' : 'Mark Available' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    }
+
+    <!-- Admin: Reject Request / Episodes Modal -->
+    @if (auth.isAdmin() && rejectModalReq(); as req) {
+      <div
+        class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-xs sm:items-center sm:p-4"
+        (click)="rejectModalReq.set(null)"
+      >
+        <div
+          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reject Request"
+          (click)="$event.stopPropagation()"
+        >
+          <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
+          <div class="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <h3 class="text-base font-semibold">Reject Request / Episodes</h3>
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close modal"
+              (click)="rejectModalReq.set(null)"
+            >
+              <ng-icon name="lucideX" size="16" />
+            </button>
+          </div>
+          <div class="flex-1 space-y-3.5 overflow-y-auto p-5">
+            <p class="text-xs text-muted-foreground">
+              Select the items to reject for <strong>{{ req.title }}</strong> and provide a clear reason for the requester:
+            </p>
+            <div class="max-h-52 divide-y divide-border overflow-y-auto rounded-xl border border-border">
+              @for (item of rejectEligibleItems(); track item.id) {
+                <label class="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-xs hover:bg-muted/40">
+                  <hlm-checkbox
+                    [checked]="modalSelectedItemIds().has(item.id)"
+                    (checkedChange)="toggleModalItem(item.id, $event)"
+                  />
+                  <span class="font-mono text-muted-foreground">{{ episodeCode(item.season, item.episode) }}</span>
+                  <span class="truncate font-medium text-foreground">
+                    {{ item.episodeTitle || req.title }}
+                  </span>
+                </label>
+              }
+            </div>
+
+            <div class="flex flex-wrap gap-1.5">
+              @for (preset of rejectPresets; track preset) {
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="h-7 rounded-full px-2.5 text-xs"
+                  (click)="modalText.set(preset)"
+                >
+                  {{ preset }}
+                </button>
+              }
+            </div>
+
+            <div class="space-y-1.5">
+              <label for="reject-reason" class="text-xs font-medium text-muted-foreground">
+                Rejection reason (required)
+              </label>
+              <input
+                id="reject-reason"
+                hlmInput
+                placeholder="Reason shown to requester..."
+                [value]="modalText()"
+                (input)="modalText.set($any($event.target).value)"
+              />
+            </div>
+
+            @if (modalError()) {
+              <div hlmAlert variant="destructive">
+                <div hlmAlertDescription>{{ modalError() }}</div>
+              </div>
+            }
+          </div>
+          <div class="flex justify-end gap-2 border-t border-border px-5 py-3">
+            <button hlmBtn type="button" variant="outline" [disabled]="modalSubmitting()" (click)="rejectModalReq.set(null)">
+              Cancel
+            </button>
+            <button
+              hlmBtn
+              type="button"
+              variant="destructive"
+              [disabled]="modalSubmitting() || modalSelectedItemIds().size === 0 || modalText().trim().length === 0"
+              (click)="submitRejectModal()"
+            >
+              {{ modalSubmitting() ? 'Rejecting...' : 'Reject Selected' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    }
+
+    <!-- Admin: Pre-loaded Source Picker & Per-Season Batch Matcher for Atomic Fulfillment -->
+    @if (auth.isAdmin()) {
+      <app-source-picker
+        [context]="fulfillPickerContext()"
+        (closed)="fulfillPickerContext.set(null)"
+        (completed)="onFulfillmentCompleted()"
+      />
+    }
+  `,
+})
+export class RequestsComponent implements OnInit {
+  protected readonly auth = inject(AuthService);
+  protected readonly store = inject(DownloadsStoreService);
+  private readonly toast = inject(ToastService);
+
+  protected readonly Math = Math;
+
+  protected readonly filterTabs: ReadonlyArray<{ key: RequestFilterTab; label: string }> = [
+    { key: 'all', label: 'All' },
+    { key: 'pending', label: 'Pending' },
+    { key: 'active', label: 'Active' },
+    { key: 'partial_failed', label: 'Partial / Failed' },
+    { key: 'completed', label: 'Completed' },
+    { key: 'declined', label: 'Declined' },
+  ];
+
+  protected readonly rejectPresets = [
+    'No playable sources available',
+    'Episode not released yet',
+    'Requested quality unavailable',
+  ];
+
+  protected readonly activeTab = signal<RequestFilterTab>('all');
+  protected readonly expandedIds = signal<Set<number>>(new Set());
+  protected readonly busyRequestId = signal<number | null>(null);
+
+  protected readonly fulfillPickerContext = signal<SourcePickerContext | null>(null);
+  protected readonly externalModalReq = signal<RequestDTO | null>(null);
+  protected readonly rejectModalReq = signal<RequestDTO | null>(null);
+  protected readonly modalSelectedItemIds = signal<Set<number>>(new Set());
+  protected readonly modalText = signal<string>('');
+  protected readonly modalTriggerRefresh = signal<boolean>(true);
+  protected readonly modalSubmitting = signal<boolean>(false);
+  protected readonly modalError = signal<string | null>(null);
+
+  protected readonly filteredRequests = computed(() =>
+    this.store.requests().filter((req) => matchesRequestTab(req, this.activeTab())),
+  );
+
+  protected readonly externalEligibleItems = computed<RequestItemDTO[]>(() => {
+    const req = this.externalModalReq();
+    if (!req) return [];
+    return req.items.filter(
+      (i) => i.status === 'pending' || i.status === 'failed' || i.status === 'declined',
+    );
+  });
+
+  protected readonly rejectEligibleItems = computed<RequestItemDTO[]>(() => {
+    const req = this.rejectModalReq();
+    if (!req) return [];
+    return req.items.filter((i) => i.status === 'pending' || i.status === 'failed');
+  });
+
+  ngOnInit(): void {
+    void this.store.refreshRequests();
+  }
+
+  protected tabCount(tab: RequestFilterTab): number {
+    return this.store.requests().filter((r) => matchesRequestTab(r, tab)).length;
+  }
+
+  protected statusLabel(status: RequestDTO['status'] | RequestItemDTO['status']): string {
+    return formatStatusLabel(status);
+  }
+
+  protected episodeCode(season: number, episode: number): string {
+    return formatEpisodeCode(season, episode);
+  }
+
+  protected summaryCounts(req: RequestDTO): string {
+    return formatRequestSummaryCounts(req.counts, req.progress);
+  }
+
+  protected overlapTooltip(req: RequestDTO): string {
+    const overlaps = req.overlappingRequests ?? [];
+    if (overlaps.length === 0) return 'Overlaps with another user request';
+    return overlaps.map((o) => `${o.username} (#${o.requestId}, ${o.status})`).join(', ');
+  }
+
+  protected hasExternalEligibleItems(req: RequestDTO): boolean {
+    return req.items.some(
+      (i) => i.status === 'pending' || i.status === 'failed' || i.status === 'declined',
+    );
+  }
+
+  protected hasDeclineEligibleItems(req: RequestDTO): boolean {
+    return req.items.some((i) => i.status === 'pending' || i.status === 'failed');
+  }
+
+  protected canAdminCancel(req: RequestDTO): boolean {
+    return req.status !== 'available' && req.status !== 'cancelled' && req.status !== 'declined';
+  }
+
+  protected toggleExpanded(requestId: number): void {
+    this.expandedIds.update((prev) => {
+      const next = new Set(prev);
+      if (next.has(requestId)) next.delete(requestId);
+      else next.add(requestId);
+      return next;
+    });
+  }
+
+  protected openFulfillPicker(req: RequestDTO): void {
+    const actionable = req.items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    if (actionable.length === 0) return;
+
+    this.fulfillPickerContext.set({
+      mediaType: req.mediaType,
+      imdbId: req.imdbId,
+      title: req.title,
+      year: req.year,
+      posterUrl: req.posterUrl,
+      episodes: actionable.map((item) => ({
+        season: item.season,
+        episode: item.episode,
+        episodeTitle: item.episodeTitle,
+        requestItemId: item.id,
+      })),
+      requestId: req.id,
+      expectedVersion: req.version,
+    });
+  }
+
+  protected onFulfillmentCompleted(): void {
+    void this.store.refreshRequests();
+  }
+
+  protected openExternalModal(req: RequestDTO): void {
+    const eligible = req.items.filter(
+      (i) => i.status === 'pending' || i.status === 'failed' || i.status === 'declined',
+    );
+    this.externalModalReq.set(req);
+    this.modalSelectedItemIds.set(new Set(eligible.map((i) => i.id)));
+    this.modalText.set('');
+    this.modalTriggerRefresh.set(true);
+    this.modalError.set(null);
+  }
+
+  protected openRejectModal(req: RequestDTO): void {
+    const eligible = req.items.filter((i) => i.status === 'pending' || i.status === 'failed');
+    this.rejectModalReq.set(req);
+    this.modalSelectedItemIds.set(new Set(eligible.map((i) => i.id)));
+    this.modalText.set(this.rejectPresets[0]);
+    this.modalError.set(null);
+  }
+
+  protected toggleModalItem(itemId: number, checked: boolean): void {
+    this.modalSelectedItemIds.update((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(itemId);
+      else next.delete(itemId);
+      return next;
+    });
+  }
+
+  protected async submitExternalModal(): Promise<void> {
+    const req = this.externalModalReq();
+    const ids = [...this.modalSelectedItemIds()];
+    if (!req || ids.length === 0 || this.modalSubmitting()) return;
+
+    this.modalSubmitting.set(true);
+    this.modalError.set(null);
+    try {
+      await this.store.fulfillExternal(req.id, {
+        expectedVersion: req.version,
+        requestItemIds: ids,
+        note: this.modalText().trim() || null,
+        triggerJellyfinRefresh: this.modalTriggerRefresh(),
+      });
+      this.toast.success(`Marked ${ids.length} item(s) externally fulfilled`);
+      this.externalModalReq.set(null);
+    } catch (err) {
+      this.modalError.set(
+        err instanceof ApiError ? err.message : 'Unable to mark items as externally fulfilled.',
+      );
+      if (err instanceof ApiError && err.status === 409) {
+        void this.store.refreshRequests();
+      }
+    } finally {
+      this.modalSubmitting.set(false);
+    }
+  }
+
+  protected async submitRejectModal(): Promise<void> {
+    const req = this.rejectModalReq();
+    const ids = [...this.modalSelectedItemIds()];
+    const reason = this.modalText().trim();
+    if (!req || ids.length === 0 || !reason || this.modalSubmitting()) return;
+
+    this.modalSubmitting.set(true);
+    this.modalError.set(null);
+    try {
+      await this.store.declineRequest(req.id, {
+        expectedVersion: req.version,
+        requestItemIds: ids,
+        reason,
+      });
+      this.toast.info(`Rejected ${ids.length} item(s) for ${req.title}`);
+      this.expandedIds.update((prev) => new Set(prev).add(req.id));
+      this.rejectModalReq.set(null);
+    } catch (err) {
+      this.modalError.set(
+        err instanceof ApiError ? err.message : 'Unable to reject selected items.',
+      );
+      if (err instanceof ApiError && err.status === 409) {
+        void this.store.refreshRequests();
+      }
+    } finally {
+      this.modalSubmitting.set(false);
+    }
+  }
+
+  protected async reopenItems(req: RequestDTO, itemIds?: number[]): Promise<void> {
+    if (this.busyRequestId() !== null) return;
+    this.busyRequestId.set(req.id);
+    try {
+      await this.store.reopenRequest(req.id, {
+        expectedVersion: req.version,
+        ...(itemIds && itemIds.length > 0 ? { requestItemIds: itemIds } : {}),
+      });
+      this.toast.success(`Reopened declined item(s) for ${req.title}`);
+    } catch (err) {
+      this.toast.error(err instanceof ApiError ? err.message : 'Could not reopen declined items.');
+      if (err instanceof ApiError && err.status === 409) {
+        void this.store.refreshRequests();
+      }
+    } finally {
+      this.busyRequestId.set(null);
+    }
+  }
+
+  protected async cancelRequest(req: RequestDTO): Promise<void> {
+    if (this.busyRequestId() !== null) return;
+    this.busyRequestId.set(req.id);
+    try {
+      await this.store.cancelRequest(req.id);
+      this.toast.info(`Cancelled request for ${req.title}`);
+    } catch (err) {
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to cancel request.');
+    } finally {
+      this.busyRequestId.set(null);
+    }
+  }
+}

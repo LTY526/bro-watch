@@ -26,36 +26,28 @@ export const routes: Routes = [
       {
         path: 'search',
         loadComponent: () =>
-          import('./features/placeholders/placeholders.component').then(
-            (m) => m.SearchPlaceholderComponent,
-          ),
+          import('./features/search/search.component').then((m) => m.SearchComponent),
         data: { title: 'Search' },
         title: 'Search · bro-watch',
       },
       {
         path: 'title/:type/:id',
         loadComponent: () =>
-          import('./features/placeholders/placeholders.component').then(
-            (m) => m.TitlePlaceholderComponent,
-          ),
+          import('./features/title/title.component').then((m) => m.TitleComponent),
         data: { title: 'Title Details' },
         title: 'Title · bro-watch',
       },
       {
         path: 'requests',
         loadComponent: () =>
-          import('./features/placeholders/placeholders.component').then(
-            (m) => m.RequestsPlaceholderComponent,
-          ),
+          import('./features/requests/requests.component').then((m) => m.RequestsComponent),
         data: { title: 'Requests' },
         title: 'Requests · bro-watch',
       },
       {
         path: 'downloads',
         loadComponent: () =>
-          import('./features/placeholders/placeholders.component').then(
-            (m) => m.DownloadsPlaceholderComponent,
-          ),
+          import('./features/downloads/downloads.component').then((m) => m.DownloadsComponent),
         canActivate: [adminGuard],
         data: { title: 'Downloads' },
         title: 'Downloads · bro-watch',

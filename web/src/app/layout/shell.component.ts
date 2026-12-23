@@ -1,4 +1,12 @@
-import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  OnDestroy,
+  computed,
+  effect,
+  inject,
+  signal,
+} from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import {
   ActivatedRoute,
@@ -27,6 +35,7 @@ import { HlmButton } from '@spartan-ng/helm/button';
 import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
 import { filter, map, startWith } from 'rxjs';
 import { AuthService } from '../core/auth.service';
+import { DownloadsStoreService } from '../core/downloads-store.service';
 import { QueueStateService } from '../core/queue-state.service';
 import { ThemeService } from '../core/theme.service';
 import { ToastService } from '../core/toast.service';
@@ -519,13 +528,24 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
     }
   `,
 })
-export class ShellComponent {
+export class ShellComponent implements OnDestroy {
   protected readonly auth = inject(AuthService);
   protected readonly theme = inject(ThemeService);
   protected readonly queueState = inject(QueueStateService);
+  private readonly downloadsStore = inject(DownloadsStoreService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly toast = inject(ToastService);
+
+  constructor() {
+    effect(() => {
+      this.downloadsStore.syncForUser(this.auth.user());
+    });
+  }
+
+  ngOnDestroy(): void {
+    this.downloadsStore.disconnect(true);
+  }
 
   protected readonly sidebarCollapsed = signal<boolean>(this.readCollapsedState());
   protected readonly accountSheetOpen = signal<boolean>(false);
@@ -577,6 +597,7 @@ export class ShellComponent {
 
   protected async logout(): Promise<void> {
     this.accountSheetOpen.set(false);
+    this.downloadsStore.disconnect(true);
     this.queueState.reset();
     await this.auth.logout();
     this.toast.info('Signed out');

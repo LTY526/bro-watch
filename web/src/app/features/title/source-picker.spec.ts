@@ -1,0 +1,225 @@
+import { describe, expect, it } from 'bun:test';
+import type { BatchMatchEpisodeResult, ParsedStreamDTO } from '../../core/models';
+import {
+  applyAlternativeSelection,
+  buildFulfillRequestPayload,
+  createBatchReviewRows,
+  filterAndSortStreams,
+  groupSelectionsBySeason,
+  requiresUncachedConfirmation,
+  shouldShowAlternativeSelector,
+} from './source-picker.utils';
+
+function makeStream(overrides: Partial<ParsedStreamDTO> = {}): ParsedStreamDTO {
+  return {
+    id: 'stream-1',
+    playable: true,
+    unsupportedReason: null,
+    url: 'https://cdn.example.com/media/s01e01.mkv',
+    proxyHeaders: null,
+    rejectedHeaders: [],
+    filename: 'Show.S01E01.2160p.WEB-DL.HEVC.HDR-GROUPA.mkv',
+    sizeBytes: 4_000_000_000,
+    resolution: '2160p',
+    codec: 'HEVC',
+    hdr: ['HDR10'],
+    audio: ['DDP5.1'],
+    releaseGroup: 'GROUPA',
+    bingeGroup: 'group-a-2160p',
+    cacheStatus: 'cached',
+    addonName: 'StreamAddon',
+    rawName: '2160p HEVC',
+    rawDescription: 'Show.S01E01.2160p.WEB-DL.HEVC.HDR-GROUPA.mkv\n4.0 GB',
+    sourceFingerprint: {
+      releaseGroup: 'GROUPA',
+      resolution: '2160p',
+      codec: 'HEVC',
+      hdr: ['HDR10'],
+      audio: ['DDP5.1'],
+      sizeBytes: 4_000_000_000,
+      bingeGroup: 'group-a-2160p',
+      filename: 'Show.S01E01.2160p.WEB-DL.HEVC.HDR-GROUPA.mkv',
+      cacheStatus: 'cached',
+    },
+    ...overrides,
+  };
+}
+
+describe('source-picker.utils', () => {
+  it('filters by cachedOnly, resolution, text query, and sorts by size while distinguishing unsupported rows', () => {
+    const cached4k = makeStream({
+      id: 's1',
+      resolution: '2160p',
+      sizeBytes: 6_000_000_000,
+      cacheStatus: 'cached',
+      releaseGroup: 'FLUX',
+      filename: 'Show.S01E01.2160p.FLUX.mkv',
+    });
+    const uncached1080 = makeStream({
+      id: 's2',
+      resolution: '1080p',
+      sizeBytes: 2_000_000_000,
+      cacheStatus: 'uncached',
+      releaseGroup: 'NTb',
+      filename: 'Show.S01E01.1080p.NTb.mkv',
+    });
+    const unknown4k = makeStream({
+      id: 's3',
+      resolution: '4K',
+      sizeBytes: 8_000_000_000,
+      cacheStatus: 'unknown',
+      releaseGroup: 'SYNCOPY',
+      filename: 'Show.S01E01.4K.SYNCOPY.mkv',
+    });
+    const unsupported = makeStream({
+      id: 's4',
+      playable: false,
+      unsupportedReason: 'external',
+      url: null,
+      resolution: null,
+      sizeBytes: null,
+      cacheStatus: 'unknown',
+      filename: null,
+      rawName: 'External link',
+    });
+
+    const all = [cached4k, uncached1080, unknown4k, unsupported];
+
+    // Cached only ON keeps cached playable streams + unsupported informational rows when resolution is 'all'
+    const cachedOnly = filterAndSortStreams(all, {
+      resolution: 'all',
+      cachedOnly: true,
+      query: '',
+      sort: 'addon',
+    });
+    expect(cachedOnly.map((s) => s.id)).toEqual(['s1', 's4']);
+
+    // Resolution 2160p normalizes '4K' to '2160p' and excludes unsupported rows
+    const only4kSortedDesc = filterAndSortStreams(all, {
+      resolution: '2160p',
+      cachedOnly: false,
+      query: '',
+      sort: 'size_desc',
+    });
+    expect(only4kSortedDesc.map((s) => s.id)).toEqual(['s3', 's1']);
+
+    // Text filter + size ascending
+    const queryFiltered = filterAndSortStreams(all, {
+      resolution: 'all',
+      cachedOnly: false,
+      query: 'ntb',
+      sort: 'size_asc',
+    });
+    expect(queryFiltered.map((s) => s.id)).toEqual(['s2']);
+  });
+
+  it('triggers uncached confirmation gate strictly for playable uncached streams (D06)', () => {
+    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'cached' }))).toBe(false);
+    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'unknown' }))).toBe(false);
+    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: true }))).toBe(true);
+    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: false }))).toBe(false);
+    expect(requiresUncachedConfirmation(null)).toBe(false);
+  });
+
+  it('groups multi-season selections cleanly with Season 00 Specials ordered after regular seasons', () => {
+    const grouped = groupSelectionsBySeason([
+      { season: 0, episode: 1, requestItemId: 10 },
+      { season: 2, episode: 2, requestItemId: 11 },
+      { season: 1, episode: 3, requestItemId: 12 },
+      { season: 1, episode: 1, requestItemId: 13 },
+    ]);
+
+    expect([...grouped.keys()]).toEqual([1, 2, 0]);
+    expect(grouped.get(1)?.map((e) => e.episode)).toEqual([1, 3]);
+  });
+
+  it('defaults unmatched batch episodes to Keep Pending and builds a single atomic fulfill payload (E01-E04 download + E05 decline)', () => {
+    const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
+    const episodes = [1, 2, 3, 4, 5].map((ep) => ({
+      season: 1,
+      episode: ep,
+      episodeTitle: `Episode ${ep}`,
+      requestItemId: 100 + ep,
+    }));
+
+    const matchResults: BatchMatchEpisodeResult[] = [
+      { episode: 2, confidence: 'high', matchedStream: makeStream({ id: 'ep2', filename: 'Show.S01E02.mkv', url: 'https://cdn.example.com/e2.mkv' }), alternatives: [] },
+      { episode: 3, confidence: 'high', matchedStream: makeStream({ id: 'ep3', filename: 'Show.S01E03.mkv', url: 'https://cdn.example.com/e3.mkv' }), alternatives: [] },
+      { episode: 4, confidence: 'medium', matchedStream: makeStream({ id: 'ep4', filename: 'Show.S01E04.mkv', url: 'https://cdn.example.com/e4.mkv' }), alternatives: [] },
+      { episode: 5, confidence: 'none', matchedStream: null, alternatives: [] },
+    ];
+
+    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], matchResults, true);
+
+    // Unmatched E05 defaults to 'pending' (Keep Pending)
+    expect(rows[4].confidence).toBe('none');
+    expect(rows[4].action).toBe('pending');
+
+    // Admin overrides E05 to 'decline' with a reason
+    rows[4] = { ...rows[4], action: 'decline', reason: 'No source available' };
+
+    const payload = buildFulfillRequestPayload(rows, {
+      expectedVersion: 3,
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    expect(payload.expectedVersion).toBe(3);
+    expect(payload.dispositions.length).toBe(5);
+    expect(payload.dispositions.slice(0, 4).every((d) => d.action === 'download')).toBe(true);
+    expect(payload.dispositions[0].requestItemId).toBe(101);
+    expect(payload.dispositions[0].destination).toEqual({
+      dir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+    });
+    expect(payload.dispositions[4]).toEqual({
+      requestItemId: 105,
+      action: 'decline',
+      reason: 'No source available',
+    });
+  });
+
+  it('shows alternative selector for unmatched rows with 1 or more candidates and selects alternatives[0] cleanly', () => {
+    const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
+    const singleFallback = makeStream({ id: 'ep2-alt-0', filename: 'Show.S01E02.1080p.mkv', resolution: '1080p' });
+    const multiAlt0 = makeStream({ id: 'ep3-alt-0', filename: 'Show.S01E03.1080p.A.mkv', resolution: '1080p' });
+    const multiAlt1 = makeStream({ id: 'ep3-alt-1', filename: 'Show.S01E03.720p.B.mkv', resolution: '720p' });
+
+    const episodes = [
+      { season: 1, episode: 1, episodeTitle: 'Ep 1', requestItemId: 201 },
+      { season: 1, episode: 2, episodeTitle: 'Ep 2', requestItemId: 202 },
+      { season: 1, episode: 3, episodeTitle: 'Ep 3', requestItemId: 203 },
+      { season: 1, episode: 4, episodeTitle: 'Ep 4', requestItemId: 204 },
+    ];
+
+    const matchResults: BatchMatchEpisodeResult[] = [
+      { episode: 2, confidence: 'none', matchedStream: null, alternatives: [singleFallback] },
+      { episode: 3, confidence: 'none', matchedStream: null, alternatives: [multiAlt0, multiAlt1] },
+      { episode: 4, confidence: 'none', matchedStream: null, alternatives: [] },
+    ];
+
+    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], matchResults, true);
+
+    // Single-alternative unmatched row shows selector (does not discard candidate)
+    expect(rows[1].selectedStream).toBeNull();
+    expect(rows[1].action).toBe('pending');
+    expect(shouldShowAlternativeSelector(rows[1])).toBe(true);
+
+    // Selecting alternatives[0] assigns selectedStream and flips action to 'download'
+    const selectedSingle = applyAlternativeSelection(rows[1], 'ep2-alt-0');
+    expect(selectedSingle.selectedStream?.id).toBe('ep2-alt-0');
+    expect(selectedSingle.action).toBe('download');
+
+    // Multi-alternative unmatched row shows selector and selects alternatives[0] cleanly
+    expect(rows[2].selectedStream).toBeNull();
+    expect(shouldShowAlternativeSelector(rows[2])).toBe(true);
+    const selectedFirstMulti = applyAlternativeSelection(rows[2], 'ep3-alt-0');
+    expect(selectedFirstMulti.selectedStream?.id).toBe('ep3-alt-0');
+    expect(selectedFirstMulti.action).toBe('download');
+
+    // Zero-alternative unmatched row falls back to Fetch Streams button
+    expect(shouldShowAlternativeSelector(rows[3])).toBe(false);
+  });
+});
