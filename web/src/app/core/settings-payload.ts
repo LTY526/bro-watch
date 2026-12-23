@@ -1,0 +1,130 @@
+import type { LibraryRootSetting, UpdateSettingsPayload } from './models';
+
+export interface LibraryRootDraft {
+  id: string;
+  label: string;
+  containerPath: string;
+  jellyfinPath: string;
+}
+
+export interface StreamAddonDraft {
+  manifestUrlInput: string;
+  clearManifestUrl: boolean;
+  cachedOnlyDefault: boolean;
+}
+
+export interface StorageDraft {
+  jellyfinNamingEnabled: boolean;
+  libraryRoots: LibraryRootDraft[];
+}
+
+export interface JellyfinDraft {
+  jellyfinEnabled: boolean;
+  jellyfinUrl: string;
+  apiKeyInput: string;
+  clearApiKey: boolean;
+}
+
+export interface DownloaderDraft {
+  maxConcurrentDownloads: number;
+  downloadSplit: number;
+  downloadSpeedLimit: string;
+}
+
+export function buildStreamAddonUpdatePayload(draft: StreamAddonDraft): UpdateSettingsPayload {
+  const payload: UpdateSettingsPayload = {
+    cachedOnlyDefault: draft.cachedOnlyDefault,
+  };
+
+  const trimmedUrl = draft.manifestUrlInput.trim();
+  if (draft.clearManifestUrl) {
+    payload.clearAIOStreamsUrl = true;
+  } else if (trimmedUrl.length > 0) {
+    payload.aiostreamsManifestUrl = trimmedUrl;
+  }
+
+  return payload;
+}
+
+export function buildStorageUpdatePayload(draft: StorageDraft): UpdateSettingsPayload {
+  const libraryRoots: LibraryRootSetting[] = draft.libraryRoots.map((root) => {
+    const id = root.id.trim();
+    const label = root.label.trim();
+    const containerPath = root.containerPath.trim();
+    const jellyfinPath = root.jellyfinPath.trim();
+    return jellyfinPath.length > 0
+      ? { id, label, containerPath, jellyfinPath }
+      : { id, label, containerPath };
+  });
+
+  return {
+    jellyfinNamingEnabled: draft.jellyfinNamingEnabled,
+    libraryRoots,
+  };
+}
+
+export function buildJellyfinUpdatePayload(draft: JellyfinDraft): UpdateSettingsPayload {
+  const trimmedUrl = draft.jellyfinUrl.trim();
+  const payload: UpdateSettingsPayload = {
+    jellyfinEnabled: draft.jellyfinEnabled,
+    jellyfinUrl: trimmedUrl.length > 0 ? trimmedUrl : null,
+  };
+
+  const trimmedKey = draft.apiKeyInput.trim();
+  if (draft.clearApiKey) {
+    payload.clearJellyfinApiKey = true;
+  } else if (trimmedKey.length > 0) {
+    payload.jellyfinApiKey = trimmedKey;
+  }
+
+  return payload;
+}
+
+export function buildDownloaderUpdatePayload(draft: DownloaderDraft): UpdateSettingsPayload {
+  const speed = draft.downloadSpeedLimit.trim();
+  return {
+    maxConcurrentDownloads: Math.trunc(draft.maxConcurrentDownloads),
+    downloadSplit: Math.trunc(draft.downloadSplit),
+    downloadSpeedLimit: speed.length > 0 ? speed : '0',
+  };
+}
+
+export function buildTestManifestPayload(candidateUrl: string): { manifestUrl?: string } {
+  const trimmed = candidateUrl.trim();
+  return trimmed.length > 0 ? { manifestUrl: trimmed } : {};
+}
+
+export function buildTestJellyfinPayload(
+  jellyfinUrl: string,
+  candidateApiKey: string,
+): { jellyfinUrl?: string; jellyfinApiKey?: string } {
+  const payload: { jellyfinUrl?: string; jellyfinApiKey?: string } = {};
+  const trimmedUrl = jellyfinUrl.trim();
+  const trimmedKey = candidateApiKey.trim();
+  if (trimmedUrl.length > 0) {
+    payload.jellyfinUrl = trimmedUrl;
+  }
+  if (trimmedKey.length > 0) {
+    payload.jellyfinApiKey = trimmedKey;
+  }
+  return payload;
+}
+
+export function slugifyRootId(labelOrPath: string, existingIds: readonly string[]): string {
+  const base = labelOrPath
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'library';
+
+  const used = new Set(existingIds);
+  if (!used.has(base)) {
+    return base;
+  }
+
+  let index = 2;
+  while (used.has(`${base}-${index}`)) {
+    index += 1;
+  }
+  return `${base}-${index}`;
+}
