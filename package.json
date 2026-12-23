@@ -1,0 +1,15 @@
+{
+  "name": "bro-watch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted single-container media catalog, HTTP stream download manager, and request portal",
+  "scripts": {
+    "dev:server": "bun --cwd server run dev",
+    "dev:web": "bun --cwd web run start",
+    "test": "bun --cwd server test",
+    "test:server": "bun --cwd server test",
+    "build": "bun --cwd web run build",
+    "build:web": "bun --cwd web run build",
+    "typecheck:server": "bun --cwd server run typecheck"
+  }
+}

@@ -1,0 +1,125 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import '@spartan-ng/brain/hlm-tailwind-preset.css';
+
+/*
+ * bro-watch design tokens:
+ * - Light mode: crisp neutral surfaces with Ocean Teal (#0891B2) accent mark.
+ * - Dark mode (default): Midnight Slate (#0B1120 / #111A2E) surfaces with Ocean Teal (#22D3EE) accent mark.
+ */
+:root {
+  color-scheme: light;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --radius: 0.5rem;
+
+  /* Crisp Neutral Light Surfaces */
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-3: #e4e4e7;
+  --surface-border: #e4e4e7;
+  --surface-text: #18181b;
+  --surface-text-2: #52525b;
+  --surface-action: #18181b;
+  --surface-action-text: #fafafa;
+
+  /* Ocean Teal Accent (Light) */
+  --accent-solid: #0891b2;
+  --accent-mark: #0e7490;
+  --accent-tint: #cffafe;
+
+  /* Semantic Status */
+  --ok: #15803d;
+  --warn: #b45309;
+  --down: #be123c;
+
+  /* Spartan / Tailwind v4 token mappings */
+  --background: var(--surface);
+  --foreground: var(--surface-text);
+  --card: var(--surface);
+  --card-foreground: var(--surface-text);
+  --popover: var(--surface);
+  --popover-foreground: var(--surface-text);
+  --primary: var(--surface-action);
+  --primary-foreground: var(--surface-action-text);
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--surface-text);
+  --muted: var(--surface-2);
+  --muted-foreground: var(--surface-text-2);
+  --accent: var(--accent-tint);
+  --accent-foreground: var(--accent-mark);
+  --destructive: var(--down);
+  --border: var(--surface-border);
+  --input: var(--surface-border);
+  --ring: var(--accent-mark);
+
+  --sidebar: var(--surface-2);
+  --sidebar-foreground: var(--surface-text);
+  --sidebar-primary: var(--surface-action);
+  --sidebar-primary-foreground: var(--surface-action-text);
+  --sidebar-accent: var(--accent-tint);
+  --sidebar-accent-foreground: var(--surface-text);
+  --sidebar-border: var(--surface-border);
+  --sidebar-ring: var(--accent-mark);
+}
+
+/* Midnight Slate Dark Surfaces + Ocean Teal Accent (default) */
+.dark {
+  color-scheme: dark;
+  --surface: #0b1120;
+  --surface-2: #111a2e;
+  --surface-3: #1c2842;
+  --surface-border: rgba(148, 163, 184, 0.16);
+  --surface-text: #f1f5f9;
+  --surface-text-2: #94a3b8;
+  --surface-action: #f1f5f9;
+  --surface-action-text: #0b1120;
+
+  --accent-solid: #0891b2;
+  --accent-mark: #22d3ee;
+  --accent-tint: rgba(34, 211, 238, 0.16);
+
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --down: #fb7185;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body {
+    @apply bg-background text-foreground font-sans antialiased overflow-x-hidden;
+  }
+}
+
+.accent-mark-border-l {
+  border-left: 3px solid var(--accent-mark);
+}
+
+.accent-mark-border-b {
+  border-bottom: 3px solid var(--accent-mark);
+}
+
+.accent-dot {
+  background-color: var(--accent-mark);
+}
+
+.accent-text {
+  color: var(--accent-mark);
+}
+
+.accent-tint-bg {
+  background-color: var(--accent-tint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

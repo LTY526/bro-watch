@@ -1,0 +1,57 @@
+<main class="min-h-screen bg-background text-foreground flex items-center justify-center p-6">
+  <section hlmCard class="w-full max-w-lg border border-border bg-secondary/40 accent-mark-border-l">
+    <div hlmCardHeader>
+      <div class="flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2">
+          <ng-icon name="lucideTv" class="size-5 accent-text" />
+          <h1 hlmCardTitle class="text-xl font-semibold tracking-tight">bro-watch</h1>
+        </div>
+        <span hlmBadge variant="secondary" class="accent-tint-bg accent-text">
+          Angular 22 + Spartan UI
+        </span>
+      </div>
+      <p hlmCardDescription class="text-muted-foreground">
+        Self-hosted media catalog, request portal, and Jellyfin library organizer.
+      </p>
+    </div>
+
+    <div hlmCardContent class="space-y-4">
+      <div class="flex flex-wrap items-center gap-2">
+        <span hlmBadge variant="outline">Midnight Slate</span>
+        <span hlmBadge variant="outline">Ocean Teal</span>
+        <span hlmBadge variant="outline">Tailwind CSS v4</span>
+      </div>
+
+      <p class="text-sm text-muted-foreground">
+        Frontend toolchain bootstrap is active. API liveness status:
+        <span class="font-mono font-medium text-foreground">
+          @switch (healthStatus()) {
+            @case ('idle') { not checked }
+            @case ('checking') { checking... }
+            @case ('ok') { healthy }
+            @case ('error') { unreachable }
+          }
+        </span>
+      </p>
+    </div>
+
+    <div hlmCardFooter class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-border">
+      <button hlmBtn type="button" (click)="checkApiHealth()">
+        <ng-icon name="lucideActivity" class="size-4" />
+        Check API Health
+      </button>
+
+      <button hlmBtn variant="outline" type="button" (click)="toggleTheme()">
+        @if (isDark()) {
+          <ng-icon name="lucideSun" class="size-4" />
+          Light Mode
+        } @else {
+          <ng-icon name="lucideMoon" class="size-4" />
+          Dark Mode
+        }
+      </button>
+    </div>
+  </section>
+</main>
+
+<router-outlet />
