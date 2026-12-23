@@ -658,6 +658,7 @@ export class SearchComponent implements OnDestroy {
       this.errorMessage.set(
         err instanceof ApiError ? err.message : 'Unable to search catalog right now.',
       );
+      this.results.set([]);
       this.lastQuery.set(query);
       this.hasSearched.set(true);
     } finally {

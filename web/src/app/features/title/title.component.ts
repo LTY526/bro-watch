@@ -163,9 +163,9 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                     </span>
                   }
                   @if (title.country) {
-                    <span hlmBadge variant="secondary" class="gap-1 text-[11px]">
-                      <ng-icon name="lucideGlobe" size="11" />
-                      {{ title.country }}
+                    <span hlmBadge variant="secondary" class="max-w-full gap-1 text-[11px]">
+                      <ng-icon name="lucideGlobe" size="11" class="shrink-0" />
+                      <span class="truncate">{{ title.country }}</span>
                     </span>
                   }
                   <span hlmBadge variant="outline" class="font-mono text-[10.5px]">{{ title.imdbId }}</span>
