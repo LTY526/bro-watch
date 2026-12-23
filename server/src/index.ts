@@ -6,21 +6,34 @@ import {
   AuthRateLimiter,
   cleanupExpiredSessions,
   createCsrfGuard,
+  createRequireAuth,
   seedAdminFromConfigSync,
 } from './auth';
 import { loadConfig, type AppConfig } from './config';
 import { checkDatabaseHealth, openDatabase } from './db';
 import { DomainEventBus } from './events/bus';
 import { OutboxWorker } from './events/outbox';
+import { registerJellyfinListener } from './listeners/jellyfin';
+import { SseBroker } from './listeners/sse';
 import { createAioStreamsRouter } from './routes/aiostreams';
 import { createAuthRouter } from './routes/auth';
 import { createCatalogRouter } from './routes/catalog';
+import { createDownloadsRouter } from './routes/downloads';
+import { createFilesRouter } from './routes/files';
+import { createJellyfinTestRouter, createLibraryRouter } from './routes/jellyfin';
 import { createOutboxRouter } from './routes/outbox';
 import { createSettingsRouter, getKnownSecrets } from './routes/settings';
 import { createUsersRouter } from './routes/users';
 import { redactSecrets } from './security/redact';
 import { AioStreamsService } from './services/aiostreams';
+import {
+  Aria2Adapter,
+  UnconfiguredDownloaderAdapter,
+  type DownloaderAdapter,
+} from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
+import { DownloadManager } from './services/downloader';
+import type { JellyfinAvailabilityCache } from './services/jellyfin';
 
 export interface ReadinessCheckResult {
   ok: boolean;
@@ -37,6 +50,8 @@ export interface AppRuntimeContext {
   rateLimiter: AuthRateLimiter;
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
+  downloadManager: DownloadManager;
+  sseBroker: SseBroker;
 }
 
 export interface AppRuntime extends AppRuntimeContext {
@@ -54,6 +69,17 @@ export interface CreateAppOptions {
   fetchFn?: FetchLike;
   cinemetaService?: CinemetaService;
   aiostreamsService?: AioStreamsService;
+  downloaderAdapter?: DownloaderAdapter;
+  downloadManager?: DownloadManager;
+  sseBroker?: SseBroker;
+  sseOptions?: {
+    heartbeatIntervalMs?: number;
+    revalidateIntervalMs?: number;
+  };
+  jellyfinFetch?: typeof fetch;
+  jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
+  jellyfinDebounceMs?: number;
+  minMediaBytes?: number;
   startBackgroundWorkers?: boolean;
   sessionCleanupIntervalMs?: number;
   registerRoutes?: (app: Hono, config: AppConfig, context?: AppRuntimeContext) => void;
@@ -196,6 +222,44 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   const aiostreamsService =
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
 
+  const downloaderAdapter: DownloaderAdapter =
+    options.downloaderAdapter ??
+    (config.aria2RpcUrl
+      ? new Aria2Adapter({
+          rpcUrl: config.aria2RpcUrl,
+          rpcSecret: config.aria2RpcSecret,
+          getSecrets,
+        })
+      : new UnconfiguredDownloaderAdapter());
+
+  const downloadManager =
+    options.downloadManager ??
+    new DownloadManager({
+      db,
+      config,
+      adapter: downloaderAdapter,
+      eventBus,
+      minMediaBytes: options.minMediaBytes,
+      jellyfinDebounceMs: options.jellyfinDebounceMs,
+    });
+
+  const sseBroker =
+    options.sseBroker ??
+    new SseBroker({
+      db,
+      eventBus,
+      heartbeatIntervalMs: options.sseOptions?.heartbeatIntervalMs,
+      revalidateIntervalMs: options.sseOptions?.revalidateIntervalMs,
+    });
+
+  const unregisterJellyfin = registerJellyfinListener({
+    db,
+    eventBus,
+    outboxWorker,
+    fetchFn: options.jellyfinFetch,
+    debounceMs: options.jellyfinDebounceMs,
+  });
+
   const runtimeContext: AppRuntimeContext = {
     config,
     db,
@@ -204,11 +268,25 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     rateLimiter,
     cinemetaService,
     aiostreamsService,
+    downloadManager,
+    sseBroker,
   };
 
+  let closed = false;
   let sessionCleanupTimer: ReturnType<typeof setInterval> | null = null;
   if (options.startBackgroundWorkers) {
     outboxWorker.start();
+    void downloadManager
+      .reconcileOnStartup()
+      .catch((err) => {
+        console.error(`[downloader] Startup reconcile error: ${redactSecrets(err, getSecrets())}`);
+      })
+      .finally(() => {
+        if (!closed) {
+          downloadManager.start();
+        }
+      });
+
     const cleanupMs = options.sessionCleanupIntervalMs ?? 15 * 60 * 1000;
     cleanupExpiredSessions(db);
     sessionCleanupTimer = setInterval(() => {
@@ -230,8 +308,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
 
   app.get('/api/health', (c) => c.json({ ok: true }, 200));
 
+  const aria2Enabled = Boolean(config.aria2RpcUrl || options.downloaderAdapter);
   const mergedReadinessChecks: Record<string, ReadinessCheck> = {
     database: () => checkDatabaseHealth(db),
+    ...(aria2Enabled ? { aria2: () => downloaderAdapter.ping() } : {}),
     ...(options.readinessChecks ?? {}),
   };
 
@@ -257,9 +337,24 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
 
   app.use('/api/*', createCsrfGuard(config));
 
-  app.route('/api/auth', createAuthRouter({ db, config, rateLimiter }));
+  app.route('/api/auth', createAuthRouter({ db, config, rateLimiter, eventBus }));
   app.route('/api/users', createUsersRouter({ db, eventBus }));
+  app.route(
+    '/api/settings/test-jellyfin',
+    createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
+  );
   app.route('/api/settings', createSettingsRouter({ db }));
+  app.route(
+    '/api/library',
+    createLibraryRouter({
+      db,
+      fetchFn: options.jellyfinFetch,
+      availabilityCache: options.jellyfinAvailabilityCache,
+    }),
+  );
+  app.route('/api/files', createFilesRouter({ db, config }));
+  app.route('/api/downloads', createDownloadsRouter({ db, downloadManager, sseBroker }));
+  app.get('/api/requests/events', createRequireAuth(db), (c) => sseBroker.createRequestsStream(c));
   app.route('/api/outbox', createOutboxRouter({ db }));
   app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));
   app.route('/api', createAioStreamsRouter({ db, config, aiostreamsService }));
@@ -371,10 +466,12 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     });
   }
 
-  let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    downloadManager.stop();
+    sseBroker.close();
+    unregisterJellyfin();
     outboxWorker.stop();
     if (sessionCleanupTimer) {
       clearInterval(sessionCleanupTimer);
