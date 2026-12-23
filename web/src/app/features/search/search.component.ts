@@ -6,9 +6,17 @@ import {
   inject,
   signal,
 } from '@angular/core';
-import { RouterLink } from '@angular/router';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
-import { lucideAlertCircle, lucideFilm, lucideSearch, lucideTv, lucideX } from '@ng-icons/lucide';
+import {
+  lucideAlertCircle,
+  lucideFilm,
+  lucideSearch,
+  lucideTv,
+  lucideUser,
+  lucideX,
+} from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
 import { HlmBadge } from '@spartan-ng/helm/badge';
 import { HlmButton } from '@spartan-ng/helm/button';
@@ -22,6 +30,12 @@ import type {
   CatalogSearchType,
   LibraryAvailabilityResult,
 } from '../../core/models';
+import {
+  SearchStateService,
+  buildSearchQueryParams,
+  parseSearchRouteParams,
+  type SearchSnapshot,
+} from '../../core/search-state.service';
 
 const FALLBACK_GRADIENTS = [
   'linear-gradient(135deg, #0e4d64 0%, #0b1120 100%)',
@@ -49,6 +63,7 @@ const FALLBACK_GRADIENTS = [
       lucideFilm,
       lucideTv,
       lucideAlertCircle,
+      lucideUser,
       lucideX,
     }),
   ],
@@ -80,7 +95,7 @@ const FALLBACK_GRADIENTS = [
             hlmInput
             type="search"
             class="w-full pl-9 pr-9"
-            placeholder="Search movies or series (e.g. Dune, Severance, Breaking Bad)..."
+            placeholder="Search movies, series, or people (e.g. Dune, Denis Villeneuve)..."
             aria-label="Search catalog"
             [value]="query()"
             (input)="onQueryInput($any($event.target).value)"
@@ -114,6 +129,26 @@ const FALLBACK_GRADIENTS = [
         </div>
       </div>
 
+      <!-- Dismissible Active Person Credits Banner -->
+      @if (activePerson(); as person) {
+        <div class="flex flex-wrap items-center gap-2">
+          <span
+            class="inline-flex max-w-full items-center gap-1.5 rounded-full border border-border bg-secondary px-3 py-1 text-xs font-medium text-foreground"
+          >
+            <ng-icon name="lucideUser" size="13" class="shrink-0 text-muted-foreground" />
+            <span class="truncate">Credits: {{ person }}</span>
+            <button
+              type="button"
+              class="ml-0.5 rounded-full p-0.5 text-muted-foreground transition hover:bg-muted hover:text-foreground"
+              aria-label="Clear person filter"
+              (click)="clearPersonFilter()"
+            >
+              <ng-icon name="lucideX" size="12" />
+            </button>
+          </span>
+        </div>
+      }
+
       @if (errorMessage()) {
         <div hlmAlert variant="destructive">
           <ng-icon name="lucideAlertCircle" size="16" />
@@ -142,7 +177,7 @@ const FALLBACK_GRADIENTS = [
           </div>
           <h2 class="mt-3 text-base font-semibold text-foreground">Find something to watch</h2>
           <p class="mx-auto mt-1 max-w-md text-xs text-muted-foreground">
-            Type at least 2 characters to search movies and TV series. Titles already in your Jellyfin library are automatically marked.
+            Type at least 2 characters to search movies, TV series, or cast and crew. Titles already in your Jellyfin library are automatically marked.
           </p>
         </div>
       } @else if (results().length === 0) {
@@ -163,6 +198,8 @@ const FALLBACK_GRADIENTS = [
             @let requested = requestedImdbIds().has(card.imdbId);
             <a
               [routerLink]="['/title', card.mediaType, card.imdbId]"
+              [state]="{ fromSearch: true }"
+              (click)="onCardClick()"
               class="group flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs transition hover:-translate-y-0.5 hover:border-ring/60 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div
@@ -233,16 +270,22 @@ export class SearchComponent implements OnDestroy {
   protected readonly auth = inject(AuthService);
   private readonly api = inject(ApiService);
   private readonly store = inject(DownloadsStoreService);
+  private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
+  private readonly searchState = inject(SearchStateService);
 
   protected readonly query = signal<string>('');
   protected readonly lastQuery = signal<string>('');
   protected readonly typeFilter = signal<CatalogSearchType>('all');
+  protected readonly activePerson = signal<string | null>(null);
   protected readonly loading = signal<boolean>(false);
   protected readonly hasSearched = signal<boolean>(false);
   protected readonly errorMessage = signal<string | null>(null);
   protected readonly results = signal<CatalogSearchCard[]>([]);
   protected readonly brokenPosters = signal<Set<string>>(new Set());
-  protected readonly availabilityMap = signal<Map<string, LibraryAvailabilityResult>>(new Map());
+  protected readonly availabilityMap = signal<Map<string, LibraryAvailabilityResult>>(
+    this.searchState.getAvailabilityMap(),
+  );
 
   protected readonly skeletonSlots = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
@@ -264,12 +307,40 @@ export class SearchComponent implements OnDestroy {
 
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private searchSeq = 0;
-  private readonly availabilityCache = new Map<string, LibraryAvailabilityResult>();
+  private appliedRouteKey = '';
+  private isRestoringScroll = false;
+  private restoreRaf1: number | null = null;
+  private restoreRaf2: number | null = null;
+
+  private readonly onWindowScroll = (): void => {
+    if (this.isRestoringScroll || !this.hasSearched()) return;
+    const activeQ = this.lastQuery().trim();
+    if (!activeQ) return;
+    const scrollY = globalThis.window?.scrollY ?? 0;
+    this.searchState.updateScrollY(scrollY, {
+      query: activeQ,
+      type: this.typeFilter(),
+    });
+  };
+
+  constructor() {
+    if (typeof globalThis.window?.addEventListener === 'function') {
+      globalThis.window.addEventListener('scroll', this.onWindowScroll, { passive: true });
+    }
+
+    this.route.queryParamMap.pipe(takeUntilDestroyed()).subscribe((paramMap) => {
+      this.handleRouteParams(paramMap);
+    });
+  }
 
   ngOnDestroy(): void {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    this.cancelPendingScrollRestore();
+    if (typeof globalThis.window?.removeEventListener === 'function') {
+      globalThis.window.removeEventListener('scroll', this.onWindowScroll);
     }
   }
 
@@ -281,12 +352,13 @@ export class SearchComponent implements OnDestroy {
     }
 
     const trimmed = value.trim();
+    const currentPerson = this.activePerson();
+    if (currentPerson && trimmed.toLowerCase() !== currentPerson.toLowerCase()) {
+      this.activePerson.set(null);
+    }
+
     if (trimmed.length === 0) {
-      this.searchSeq += 1;
-      this.loading.set(false);
-      this.hasSearched.set(false);
-      this.errorMessage.set(null);
-      this.results.set([]);
+      this.clearQuery();
       return;
     }
 
@@ -296,7 +368,7 @@ export class SearchComponent implements OnDestroy {
 
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      void this.executeSearch(trimmed, this.typeFilter());
+      this.syncUrlAndSearch(trimmed, this.typeFilter(), this.activePerson());
     }, 280);
   }
 
@@ -304,8 +376,12 @@ export class SearchComponent implements OnDestroy {
     if (this.typeFilter() === type) return;
     this.typeFilter.set(type);
     const trimmed = this.query().trim();
-    if (trimmed.length >= 2) {
-      void this.executeSearch(trimmed, type);
+    if (trimmed.length >= 1) {
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      this.syncUrlAndSearch(trimmed, type, this.activePerson());
     }
   }
 
@@ -316,12 +392,38 @@ export class SearchComponent implements OnDestroy {
     }
     const trimmed = this.query().trim();
     if (trimmed.length >= 1) {
-      void this.executeSearch(trimmed, this.typeFilter());
+      this.syncUrlAndSearch(trimmed, this.typeFilter(), this.activePerson());
     }
   }
 
   protected clearQuery(): void {
-    this.onQueryInput('');
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.cancelPendingScrollRestore();
+    this.searchSeq += 1;
+    this.searchState.clearActiveState();
+    this.resetLocalState();
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: buildSearchQueryParams({ query: '', type: 'all', person: null }),
+      replaceUrl: true,
+    });
+  }
+
+  protected clearPersonFilter(): void {
+    this.clearQuery();
+  }
+
+  protected onCardClick(): void {
+    const activeQ = this.lastQuery().trim();
+    if (!activeQ) return;
+    const scrollY = globalThis.window?.scrollY ?? 0;
+    this.searchState.updateScrollY(scrollY, {
+      query: activeQ,
+      type: this.typeFilter(),
+    });
   }
 
   protected markPosterBroken(imdbId: string): void {
@@ -340,7 +442,194 @@ export class SearchComponent implements OnDestroy {
     return FALLBACK_GRADIENTS[hash % FALLBACK_GRADIENTS.length];
   }
 
-  private async executeSearch(query: string, type: CatalogSearchType): Promise<void> {
+  private handleRouteParams(paramMap: {
+    get(name: string): string | null;
+    has(name: string): boolean;
+  }): void {
+    const parsed = parseSearchRouteParams(paramMap);
+
+    if (!parsed.hasExplicitParams) {
+      const saved = this.searchState.getActiveState();
+      if (saved && saved.query.trim().length > 0) {
+        this.restoreFromSnapshot(saved, true);
+        return;
+      }
+      this.resetLocalState();
+      return;
+    }
+
+    if (!parsed.query) {
+      this.typeFilter.set(parsed.type);
+      this.activePerson.set(null);
+      this.query.set('');
+      this.lastQuery.set('');
+      this.results.set([]);
+      this.hasSearched.set(false);
+      this.loading.set(false);
+      this.errorMessage.set(null);
+      this.appliedRouteKey = '';
+      return;
+    }
+
+    const routeKey = this.buildRouteKey(parsed.query, parsed.type, parsed.person);
+    if (routeKey === this.appliedRouteKey && (this.hasSearched() || this.loading())) {
+      return;
+    }
+
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+
+    this.query.set(parsed.query);
+    this.typeFilter.set(parsed.type);
+    this.activePerson.set(parsed.person);
+    this.errorMessage.set(null);
+    this.appliedRouteKey = routeKey;
+
+    const cached = this.searchState.getCachedEntry(parsed.query, parsed.type);
+    if (cached) {
+      this.restoreFromSnapshot({ ...cached, person: parsed.person }, false);
+      return;
+    }
+
+    void this.executeSearch(parsed.query, parsed.type, parsed.person);
+  }
+
+  private syncUrlAndSearch(
+    query: string,
+    type: CatalogSearchType,
+    person: string | null,
+  ): void {
+    const routeKey = this.buildRouteKey(query, type, person);
+    if (routeKey === this.appliedRouteKey && (this.hasSearched() || this.loading())) {
+      return;
+    }
+    this.appliedRouteKey = routeKey;
+
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: buildSearchQueryParams({ query, type, person }),
+      replaceUrl: true,
+    });
+
+    const cached = this.searchState.getCachedEntry(query, type);
+    if (cached) {
+      this.restoreFromSnapshot({ ...cached, person }, false);
+      return;
+    }
+
+    void this.executeSearch(query, type, person);
+  }
+
+  private restoreFromSnapshot(snapshot: SearchSnapshot, syncUrl: boolean): void {
+    const seq = ++this.searchSeq;
+    const routeKey = this.buildRouteKey(snapshot.query, snapshot.type, snapshot.person);
+    this.appliedRouteKey = routeKey;
+
+    this.query.set(snapshot.query);
+    this.lastQuery.set(snapshot.query);
+    this.typeFilter.set(snapshot.type);
+    this.activePerson.set(snapshot.person);
+    this.results.set(snapshot.results);
+    this.hasSearched.set(snapshot.hasSearched);
+    this.loading.set(false);
+    this.errorMessage.set(null);
+    this.availabilityMap.set(this.searchState.getAvailabilityMap());
+
+    this.searchState.saveSearch({
+      query: snapshot.query,
+      type: snapshot.type,
+      person: snapshot.person,
+      results: snapshot.results,
+      hasSearched: snapshot.hasSearched,
+      scrollY: snapshot.scrollY,
+    });
+
+    if (syncUrl) {
+      void this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: buildSearchQueryParams(snapshot),
+        replaceUrl: true,
+      });
+    }
+
+    this.scheduleScrollRestore(snapshot.scrollY);
+    void this.hydrateAvailability(snapshot.results, seq);
+  }
+
+  private resetLocalState(): void {
+    this.query.set('');
+    this.lastQuery.set('');
+    this.typeFilter.set('all');
+    this.activePerson.set(null);
+    this.loading.set(false);
+    this.hasSearched.set(false);
+    this.errorMessage.set(null);
+    this.results.set([]);
+    this.appliedRouteKey = '';
+  }
+
+  private buildRouteKey(
+    query: string,
+    type: CatalogSearchType,
+    person: string | null,
+  ): string {
+    return `${type}::${query.trim().toLowerCase()}::${(person ?? '').trim().toLowerCase()}`;
+  }
+
+  private scheduleScrollRestore(targetY: number): void {
+    this.cancelPendingScrollRestore();
+    if (typeof globalThis.window?.scrollTo !== 'function') return;
+    const y = Math.max(0, Math.round(targetY));
+    this.isRestoringScroll = true;
+
+    const applyScroll = (): void => {
+      try {
+        globalThis.window.scrollTo({
+          top: y,
+          left: 0,
+          behavior: 'instant' as ScrollBehavior,
+        });
+      } catch {
+        globalThis.window.scrollTo(0, y);
+      }
+      this.isRestoringScroll = false;
+    };
+
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      this.restoreRaf1 = globalThis.requestAnimationFrame(() => {
+        this.restoreRaf1 = null;
+        this.restoreRaf2 = globalThis.requestAnimationFrame(() => {
+          this.restoreRaf2 = null;
+          applyScroll();
+        });
+      });
+    } else {
+      applyScroll();
+    }
+  }
+
+  private cancelPendingScrollRestore(): void {
+    if (typeof globalThis.cancelAnimationFrame === 'function') {
+      if (this.restoreRaf1 !== null) {
+        globalThis.cancelAnimationFrame(this.restoreRaf1);
+      }
+      if (this.restoreRaf2 !== null) {
+        globalThis.cancelAnimationFrame(this.restoreRaf2);
+      }
+    }
+    this.restoreRaf1 = null;
+    this.restoreRaf2 = null;
+    this.isRestoringScroll = false;
+  }
+
+  private async executeSearch(
+    query: string,
+    type: CatalogSearchType,
+    person: string | null,
+  ): Promise<void> {
+    this.cancelPendingScrollRestore();
     const seq = ++this.searchSeq;
     this.loading.set(true);
     this.errorMessage.set(null);
@@ -354,12 +643,23 @@ export class SearchComponent implements OnDestroy {
       this.results.set(res.results);
       this.lastQuery.set(query);
       this.hasSearched.set(true);
+      this.searchState.saveSearch({
+        query,
+        type,
+        person,
+        results: res.results,
+        hasSearched: true,
+        scrollY: 0,
+      });
+      this.availabilityMap.set(this.searchState.getAvailabilityMap());
       void this.hydrateAvailability(res.results, seq);
     } catch (err) {
       if (seq !== this.searchSeq) return;
       this.errorMessage.set(
         err instanceof ApiError ? err.message : 'Unable to search catalog right now.',
       );
+      this.results.set([]);
+      this.lastQuery.set(query);
       this.hasSearched.set(true);
     } finally {
       if (seq === this.searchSeq) {
@@ -368,20 +668,20 @@ export class SearchComponent implements OnDestroy {
     }
   }
 
-  private async hydrateAvailability(cards: readonly CatalogSearchCard[], seq: number): Promise<void> {
+  private async hydrateAvailability(
+    cards: readonly CatalogSearchCard[],
+    seq: number,
+  ): Promise<void> {
     const uniqueIds = [...new Set(cards.slice(0, 16).map((c) => c.imdbId))];
     const missingIds: string[] = [];
 
     for (const id of uniqueIds) {
-      if (!this.availabilityCache.has(id)) {
+      if (!this.searchState.getAvailability(id)) {
         missingIds.push(id);
       }
     }
 
-    if (this.availabilityCache.size > 0) {
-      this.availabilityMap.set(new Map(this.availabilityCache));
-    }
-
+    this.availabilityMap.set(this.searchState.getAvailabilityMap());
     if (missingIds.length === 0) return;
 
     const concurrency = 4;
@@ -395,8 +695,8 @@ export class SearchComponent implements OnDestroy {
             `/api/library/availability/${encodeURIComponent(imdbId)}`,
           );
           if (seq !== this.searchSeq) return;
-          this.availabilityCache.set(imdbId, result);
-          this.availabilityMap.set(new Map(this.availabilityCache));
+          this.searchState.setAvailability(imdbId, result);
+          this.availabilityMap.set(this.searchState.getAvailabilityMap());
         } catch {
           // Ignore individual availability check failures
         }

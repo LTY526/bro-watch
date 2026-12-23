@@ -1,3 +1,4 @@
+import { Location } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   Component,
@@ -7,18 +8,21 @@ import {
   signal,
 } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
   lucideArrowLeft,
+  lucideAward,
   lucideCheck,
   lucideClock,
   lucideDownload,
   lucideFilm,
+  lucideGlobe,
   lucidePlus,
   lucideStar,
   lucideTv,
+  lucideUsers,
 } from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
 import { HlmBadge } from '@spartan-ng/helm/badge';
@@ -35,6 +39,11 @@ import type {
   CatalogMetaResponse,
   LibraryAvailabilityResult,
 } from '../../core/models';
+import {
+  SearchStateService,
+  buildPersonSearchQueryParams,
+  isFromSearchNavigationState,
+} from '../../core/search-state.service';
 import { formatEpisodeCode } from '../requests/requests.utils';
 import { RequestDialogComponent } from './request-dialog.component';
 import { SourcePickerComponent, type SourcePickerContext } from './source-picker.component';
@@ -44,7 +53,6 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
   selector: 'app-title',
   standalone: true,
   imports: [
-    RouterLink,
     HlmAlert,
     HlmAlertTitle,
     HlmAlertDescription,
@@ -61,23 +69,26 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
     provideIcons({
       lucideArrowLeft,
       lucideAlertCircle,
+      lucideAward,
       lucideCheck,
       lucideClock,
       lucideDownload,
       lucideFilm,
+      lucideGlobe,
       lucidePlus,
       lucideStar,
       lucideTv,
+      lucideUsers,
     }),
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="space-y-5">
       <div>
-        <a hlmBtn routerLink="/search" variant="outline" size="sm">
+        <button hlmBtn type="button" variant="outline" size="sm" (click)="goBackToSearch()">
           <ng-icon name="lucideArrowLeft" size="15" />
           Back to Search
-        </a>
+        </button>
       </div>
 
       @if (loading()) {
@@ -151,6 +162,12 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                       {{ title.runtime }}
                     </span>
                   }
+                  @if (title.country) {
+                    <span hlmBadge variant="secondary" class="max-w-full gap-1 text-[11px]">
+                      <ng-icon name="lucideGlobe" size="11" class="shrink-0" />
+                      <span class="truncate">{{ title.country }}</span>
+                    </span>
+                  }
                   <span hlmBadge variant="outline" class="font-mono text-[10.5px]">{{ title.imdbId }}</span>
 
                   @if (title.mediaType === 'movie' && isMovieInLibrary()) {
@@ -172,8 +189,16 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                   </div>
                 }
 
-                <!-- Desktop Overview & CTAs -->
+                <!-- Desktop Awards, Overview & CTAs -->
                 <div class="hidden space-y-3 pt-1 sm:block">
+                  @if (title.awards) {
+                    <div
+                      class="inline-flex max-w-full items-start gap-1.5 rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                    >
+                      <ng-icon name="lucideAward" size="14" class="mt-0.5 shrink-0" />
+                      <span class="break-words leading-snug">{{ title.awards }}</span>
+                    </div>
+                  }
                   @if (title.overview) {
                     <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">{{ title.overview }}</p>
                   }
@@ -231,8 +256,16 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
               </div>
             </div>
 
-            <!-- Mobile Full-Width Overview & Touch CTAs -->
+            <!-- Mobile Full-Width Awards, Overview & Touch CTAs -->
             <div class="space-y-3 sm:hidden">
+              @if (title.awards) {
+                <div
+                  class="flex w-full items-start gap-1.5 rounded-lg border border-amber-500/20 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <ng-icon name="lucideAward" size="14" class="mt-0.5 shrink-0" />
+                  <span class="break-words leading-snug">{{ title.awards }}</span>
+                </div>
+              }
               @if (title.overview) {
                 <p class="text-sm leading-relaxed text-muted-foreground">{{ title.overview }}</p>
               }
@@ -291,6 +324,94 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
             </div>
           </div>
         </div>
+
+        <!-- Cast & Crew -->
+        @if (hasCredits()) {
+          <section hlmCard class="overflow-hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 py-3">
+              <div class="flex items-center gap-2">
+                <ng-icon name="lucideUsers" size="16" class="text-muted-foreground" />
+                <h2 class="text-sm font-semibold text-foreground">Cast &amp; Crew</h2>
+              </div>
+              <span class="text-xs text-muted-foreground">
+                Select any person to browse their movies &amp; TV shows
+              </span>
+            </div>
+
+            <div hlmCardContent class="space-y-4 p-4">
+              @if (title.directors.length > 0) {
+                <div class="space-y-1.5">
+                  <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {{ title.directors.length === 1 ? 'Director' : 'Directors' }}
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (person of title.directors; track person) {
+                      <button
+                        type="button"
+                        class="inline-flex min-h-8 items-center rounded-full border border-border bg-secondary/70 px-3 py-1 text-xs font-medium text-foreground transition hover:border-ring/60 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        [attr.aria-label]="'Browse credits for ' + person"
+                        (click)="openPersonCredits(person)"
+                      >
+                        {{ person }}
+                      </button>
+                    }
+                  </div>
+                </div>
+              }
+
+              @if (title.writers.length > 0) {
+                <div class="space-y-1.5">
+                  <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {{ title.writers.length === 1 ? 'Writer' : 'Writers' }}
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (person of title.writers; track person) {
+                      <button
+                        type="button"
+                        class="inline-flex min-h-8 items-center rounded-full border border-border bg-secondary/70 px-3 py-1 text-xs font-medium text-foreground transition hover:border-ring/60 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        [attr.aria-label]="'Browse credits for ' + person"
+                        (click)="openPersonCredits(person)"
+                      >
+                        {{ person }}
+                      </button>
+                    }
+                  </div>
+                </div>
+              }
+
+              @if (title.cast.length > 0) {
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      Cast
+                    </div>
+                    @if (title.cast.length > defaultCastLimit) {
+                      <button
+                        type="button"
+                        class="text-xs font-medium text-muted-foreground transition hover:text-foreground"
+                        (click)="showAllCast.set(!showAllCast())"
+                      >
+                        {{ showAllCast() ? 'Show fewer' : 'Show all (' + title.cast.length + ')' }}
+                      </button>
+                    }
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (person of visibleCast(); track person) {
+                      <button
+                        type="button"
+                        class="inline-flex min-h-8 items-center rounded-full border border-border bg-secondary/70 px-3 py-1 text-xs font-medium text-foreground transition hover:border-ring/60 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        [attr.aria-label]="'Browse credits for ' + person"
+                        (click)="openPersonCredits(person)"
+                      >
+                        {{ person }}
+                      </button>
+                    }
+                  </div>
+                </div>
+              }
+            </div>
+          </section>
+        }
 
         <!-- Series Seasons & Episodes -->
         @if (title.mediaType === 'series') {
@@ -428,8 +549,13 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
 export class TitleComponent {
   protected readonly auth = inject(AuthService);
   private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
+  private readonly location = inject(Location);
   private readonly api = inject(ApiService);
   private readonly store = inject(DownloadsStoreService);
+  private readonly searchState = inject(SearchStateService);
+
+  protected readonly defaultCastLimit = 12;
 
   private readonly routeParams = toSignal(
     this.route.paramMap.pipe(
@@ -451,8 +577,27 @@ export class TitleComponent {
   protected readonly backdropBroken = signal<boolean>(false);
   protected readonly requestDialogOpen = signal<boolean>(false);
   protected readonly sourcePickerContext = signal<SourcePickerContext | null>(null);
+  protected readonly showAllCast = signal<boolean>(false);
 
   private loadSeq = 0;
+
+  protected readonly hasCredits = computed(() => {
+    const title = this.meta();
+    if (!title) return false;
+    return (
+      title.directors.length > 0 ||
+      title.writers.length > 0 ||
+      title.cast.length > 0
+    );
+  });
+
+  protected readonly visibleCast = computed(() => {
+    const cast = this.meta()?.cast ?? [];
+    if (this.showAllCast() || cast.length <= this.defaultCastLimit) {
+      return cast;
+    }
+    return cast.slice(0, this.defaultCastLimit);
+  });
 
   protected readonly seasons = computed(() => {
     const raw = this.meta()?.seasons ?? [];
@@ -510,6 +655,27 @@ export class TitleComponent {
       const { type, id } = this.routeParams();
       if (!type || !id) return;
       void this.loadTitle(type, id);
+    });
+  }
+
+  protected goBackToSearch(): void {
+    if (isFromSearchNavigationState(this.location.getState())) {
+      this.location.back();
+      return;
+    }
+    const savedParams = this.searchState.getLastRouteQueryParams();
+    void this.router.navigate(
+      ['/search'],
+      savedParams ? { queryParams: savedParams } : {},
+    );
+  }
+
+  protected openPersonCredits(personName: string): void {
+    const trimmed = personName.trim();
+    if (!trimmed) return;
+    this.searchState.preparePersonSearch(trimmed);
+    void this.router.navigate(['/search'], {
+      queryParams: buildPersonSearchQueryParams(trimmed),
     });
   }
 
@@ -647,12 +813,16 @@ export class TitleComponent {
 
   private async loadTitle(type: string, id: string): Promise<void> {
     const seq = ++this.loadSeq;
+    if (typeof globalThis.window?.scrollTo === 'function') {
+      globalThis.window.scrollTo(0, 0);
+    }
     this.loading.set(true);
     this.errorMessage.set(null);
     this.meta.set(null);
     this.availability.set(null);
     this.posterBroken.set(false);
     this.backdropBroken.set(false);
+    this.showAllCast.set(false);
     this.selectedMap.set(new Map());
     this.sourcePickerContext.set(null);
     this.requestDialogOpen.set(false);

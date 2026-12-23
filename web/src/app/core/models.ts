@@ -207,6 +207,11 @@ export interface CatalogMetaDTO {
   imdbRating: string | null;
   runtime: string | null;
   status: string | null;
+  country: string | null;
+  awards: string | null;
+  cast: string[];
+  directors: string[];
+  writers: string[];
   seasons?: CatalogSeasonDTO[];
   warnings?: string[];
 }
