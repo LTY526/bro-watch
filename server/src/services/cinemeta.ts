@@ -71,6 +71,11 @@ export interface CatalogMetaDTO {
   imdbRating: string | null;
   runtime: string | null;
   status: string | null;
+  country: string | null;
+  awards: string | null;
+  cast: string[];
+  directors: string[];
+  writers: string[];
   seasons?: CatalogSeasonDTO[];
   warnings?: string[];
 }
@@ -92,6 +97,12 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
+interface RawCinemetaLink {
+  name?: unknown;
+  category?: unknown;
+  url?: unknown;
+}
+
 interface RawCinemetaMetaItem {
   id?: unknown;
   imdb_id?: unknown;
@@ -107,6 +118,14 @@ interface RawCinemetaMetaItem {
   imdbRating?: unknown;
   runtime?: unknown;
   status?: unknown;
+  country?: unknown;
+  awards?: unknown;
+  cast?: unknown;
+  director?: unknown;
+  directors?: unknown;
+  writer?: unknown;
+  writers?: unknown;
+  links?: unknown;
   videos?: unknown;
 }
 
@@ -192,10 +211,91 @@ function extractImdbId(item: RawCinemetaMetaItem): string | null {
   return null;
 }
 
+const CAST_LINK_CATEGORIES = new Set(['cast', 'actor', 'actors']);
+const DIRECTOR_LINK_CATEGORIES = new Set(['director', 'directors']);
+const WRITER_LINK_CATEGORIES = new Set(['writer', 'writers']);
+
 function normalizeOptionalString(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeDisplayText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function normalizeRating(value: unknown): string | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 10) {
+    return String(value);
+  }
+  return normalizeDisplayText(value);
+}
+
+function normalizeCountry(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return normalizeDisplayText(value);
+  }
+  if (Array.isArray(value)) {
+    const seen = new Set<string>();
+    const parts: string[] = [];
+    for (const item of value) {
+      const normalized = normalizeDisplayText(item);
+      if (!normalized) continue;
+      const key = normalized.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      parts.push(normalized);
+    }
+    return parts.length > 0 ? parts.join(', ') : null;
+  }
+  return null;
+}
+
+function extractCreditsList(
+  directSources: readonly unknown[],
+  rawLinks: unknown,
+  linkCategories: ReadonlySet<string>,
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  const pushName = (rawName: unknown): void => {
+    const normalized = normalizeDisplayText(rawName);
+    if (!normalized) return;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(normalized);
+  };
+
+  for (const source of directSources) {
+    if (typeof source === 'string') {
+      for (const part of source.split(',')) {
+        pushName(part);
+      }
+    } else if (Array.isArray(source)) {
+      for (const item of source) {
+        if (typeof item === 'string') {
+          pushName(item);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(rawLinks)) {
+    for (const entry of rawLinks) {
+      if (!entry || typeof entry !== 'object') continue;
+      const link = entry as RawCinemetaLink;
+      const category = normalizeDisplayText(link.category)?.toLowerCase();
+      if (!category || !linkCategories.has(category)) continue;
+      pushName(link.name);
+    }
+  }
+
+  return result;
 }
 
 function normalizeReleasedDate(rawReleased: unknown, rawFirstAired: unknown): {
@@ -495,9 +595,14 @@ export class CinemetaService {
       backgroundUrl: sanitizeHttpUrl(raw.background),
       overview: normalizeOptionalString(raw.description),
       genres,
-      imdbRating: normalizeOptionalString(raw.imdbRating),
-      runtime: normalizeOptionalString(raw.runtime),
+      imdbRating: normalizeRating(raw.imdbRating),
+      runtime: normalizeDisplayText(raw.runtime),
       status: normalizeOptionalString(raw.status),
+      country: normalizeCountry(raw.country),
+      awards: normalizeDisplayText(raw.awards),
+      cast: extractCreditsList([raw.cast], raw.links, CAST_LINK_CATEGORIES),
+      directors: extractCreditsList([raw.director, raw.directors], raw.links, DIRECTOR_LINK_CATEGORIES),
+      writers: extractCreditsList([raw.writer, raw.writers], raw.links, WRITER_LINK_CATEGORIES),
     };
 
     if (type === 'series') {

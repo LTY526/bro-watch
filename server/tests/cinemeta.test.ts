@@ -466,4 +466,109 @@ describe('Cinemeta Catalog Service & Router', () => {
     });
     expect(timeoutRes.status).toBe(502);
   });
+
+  test('extracts extended credits & metadata from arrays, comma strings, and links with case-insensitive deduplication', async () => {
+    const fetchFn: FetchLike = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.includes('/meta/movie/tt15239678.json')) {
+        return jsonResponse({
+          meta: {
+            id: 'tt15239678',
+            type: 'movie',
+            name: 'Dune: Part Two',
+            releaseInfo: '2024',
+            runtime: ' 166 min ',
+            imdbRating: '8.5',
+            country: 'United States, Canada',
+            awards: 'Won 2 Oscars. 100 wins & 250 nominations total',
+            cast: ['  Timothée Chalamet ', 'Zendaya', 'zendaya', '', 'Rebecca Ferguson'],
+            director: ['Denis Villeneuve'],
+            writer: 'Denis Villeneuve, Jon Spaihts,  Frank Herbert , ',
+            links: [
+              { name: 'TIMOTHÉE CHALAMET', category: 'Cast', url: 'stremio:///search?search=Timothee' },
+              { name: 'Javier Bardem', category: 'cast', url: 'stremio:///search?search=Javier' },
+              { name: 'Josh Brolin', category: 'Actors', url: 'stremio:///search?search=Josh' },
+              { name: 'denis villeneuve', category: 'Directors', url: 'stremio:///search?search=Denis' },
+              { name: 'Second Unit Director', category: 'director', url: 'stremio:///search?search=Second' },
+              { name: 'JON SPAIHTS', category: 'Writers', url: 'stremio:///search?search=Jon' },
+              { name: 'Eric Roth', category: 'writer', url: 'stremio:///search?search=Eric' },
+              { name: 'Sci-Fi', category: 'Genres', url: 'stremio:///discover/...' },
+              { name: '8.5', category: 'imdb', url: 'https://imdb.com/title/tt15239678' },
+            ],
+          },
+        });
+      }
+
+      if (url.includes('/meta/movie/tt0000101.json')) {
+        return jsonResponse({
+          meta: {
+            id: 'tt0000101',
+            type: 'movie',
+            name: 'Comma String Movie',
+            imdbRating: 7.9,
+            country: ['United Kingdom', 'united kingdom', 'France'],
+            cast: 'Actor One, Actor Two, actor one',
+            director: 'Director Alpha, Director Beta',
+            writer: ['Writer One', 123, null, '  Writer Two  '],
+          },
+        });
+      }
+
+      if (url.includes('/meta/movie/tt0000102.json')) {
+        return jsonResponse({
+          meta: {
+            id: 'tt0000102',
+            type: 'movie',
+            name: 'Minimal Metadata Movie',
+          },
+        });
+      }
+
+      return jsonResponse({}, 404);
+    };
+
+    const { app } = makeRuntime({ fetchFn });
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    // Rich array + comma string + links deduplication preserving order
+    const richRes = await app.request('/api/catalog/meta/movie/tt15239678', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(richRes.status).toBe(200);
+    const { meta: rich } = (await richRes.json()) as { meta: CatalogMetaDTO };
+    expect(rich.runtime).toBe('166 min');
+    expect(rich.imdbRating).toBe('8.5');
+    expect(rich.country).toBe('United States, Canada');
+    expect(rich.awards).toBe('Won 2 Oscars. 100 wins & 250 nominations total');
+    expect(rich.cast).toEqual(['Timothée Chalamet', 'Zendaya', 'Rebecca Ferguson', 'Javier Bardem', 'Josh Brolin']);
+    expect(rich.directors).toEqual(['Denis Villeneuve', 'Second Unit Director']);
+    expect(rich.writers).toEqual(['Denis Villeneuve', 'Jon Spaihts', 'Frank Herbert', 'Eric Roth']);
+
+    // Comma-separated strings, array country, numeric imdbRating
+    const commaRes = await app.request('/api/catalog/meta/movie/tt0000101', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(commaRes.status).toBe(200);
+    const { meta: comma } = (await commaRes.json()) as { meta: CatalogMetaDTO };
+    expect(comma.imdbRating).toBe('7.9');
+    expect(comma.country).toBe('United Kingdom, France');
+    expect(comma.cast).toEqual(['Actor One', 'Actor Two']);
+    expect(comma.directors).toEqual(['Director Alpha', 'Director Beta']);
+    expect(comma.writers).toEqual(['Writer One', 'Writer Two']);
+
+    // Graceful nulls and empty arrays when fields are absent
+    const minimalRes = await app.request('/api/catalog/meta/movie/tt0000102', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(minimalRes.status).toBe(200);
+    const { meta: minimal } = (await minimalRes.json()) as { meta: CatalogMetaDTO };
+    expect(minimal.runtime).toBeNull();
+    expect(minimal.imdbRating).toBeNull();
+    expect(minimal.country).toBeNull();
+    expect(minimal.awards).toBeNull();
+    expect(minimal.cast).toEqual([]);
+    expect(minimal.directors).toEqual([]);
+    expect(minimal.writers).toEqual([]);
+  });
 });

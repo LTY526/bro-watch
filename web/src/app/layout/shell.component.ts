@@ -37,6 +37,7 @@ import { filter, map, startWith } from 'rxjs';
 import { AuthService } from '../core/auth.service';
 import { DownloadsStoreService } from '../core/downloads-store.service';
 import { QueueStateService } from '../core/queue-state.service';
+import { SearchStateService } from '../core/search-state.service';
 import { ThemeService } from '../core/theme.service';
 import { ToastService } from '../core/toast.service';
 import { BrandMarkComponent } from '../shared/brand-mark.component';
@@ -532,6 +533,7 @@ export class ShellComponent implements OnDestroy {
   protected readonly auth = inject(AuthService);
   protected readonly theme = inject(ThemeService);
   protected readonly queueState = inject(QueueStateService);
+  private readonly searchState = inject(SearchStateService);
   private readonly downloadsStore = inject(DownloadsStoreService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -599,6 +601,7 @@ export class ShellComponent implements OnDestroy {
     this.accountSheetOpen.set(false);
     this.downloadsStore.disconnect(true);
     this.queueState.reset();
+    this.searchState.clear();
     await this.auth.logout();
     this.toast.info('Signed out');
     await this.router.navigate(['/login'], { replaceUrl: true });
