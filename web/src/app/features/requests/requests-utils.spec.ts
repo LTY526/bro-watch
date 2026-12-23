@@ -11,6 +11,7 @@ import {
   formatMediaTypeLabel,
   formatRequestSummaryCounts,
   formatRequestTimestamp,
+  formatStatusLabel,
   getMovieInlineDetails,
   matchesRequestTab,
   shouldShowExpandToggle,
@@ -129,7 +130,7 @@ describe('requests.utils', () => {
     });
   });
 
-  it('formats itemized request counts like "4/5 Available · 1 Rejected"', () => {
+  it('formats itemized request counts like "4/5 Fulfilled · 1 Rejected"', () => {
     const text = formatRequestSummaryCounts({
       total: 5,
       available: 4,
@@ -139,7 +140,18 @@ describe('requests.utils', () => {
       declined: 1,
       cancelled: 0,
     });
-    expect(text).toBe('4/5 Available · 1 Rejected');
+    expect(text).toBe('4/5 Fulfilled · 1 Rejected');
+  });
+
+  it('maps request and item statuses to user-facing display labels', () => {
+    expect(formatStatusLabel('available')).toBe('FULFILLED');
+    expect(formatStatusLabel('declined')).toBe('REJECTED');
+    expect(formatStatusLabel('pending')).toBe('PENDING');
+    expect(formatStatusLabel('queued')).toBe('QUEUED');
+    expect(formatStatusLabel('downloading')).toBe('DOWNLOADING');
+    expect(formatStatusLabel('partial')).toBe('PARTIAL');
+    expect(formatStatusLabel('failed')).toBe('FAILED');
+    expect(formatStatusLabel('cancelled')).toBe('CANCELLED');
   });
 
   it('filters requests cleanly by status tab', () => {

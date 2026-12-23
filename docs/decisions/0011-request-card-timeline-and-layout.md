@@ -9,8 +9,9 @@ Upgrade the `/requests` view (`web/src/app/features/requests/`) for both Normal 
    - Keep both the poster thumbnail and title linked directly to `/title/:mediaType/:imdbId` for one-tap inspection.
 
 2. **Media-Type-Aware Card Layout (`shouldShowExpandToggle`):**
-   - **Movies (`mediaType === 'movie'`):** Never render an `Items (1)` / `Hide` expand toggle or collapsible drawer. Render any movie-level fulfillment note or decline reason directly inline on the card (falling back to the single underlying movie item when needed) and omit redundant `1/1 Available` / `1 Pending` counts since the `MOVIE` badge, status badge, and timeline already convey the state clearly.
-   - **TV Series (`mediaType === 'series'`):** Preserve the itemized summary counts (`4/5 Available · 1 Rejected`) and render an `Episodes (N)` / `Hide` expand toggle to inspect individual episodes (`S01E01`, `S01E02`, ...), including each episode's status badge, per-episode lifecycle timestamp, fulfillment note, decline reason, and Admin `Reopen` control.
+   - **Movies (`mediaType === 'movie'`):** Never render an `Items (1)` / `Hide` expand toggle or collapsible drawer. Render any movie-level fulfillment note or decline reason directly inline on the card (falling back to the single underlying movie item when needed) and omit redundant `1/1 Fulfilled` / `1 Pending` counts since the `MOVIE` badge, status badge, and timeline already convey the state clearly.
+   - **TV Series (`mediaType === 'series'`):** Preserve the itemized summary counts (`4/5 Fulfilled · 1 Rejected`) and render an `Episodes (N)` / `Hide` expand toggle to inspect individual episodes (`S01E01`, `S01E02`, ...), including each episode's status badge, per-episode lifecycle timestamp, fulfillment note, decline reason, and Admin `Reopen` control.
+   - **Fulfilled Display Copy:** Render backend `'available'` status in the Requests UI as **`FULFILLED`** (`formatStatusLabel('available') === 'FULFILLED'`, series summary `N/M Fulfilled`, external modal CTA `Mark Fulfilled`) while preserving the `'available'` API/database value unchanged.
 
 3. **Request & Episode Lifecycle Timestamps (`buildRequestTimeline`, `buildEpisodeTimestamp`, `formatRequestTimestamp`):**
    - Add pure, deterministic formatting and timeline-building utilities in `web/src/app/features/requests/requests.utils.ts`:

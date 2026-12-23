@@ -157,7 +157,7 @@ export function formatDedupeRequestSummary(
 export function formatRequestSummaryCounts(counts: RequestCounts, progress?: number): string {
   const parts: string[] = [];
   if (counts.available > 0) {
-    parts.push(`${counts.available}/${counts.total} Available`);
+    parts.push(`${counts.available}/${counts.total} Fulfilled`);
   }
   if (counts.downloading > 0) {
     const pctText =
@@ -351,6 +351,7 @@ export function buildEpisodeTimestamp(
 }
 
 export function formatStatusLabel(status: RequestStatus | RequestItemStatus): string {
+  if (status === 'available') return 'FULFILLED';
   if (status === 'declined') return 'REJECTED';
   return status.toUpperCase();
 }

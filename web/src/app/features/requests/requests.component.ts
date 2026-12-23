@@ -582,7 +582,7 @@ import {
               (click)="submitExternalModal()"
             >
               <ng-icon name="lucideCheck" size="15" />
-              {{ modalSubmitting() ? 'Saving...' : 'Mark Available' }}
+              {{ modalSubmitting() ? 'Saving...' : 'Mark Fulfilled' }}
             </button>
           </div>
         </div>
