@@ -12,11 +12,15 @@ import { loadConfig, type AppConfig } from './config';
 import { checkDatabaseHealth, openDatabase } from './db';
 import { DomainEventBus } from './events/bus';
 import { OutboxWorker } from './events/outbox';
+import { createAioStreamsRouter } from './routes/aiostreams';
 import { createAuthRouter } from './routes/auth';
+import { createCatalogRouter } from './routes/catalog';
 import { createOutboxRouter } from './routes/outbox';
 import { createSettingsRouter, getKnownSecrets } from './routes/settings';
 import { createUsersRouter } from './routes/users';
 import { redactSecrets } from './security/redact';
+import { AioStreamsService } from './services/aiostreams';
+import { CinemetaService, type FetchLike } from './services/cinemeta';
 
 export interface ReadinessCheckResult {
   ok: boolean;
@@ -31,6 +35,8 @@ export interface AppRuntimeContext {
   eventBus: DomainEventBus;
   outboxWorker: OutboxWorker;
   rateLimiter: AuthRateLimiter;
+  cinemetaService: CinemetaService;
+  aiostreamsService: AioStreamsService;
 }
 
 export interface AppRuntime extends AppRuntimeContext {
@@ -45,6 +51,9 @@ export interface CreateAppOptions {
   eventBus?: DomainEventBus;
   outboxWorker?: OutboxWorker;
   rateLimiter?: AuthRateLimiter;
+  fetchFn?: FetchLike;
+  cinemetaService?: CinemetaService;
+  aiostreamsService?: AioStreamsService;
   startBackgroundWorkers?: boolean;
   sessionCleanupIntervalMs?: number;
   registerRoutes?: (app: Hono, config: AppConfig, context?: AppRuntimeContext) => void;
@@ -182,6 +191,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   const eventBus = options.eventBus ?? new DomainEventBus({ getSecrets });
   const outboxWorker = options.outboxWorker ?? new OutboxWorker({ db, getSecrets });
   const rateLimiter = options.rateLimiter ?? new AuthRateLimiter();
+  const cinemetaService =
+    options.cinemetaService ?? new CinemetaService({ fetchFn: options.fetchFn });
+  const aiostreamsService =
+    options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
 
   const runtimeContext: AppRuntimeContext = {
     config,
@@ -189,6 +202,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     eventBus,
     outboxWorker,
     rateLimiter,
+    cinemetaService,
+    aiostreamsService,
   };
 
   let sessionCleanupTimer: ReturnType<typeof setInterval> | null = null;
@@ -246,6 +261,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.route('/api/users', createUsersRouter({ db, eventBus }));
   app.route('/api/settings', createSettingsRouter({ db }));
   app.route('/api/outbox', createOutboxRouter({ db }));
+  app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));
+  app.route('/api', createAioStreamsRouter({ db, config, aiostreamsService }));
 
   options.registerRoutes?.(app, config, runtimeContext);
 
