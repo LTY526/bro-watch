@@ -1,0 +1,43 @@
+{
+  "name": "web",
+  "version": "0.0.0",
+  "scripts": {
+    "ng": "bunx --bun ng",
+    "start": "bunx --bun ng serve --proxy-config proxy.conf.json",
+    "build": "bunx --bun ng build",
+    "watch": "bunx --bun ng build --watch --configuration development",
+    "test": "bunx --bun ng test"
+  },
+  "private": true,
+  "packageManager": "bun@1.5.0",
+  "dependencies": {
+    "@angular/cdk": "^22.3.4",
+    "@angular/common": "^22.3.0",
+    "@angular/compiler": "^22.3.0",
+    "@angular/core": "^22.3.0",
+    "@angular/forms": "^22.3.0",
+    "@angular/platform-browser": "^22.3.0",
+    "@angular/router": "^22.3.0",
+    "@ng-icons/core": "^36.2.1",
+    "@ng-icons/lucide": "^36.2.1",
+    "@spartan-ng/brain": "^1.11.3",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cn": "^0.5.2",
+    "rxjs": "~7.8.0",
+    "tailwind-merge": "^3.7.3",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^22.3.2",
+    "@angular/cli": "^22.3.2",
+    "@angular/compiler-cli": "^22.3.0",
+    "@spartan-ng/cli": "^1.11.3",
+    "@tailwindcss/postcss": "^4.3.5",
+    "postcss": "^8.5.35",
+    "prettier": "^3.8.1",
+    "tailwindcss": "^4.3.5",
+    "tw-animate-css": "^1.5.0",
+    "typescript": "~6.0.2"
+  }
+}
