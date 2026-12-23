@@ -143,7 +143,11 @@ export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): ()
   });
 
   const unsubscribe = eventBus.on('request.fulfilled', (payload) => {
-    if (!payload.triggerJellyfinRefresh || payload.method === 'download') {
+    if (
+      !payload.triggerJellyfinRefresh ||
+      payload.method === 'download' ||
+      payload.jellyfinRefreshQueuedInTx
+    ) {
       return;
     }
     const settings = getRawSettings(db);

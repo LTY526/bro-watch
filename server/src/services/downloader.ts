@@ -7,12 +7,13 @@ import {
   type CollisionPolicy,
   type DownloadRow,
   type DownloadStatus,
-  type FulfillmentMode,
   type MediaType,
   type RequestItemRow,
-  type RequestRow,
-  type RequestStatus,
 } from '../db';
+import {
+  recomputeRequestSummary,
+  type RequestRollup,
+} from './request-rollup';
 import type { DomainEventBus } from '../events/bus';
 import {
   DEFAULT_JELLYFIN_DEBOUNCE_MS,
@@ -120,6 +121,7 @@ export interface EnqueueDownloadInput {
   collisionPolicy?: CollisionPolicy;
   expectedBytes?: number | null;
   createdBy?: number | null;
+  skipRequestRollup?: boolean;
 }
 
 export interface RetryDownloadInput {
@@ -162,21 +164,7 @@ export interface DownloadManagerOptions {
   now?: () => number;
 }
 
-export interface LinkedRequestRollup {
-  requestId: number;
-  userId: number;
-  status: RequestStatus;
-  fulfillmentMode: FulfillmentMode | null;
-  counts: {
-    total: number;
-    available: number;
-    downloading: number;
-    pending: number;
-    failed: number;
-    declined: number;
-    cancelled: number;
-  };
-}
+export type LinkedRequestRollup = RequestRollup;
 
 export function toDownloadDTO(row: DownloadRow): DownloadDTO {
   let fingerprint: Record<string, unknown> | null = null;
@@ -227,105 +215,7 @@ export function recomputeLinkedRequestInTx(
   requestId: number,
   now: number = Date.now(),
 ): LinkedRequestRollup | null {
-  const reqRow = db
-    .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
-    .get(requestId);
-  if (!reqRow) return null;
-
-  const items = db
-    .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE request_id = ?')
-    .all(requestId);
-
-  const counts = {
-    total: items.length,
-    available: 0,
-    downloading: 0,
-    pending: 0,
-    failed: 0,
-    declined: 0,
-    cancelled: 0,
-  };
-
-  let downloadAvail = 0;
-  let externalAvail = 0;
-
-  for (const item of items) {
-    switch (item.status) {
-      case 'available':
-        counts.available += 1;
-        if (item.fulfillment_method === 'external') {
-          externalAvail += 1;
-        } else {
-          downloadAvail += 1;
-        }
-        break;
-      case 'queued':
-      case 'downloading':
-        counts.downloading += 1;
-        break;
-      case 'pending':
-        counts.pending += 1;
-        break;
-      case 'failed':
-        counts.failed += 1;
-        break;
-      case 'declined':
-        counts.declined += 1;
-        break;
-      case 'cancelled':
-        counts.cancelled += 1;
-        break;
-    }
-  }
-
-  let status: RequestStatus;
-  if (counts.total === 0) {
-    status = reqRow.status;
-  } else if (counts.cancelled === counts.total) {
-    status = 'cancelled';
-  } else if (counts.downloading > 0) {
-    status = 'downloading';
-  } else if (counts.available === counts.total) {
-    status = 'available';
-  } else if (counts.declined === counts.total) {
-    status = 'declined';
-  } else if (
-    counts.failed > 0 &&
-    counts.available === 0 &&
-    counts.pending === 0 &&
-    counts.downloading === 0
-  ) {
-    status = 'failed';
-  } else if (counts.pending === counts.total) {
-    status = 'pending';
-  } else {
-    status = 'partial';
-  }
-
-  let fulfillmentMode: FulfillmentMode | null = null;
-  if (counts.available > 0) {
-    if (downloadAvail > 0 && externalAvail > 0) {
-      fulfillmentMode = 'mixed';
-    } else if (externalAvail > 0) {
-      fulfillmentMode = 'external';
-    } else {
-      fulfillmentMode = 'download';
-    }
-  }
-
-  db.query(
-    `UPDATE requests
-     SET status = ?, fulfillment_mode = ?, version = version + 1, updated_at = ?
-     WHERE id = ?`,
-  ).run(status, fulfillmentMode, now, requestId);
-
-  return {
-    requestId,
-    userId: reqRow.user_id,
-    status,
-    fulfillmentMode,
-    counts,
-  };
+  return recomputeRequestSummary(db, requestId, now);
 }
 
 function validateHttpUrl(rawUrl: string): string {
@@ -511,7 +401,7 @@ export class DownloadManager {
         .query('UPDATE downloads SET staging_dir = ? WHERE id = ?')
         .run(stagingDir, downloadId);
 
-      if (input.requestItemId != null) {
+      if (input.requestItemId != null && !input.skipRequestRollup) {
         this.db
           .query(
             `UPDATE request_items
@@ -707,7 +597,10 @@ export class DownloadManager {
     return toDownloadDTO(updated);
   }
 
-  async cancelDownload(downloadId: number): Promise<DownloadDTO> {
+  async cancelDownload(
+    downloadId: number,
+    options?: { skipRequestItemUpdate?: boolean },
+  ): Promise<DownloadDTO> {
     const row = this.db
       .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
       .get(downloadId);
@@ -745,7 +638,7 @@ export class DownloadManager {
         .run(now, downloadId);
 
       let requestRollup: LinkedRequestRollup | null = null;
-      if (row.request_item_id != null) {
+      if (row.request_item_id != null && !options?.skipRequestItemUpdate) {
         const item = this.db
           .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE id = ?')
           .get(row.request_item_id);

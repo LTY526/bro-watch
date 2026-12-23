@@ -19,6 +19,7 @@ export interface AppEventMap {
     itemIds: number[];
     method: 'download' | 'external' | 'mixed';
     triggerJellyfinRefresh?: boolean;
+    jellyfinRefreshQueuedInTx?: boolean;
   };
   'request.declined': {
     requestId: number;

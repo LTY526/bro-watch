@@ -1,0 +1,1669 @@
+import type { Database } from 'bun:sqlite';
+import type { AuthUser } from '../auth';
+import type { AppConfig } from '../config';
+import {
+  withImmediateTx,
+  type CollisionPolicy,
+  type DownloadRow,
+  type DownloadStatus,
+  type FulfillmentMethod,
+  type FulfillmentMode,
+  type IdempotencyKeyRow,
+  type MediaType,
+  type RequestItemRow,
+  type RequestItemStatus,
+  type RequestRow,
+  type RequestStatus,
+} from '../db';
+import type { DomainEventBus } from '../events/bus';
+import {
+  DEFAULT_JELLYFIN_DEBOUNCE_MS,
+  enqueueJellyfinRefresh,
+} from '../listeners/jellyfin';
+import { getKnownSecrets, getRawSettings } from '../routes/settings';
+import { redactSecrets } from '../security/redact';
+import {
+  ACTIVE_DOWNLOAD_STATUSES,
+  DownloadError,
+  type DownloadDTO,
+  type DownloadManager,
+} from './downloader';
+import {
+  checkJellyfinAvailability,
+  type JellyfinAvailabilityCache,
+} from './jellyfin';
+import {
+  calculateRequestRollup,
+  recomputeRequestSummary,
+  reconcileRequestsOnStartup,
+  type ReconcileRequestsSummary,
+  type RequestCounts,
+  type RequestRollup,
+} from './request-rollup';
+
+export {
+  calculateRequestRollup,
+  recomputeRequestSummary,
+  reconcileRequestsOnStartup,
+  type ReconcileRequestsSummary,
+  type RequestCounts,
+  type RequestRollup,
+};
+
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export class RequestError extends Error {
+  public readonly code: string;
+  public readonly statusCode: 400 | 403 | 404 | 409 | 502;
+  public readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: string,
+    message: string,
+    statusCode: 400 | 403 | 404 | 409 | 502 = 400,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'RequestError';
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+export interface RequestItemDTO {
+  id: number;
+  requestId: number;
+  season: number;
+  episode: number;
+  episodeTitle: string | null;
+  status: RequestItemStatus;
+  fulfillmentMethod: FulfillmentMethod | null;
+  fulfillmentNote: string | null;
+  declineReason: string | null;
+  resolvedBy: number | null;
+  resolvedAt: number | null;
+  progress: number;
+  createdAt: number;
+  updatedAt: number;
+  downloadId?: number | null;
+}
+
+export interface RequestOverlapInfo {
+  requestId: number;
+  userId: number;
+  username: string;
+  status: RequestStatus;
+  overlappingItems: Array<{ season: number; episode: number }>;
+}
+
+export interface RequestDTO {
+  id: number;
+  userId: number;
+  username?: string;
+  mediaType: MediaType;
+  imdbId: string;
+  title: string;
+  year: string | null;
+  posterUrl: string | null;
+  note: string | null;
+  status: RequestStatus;
+  fulfillmentMode: FulfillmentMode | null;
+  fulfillmentNote: string | null;
+  declineReason: string | null;
+  version: number;
+  counts: RequestCounts;
+  progress: number;
+  items: RequestItemDTO[];
+  createdAt: number;
+  updatedAt: number;
+  hasOverlap?: boolean;
+  overlappingRequests?: RequestOverlapInfo[];
+}
+
+export interface CreateRequestEpisodeInput {
+  season: number;
+  episode: number;
+  title?: string | null;
+  episodeTitle?: string | null;
+}
+
+export interface CreateRequestInput {
+  mediaType: MediaType;
+  imdbId: string;
+  title: string;
+  year?: string | number | null;
+  posterUrl?: string | null;
+  note?: string | null;
+  episodes?: CreateRequestEpisodeInput[];
+  items?: CreateRequestEpisodeInput[];
+}
+
+export interface CreateRequestResult {
+  statusCode: 200 | 201;
+  body: {
+    request: RequestDTO | null;
+    addedCount: number;
+    skippedDuplicateCount: number;
+    skippedLibraryCount: number;
+  };
+}
+
+export interface FulfillStreamInput {
+  url: string;
+  headers?: Record<string, string> | null;
+  sourceName?: string | null;
+  expectedBytes?: number | null;
+  fingerprint?: Record<string, unknown> | null;
+  originalFilename?: string | null;
+  extension?: string | null;
+}
+
+export interface FulfillDestinationInput {
+  dir: string;
+  useJellyfinNaming?: boolean;
+  collisionPolicy?: CollisionPolicy;
+}
+
+export interface FulfillDispositionInput {
+  requestItemId: number;
+  action: 'download' | 'external' | 'decline' | 'pending';
+  stream?: FulfillStreamInput;
+  destination?: FulfillDestinationInput;
+  note?: string | null;
+  reason?: string | null;
+}
+
+export interface FulfillRequestInput {
+  expectedVersion?: number;
+  triggerJellyfinRefresh?: boolean;
+  dispositions: FulfillDispositionInput[];
+}
+
+export interface FulfillRequestResult {
+  request: RequestDTO;
+  queuedDownloads: DownloadDTO[];
+}
+
+export interface FulfillExternalInput {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+  note?: string | null;
+  triggerJellyfinRefresh?: boolean;
+}
+
+export interface DeclineRequestInput {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+  reason: string;
+}
+
+export interface ReopenRequestInput {
+  expectedVersion?: number;
+  requestItemIds?: number[];
+}
+
+export interface RequestsServiceOptions {
+  db: Database;
+  config: AppConfig;
+  downloadManager: DownloadManager;
+  eventBus: DomainEventBus;
+  jellyfinFetch?: typeof fetch;
+  jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
+  jellyfinDebounceMs?: number;
+  now?: () => number;
+}
+
+interface RequestItemWithProgressRow extends RequestItemRow {
+  dl_downloaded_bytes: number | null;
+  dl_total_bytes: number | null;
+}
+
+interface RequestWithUserRow extends RequestRow {
+  username: string;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeValue(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function hashRequestPayload(payload: unknown): string {
+  const canonical = JSON.stringify(canonicalizeValue(payload));
+  return new Bun.CryptoHasher('sha256').update(canonical).digest('hex');
+}
+
+function normalizeIdempotencyKey(rawKey: string | null | undefined): string | null {
+  if (!rawKey) return null;
+  const trimmed = rawKey.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length > 256) {
+    throw new RequestError('INVALID_IDEMPOTENCY_KEY', 'Idempotency-Key must be at most 256 characters', 400);
+  }
+  return trimmed;
+}
+
+function computeItemProgress(row: RequestItemWithProgressRow): number {
+  if (row.status === 'available') {
+    return 100;
+  }
+  if (
+    (row.status === 'downloading' || row.status === 'queued') &&
+    row.dl_total_bytes !== null &&
+    row.dl_total_bytes > 0 &&
+    row.dl_downloaded_bytes !== null
+  ) {
+    return Math.min(
+      99,
+      Math.max(0, Math.round((row.dl_downloaded_bytes / row.dl_total_bytes) * 100)),
+    );
+  }
+  return 0;
+}
+
+function computeAggregateProgress(items: readonly RequestItemDTO[]): number {
+  const actionable = items.filter(
+    (item) => item.status !== 'cancelled' && item.status !== 'declined',
+  );
+  if (actionable.length === 0) {
+    return 0;
+  }
+  const sum = actionable.reduce((acc, item) => acc + item.progress, 0);
+  return Math.round(sum / actionable.length);
+}
+
+export class RequestsService {
+  private readonly db: Database;
+  private readonly config: AppConfig;
+  private readonly downloadManager: DownloadManager;
+  private readonly eventBus: DomainEventBus;
+  private readonly jellyfinFetch?: typeof fetch;
+  private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
+  private readonly jellyfinDebounceMs: number;
+  private readonly now: () => number;
+
+  constructor(options: RequestsServiceOptions) {
+    this.db = options.db;
+    this.config = options.config;
+    this.downloadManager = options.downloadManager;
+    this.eventBus = options.eventBus;
+    this.jellyfinFetch = options.jellyfinFetch;
+    this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
+    this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private redactUserText(text: string | null | undefined): string | null {
+    if (text === undefined || text === null) return null;
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return null;
+    return redactSecrets(trimmed, getKnownSecrets(this.db, this.config));
+  }
+
+  private lookupIdempotencyInTx<T>(
+    scopedKey: string,
+    requestHash: string,
+    now: number,
+  ): { statusCode: number; body: T } | null {
+    const existing = this.db
+      .query<IdempotencyKeyRow, [string]>('SELECT * FROM idempotency_keys WHERE key = ?')
+      .get(scopedKey);
+    if (!existing) return null;
+
+    if (existing.expires_at <= now) {
+      this.db.query('DELETE FROM idempotency_keys WHERE key = ?').run(scopedKey);
+      return null;
+    }
+
+    if (existing.request_hash !== requestHash) {
+      throw new RequestError(
+        'IDEMPOTENCY_CONFLICT',
+        'Idempotency-Key was already used with a different request payload',
+        409,
+      );
+    }
+
+    return {
+      statusCode: existing.status_code,
+      body: JSON.parse(existing.response_json) as T,
+    };
+  }
+
+  private storeIdempotencyInTx(
+    scopedKey: string,
+    route: string,
+    userId: number,
+    requestHash: string,
+    statusCode: number,
+    body: unknown,
+    now: number,
+  ): void {
+    this.db
+      .query(
+        `INSERT INTO idempotency_keys
+         (key, route, user_id, request_hash, status_code, response_json, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           status_code = excluded.status_code,
+           response_json = excluded.response_json`,
+      )
+      .run(
+        scopedKey,
+        route,
+        userId,
+        requestHash,
+        statusCode,
+        JSON.stringify(body),
+        now,
+        now + IDEMPOTENCY_TTL_MS,
+      );
+  }
+
+  private loadItemsForRequestIds(
+    requestIds: readonly number[],
+  ): Map<number, RequestItemWithProgressRow[]> {
+    const byRequest = new Map<number, RequestItemWithProgressRow[]>();
+    if (requestIds.length === 0) return byRequest;
+
+    const placeholders = requestIds.map(() => '?').join(', ');
+    const rows = this.db
+      .query<RequestItemWithProgressRow, number[]>(
+        `SELECT ri.*, d.downloaded_bytes AS dl_downloaded_bytes, d.total_bytes AS dl_total_bytes
+         FROM request_items ri
+         LEFT JOIN downloads d ON d.id = ri.download_id
+         WHERE ri.request_id IN (${placeholders})
+         ORDER BY ri.season_key ASC, ri.episode_key ASC, ri.id ASC`,
+      )
+      .all(...requestIds);
+
+    for (const row of rows) {
+      let list = byRequest.get(row.request_id);
+      if (!list) {
+        list = [];
+        byRequest.set(row.request_id, list);
+      }
+      list.push(row);
+    }
+    return byRequest;
+  }
+
+  private computeCrossUserOverlaps(
+    requests: readonly RequestWithUserRow[],
+    itemsByRequest: Map<number, RequestItemWithProgressRow[]>,
+  ): Map<number, RequestOverlapInfo[]> {
+    const result = new Map<number, RequestOverlapInfo[]>();
+    if (requests.length === 0) return result;
+
+    const imdbIds = Array.from(new Set(requests.map((r) => r.imdb_id.toLowerCase())));
+    const placeholders = imdbIds.map(() => '?').join(', ');
+
+    interface PeerItemRow {
+      request_id: number;
+      user_id: number;
+      username: string;
+      imdb_id: string;
+      request_status: RequestStatus;
+      season_key: number;
+      episode_key: number;
+    }
+
+    const peerRows = this.db
+      .query<PeerItemRow, string[]>(
+        `SELECT r.id AS request_id, r.user_id, u.username, LOWER(r.imdb_id) AS imdb_id,
+                r.status AS request_status, ri.season_key, ri.episode_key
+         FROM request_items ri
+         INNER JOIN requests r ON r.id = ri.request_id
+         INNER JOIN users u ON u.id = r.user_id
+         WHERE LOWER(r.imdb_id) IN (${placeholders})
+           AND ri.status IN ('pending', 'queued', 'downloading')
+         ORDER BY r.id ASC, ri.season_key ASC, ri.episode_key ASC`,
+      )
+      .all(...imdbIds);
+
+    const peersByImdb = new Map<string, PeerItemRow[]>();
+    for (const peer of peerRows) {
+      let list = peersByImdb.get(peer.imdb_id);
+      if (!list) {
+        list = [];
+        peersByImdb.set(peer.imdb_id, list);
+      }
+      list.push(peer);
+    }
+
+    for (const req of requests) {
+      const ownItems = itemsByRequest.get(req.id) ?? [];
+      const ownActiveKeys = new Set<string>();
+      for (const item of ownItems) {
+        if (item.status !== 'cancelled' && item.status !== 'declined') {
+          ownActiveKeys.add(`${item.season_key}:${item.episode_key}`);
+        }
+      }
+
+      if (ownActiveKeys.size === 0) {
+        result.set(req.id, []);
+        continue;
+      }
+
+      const peers = peersByImdb.get(req.imdb_id.toLowerCase()) ?? [];
+      const overlapMap = new Map<number, RequestOverlapInfo>();
+
+      for (const peer of peers) {
+        if (peer.request_id === req.id || peer.user_id === req.user_id) {
+          continue;
+        }
+        const key = `${peer.season_key}:${peer.episode_key}`;
+        if (!ownActiveKeys.has(key)) {
+          continue;
+        }
+
+        let info = overlapMap.get(peer.request_id);
+        if (!info) {
+          info = {
+            requestId: peer.request_id,
+            userId: peer.user_id,
+            username: peer.username,
+            status: peer.request_status,
+            overlappingItems: [],
+          };
+          overlapMap.set(peer.request_id, info);
+        }
+        info.overlappingItems.push({
+          season: peer.season_key,
+          episode: peer.episode_key,
+        });
+      }
+
+      result.set(req.id, Array.from(overlapMap.values()));
+    }
+
+    return result;
+  }
+
+  private buildRequestDTO(
+    req: RequestWithUserRow,
+    rawItems: readonly RequestItemWithProgressRow[],
+    isAdmin: boolean,
+    overlaps?: RequestOverlapInfo[],
+  ): RequestDTO {
+    const items: RequestItemDTO[] = rawItems.map((row) => {
+      const base: RequestItemDTO = {
+        id: row.id,
+        requestId: row.request_id,
+        season: row.season_key,
+        episode: row.episode_key,
+        episodeTitle: row.episode_title,
+        status: row.status,
+        fulfillmentMethod: row.fulfillment_method,
+        fulfillmentNote: row.fulfillment_note,
+        declineReason: row.decline_reason,
+        resolvedBy: row.resolved_by,
+        resolvedAt: row.resolved_at,
+        progress: computeItemProgress(row),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+      if (isAdmin) {
+        base.downloadId = row.download_id;
+      }
+      return base;
+    });
+
+    const calculated = calculateRequestRollup(rawItems, req.status);
+    const progress = computeAggregateProgress(items);
+
+    const dto: RequestDTO = {
+      id: req.id,
+      userId: req.user_id,
+      mediaType: req.media_type,
+      imdbId: req.imdb_id,
+      title: req.title,
+      year: req.year,
+      posterUrl: req.poster_url,
+      note: req.note,
+      status: req.status,
+      fulfillmentMode: req.fulfillment_mode,
+      fulfillmentNote: req.fulfillment_note,
+      declineReason: req.decline_reason,
+      version: req.version,
+      counts: calculated.counts,
+      progress,
+      items,
+      createdAt: req.created_at,
+      updatedAt: req.updated_at,
+    };
+
+    if (isAdmin) {
+      dto.username = req.username;
+      const list = overlaps ?? [];
+      dto.hasOverlap = list.length > 0;
+      dto.overlappingRequests = list;
+    }
+
+    return dto;
+  }
+
+  private loadRequestDTOById(requestId: number, isAdmin: boolean): RequestDTO | null {
+    const req = this.db
+      .query<RequestWithUserRow, [number]>(
+        `SELECT r.*, u.username
+         FROM requests r
+         INNER JOIN users u ON u.id = r.user_id
+         WHERE r.id = ?`,
+      )
+      .get(requestId);
+    if (!req) return null;
+
+    const itemsByReq = this.loadItemsForRequestIds([requestId]);
+    const rawItems = itemsByReq.get(requestId) ?? [];
+    const overlaps = isAdmin
+      ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
+      : undefined;
+
+    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps);
+  }
+
+  async createRequest(
+    actor: AuthUser,
+    input: CreateRequestInput,
+    rawIdempotencyKey?: string | null,
+  ): Promise<CreateRequestResult> {
+    const idempotencyKey = normalizeIdempotencyKey(rawIdempotencyKey);
+    const route = 'POST:/api/requests';
+    const scopedKey = idempotencyKey ? `${actor.id}:${route}:${idempotencyKey}` : null;
+    const requestHash = scopedKey ? hashRequestPayload(input) : '';
+
+    // Fast-path idempotency check before async Jellyfin lookup
+    if (scopedKey) {
+      const cached = this.lookupIdempotencyInTx<CreateRequestResult['body']>(
+        scopedKey,
+        requestHash,
+        this.now(),
+      );
+      if (cached) {
+        return {
+          statusCode: cached.statusCode as 200 | 201,
+          body: cached.body,
+        };
+      }
+    }
+
+    const normalizedImdbId = input.imdbId.trim().toLowerCase();
+    const rawEpisodes = input.episodes ?? input.items ?? [];
+
+    const candidateItems: Array<{
+      seasonKey: number;
+      episodeKey: number;
+      episodeTitle: string | null;
+    }> =
+      input.mediaType === 'movie'
+        ? [{ seasonKey: -1, episodeKey: -1, episodeTitle: null }]
+        : rawEpisodes.map((ep) => ({
+            seasonKey: Math.max(0, Math.floor(ep.season)),
+            episodeKey: Math.max(0, Math.floor(ep.episode)),
+            episodeTitle: this.redactUserText(ep.episodeTitle ?? ep.title ?? null),
+          }));
+
+    if (input.mediaType === 'series' && candidateItems.length === 0) {
+      throw new RequestError('EPISODES_REQUIRED', 'At least one episode is required for a series request', 400);
+    }
+
+    // Async cached Jellyfin + local library availability check before opening sync SQLite tx
+    const availability = await checkJellyfinAvailability(this.db, normalizedImdbId, {
+      fetchFn: this.jellyfinFetch,
+      cache: this.jellyfinAvailabilityCache,
+    });
+
+    const externalLibraryEpisodes = new Set<string>(
+      availability.episodes.map((e) => `${e.season}:${e.episode}`),
+    );
+    const externalMovieAvailable = availability.movieAvailable;
+
+    const now = this.now();
+    const safeTitle = input.title.trim();
+    const safeYear =
+      input.year !== undefined && input.year !== null && String(input.year).trim().length > 0
+        ? String(input.year).trim()
+        : null;
+    const safePoster =
+      input.posterUrl && input.posterUrl.trim().length > 0 ? input.posterUrl.trim() : null;
+    const safeNote = this.redactUserText(input.note);
+
+    const txOutcome = withImmediateTx(this.db, () => {
+      if (scopedKey) {
+        const cached = this.lookupIdempotencyInTx<CreateRequestResult['body']>(
+          scopedKey,
+          requestHash,
+          now,
+        );
+        if (cached) {
+          return {
+            replayed: true,
+            statusCode: cached.statusCode as 200 | 201,
+            body: cached.body,
+            createdRequestId: null as number | null,
+          };
+        }
+      }
+
+      // Re-check local available items inside the transaction so concurrent completions are seen
+      const localAvailableRows = this.db
+        .query<{ season_key: number; episode_key: number }, [string]>(
+          `SELECT ri.season_key, ri.episode_key
+           FROM request_items ri
+           INNER JOIN requests r ON r.id = ri.request_id
+           WHERE LOWER(r.imdb_id) = LOWER(?) AND ri.status = 'available'`,
+        )
+        .all(normalizedImdbId);
+
+      let movieInLibrary = externalMovieAvailable;
+      const libraryEpisodeKeys = new Set<string>(externalLibraryEpisodes);
+      for (const row of localAvailableRows) {
+        if (row.season_key === -1 && row.episode_key === -1) {
+          movieInLibrary = true;
+        } else {
+          libraryEpisodeKeys.add(`${row.season_key}:${row.episode_key}`);
+        }
+      }
+
+      // Check user's own active/available requested items for this IMDb ID
+      const userExistingRows = this.db
+        .query<{ season_key: number; episode_key: number }, [number, string]>(
+          `SELECT ri.season_key, ri.episode_key
+           FROM request_items ri
+           INNER JOIN requests r ON r.id = ri.request_id
+           WHERE r.user_id = ?
+             AND LOWER(r.imdb_id) = LOWER(?)
+             AND ri.status IN ('pending', 'queued', 'downloading', 'available')`,
+        )
+        .all(actor.id, normalizedImdbId);
+
+      const userActiveKeys = new Set<string>(
+        userExistingRows.map((row) => `${row.season_key}:${row.episode_key}`),
+      );
+
+      let skippedLibraryCount = 0;
+      let skippedDuplicateCount = 0;
+      const seenInPayload = new Set<string>();
+      const netNewItems: Array<{
+        seasonKey: number;
+        episodeKey: number;
+        episodeTitle: string | null;
+      }> = [];
+
+      for (const item of candidateItems) {
+        const key = `${item.seasonKey}:${item.episodeKey}`;
+
+        // Precedence: already in library counts ONLY under skippedLibraryCount (no double-counting!)
+        const inLibrary =
+          input.mediaType === 'movie' ? movieInLibrary : libraryEpisodeKeys.has(key);
+        if (inLibrary) {
+          skippedLibraryCount += 1;
+          continue;
+        }
+
+        if (userActiveKeys.has(key) || seenInPayload.has(key)) {
+          skippedDuplicateCount += 1;
+          continue;
+        }
+
+        seenInPayload.add(key);
+        netNewItems.push(item);
+      }
+
+      if (netNewItems.length === 0) {
+        const body: CreateRequestResult['body'] = {
+          request: null,
+          addedCount: 0,
+          skippedDuplicateCount,
+          skippedLibraryCount,
+        };
+        if (scopedKey) {
+          this.storeIdempotencyInTx(scopedKey, route, actor.id, requestHash, 200, body, now);
+        }
+        return {
+          replayed: false,
+          statusCode: 200 as const,
+          body,
+          createdRequestId: null as number | null,
+        };
+      }
+
+      const insertReq = this.db
+        .query(
+          `INSERT INTO requests (
+            user_id, media_type, imdb_id, title, year, poster_url,
+            status, version, note, fulfillment_mode, fulfillment_note, decline_reason,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, ?, NULL, NULL, NULL, ?, ?)`,
+        )
+        .run(
+          actor.id,
+          input.mediaType,
+          normalizedImdbId,
+          safeTitle,
+          safeYear,
+          safePoster,
+          safeNote,
+          now,
+          now,
+        );
+
+      const requestId = Number(insertReq.lastInsertRowid);
+      const insertItemStmt = this.db.query(
+        `INSERT INTO request_items (
+          request_id, season_key, episode_key, episode_title,
+          status, download_id, fulfillment_method, fulfillment_note, decline_reason,
+          resolved_by, resolved_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+      );
+
+      for (const item of netNewItems) {
+        insertItemStmt.run(
+          requestId,
+          item.seasonKey,
+          item.episodeKey,
+          item.episodeTitle,
+          now,
+          now,
+        );
+      }
+
+      const createdDto = this.loadRequestDTOById(requestId, actor.role === 'admin')!;
+      const body: CreateRequestResult['body'] = {
+        request: createdDto,
+        addedCount: netNewItems.length,
+        skippedDuplicateCount,
+        skippedLibraryCount,
+      };
+
+      if (scopedKey) {
+        this.storeIdempotencyInTx(scopedKey, route, actor.id, requestHash, 201, body, now);
+      }
+
+      return {
+        replayed: false,
+        statusCode: 201 as const,
+        body,
+        createdRequestId: requestId,
+      };
+    });
+
+    if (!txOutcome.replayed && txOutcome.createdRequestId !== null) {
+      this.eventBus.emit('request.created', {
+        requestId: txOutcome.createdRequestId,
+        userId: actor.id,
+        title: safeTitle,
+        mediaType: input.mediaType,
+      });
+    }
+
+    return {
+      statusCode: txOutcome.statusCode,
+      body: txOutcome.body,
+    };
+  }
+
+  listRequests(
+    actor: AuthUser,
+    options?: { statuses?: RequestStatus[]; limit?: number },
+  ): RequestDTO[] {
+    const isAdmin = actor.role === 'admin';
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(options?.limit ?? 100)));
+    const statuses = options?.statuses && options.statuses.length > 0 ? options.statuses : null;
+
+    let rows: RequestWithUserRow[];
+    if (isAdmin) {
+      if (statuses) {
+        const placeholders = statuses.map(() => '?').join(', ');
+        rows = this.db
+          .query<RequestWithUserRow, [...RequestStatus[], number]>(
+            `SELECT r.*, u.username
+             FROM requests r
+             INNER JOIN users u ON u.id = r.user_id
+             WHERE r.status IN (${placeholders})
+             ORDER BY r.created_at DESC, r.id DESC
+             LIMIT ?`,
+          )
+          .all(...statuses, safeLimit);
+      } else {
+        rows = this.db
+          .query<RequestWithUserRow, [number]>(
+            `SELECT r.*, u.username
+             FROM requests r
+             INNER JOIN users u ON u.id = r.user_id
+             ORDER BY r.created_at DESC, r.id DESC
+             LIMIT ?`,
+          )
+          .all(safeLimit);
+      }
+    } else if (statuses) {
+      const placeholders = statuses.map(() => '?').join(', ');
+      rows = this.db
+        .query<RequestWithUserRow, [number, ...RequestStatus[], number]>(
+          `SELECT r.*, u.username
+           FROM requests r
+           INNER JOIN users u ON u.id = r.user_id
+           WHERE r.user_id = ? AND r.status IN (${placeholders})
+           ORDER BY r.created_at DESC, r.id DESC
+           LIMIT ?`,
+        )
+        .all(actor.id, ...statuses, safeLimit);
+    } else {
+      rows = this.db
+        .query<RequestWithUserRow, [number, number]>(
+          `SELECT r.*, u.username
+           FROM requests r
+           INNER JOIN users u ON u.id = r.user_id
+           WHERE r.user_id = ?
+           ORDER BY r.created_at DESC, r.id DESC
+           LIMIT ?`,
+        )
+        .all(actor.id, safeLimit);
+    }
+
+    const requestIds = rows.map((r) => r.id);
+    const itemsByReq = this.loadItemsForRequestIds(requestIds);
+    const overlapsByReq = isAdmin ? this.computeCrossUserOverlaps(rows, itemsByReq) : null;
+
+    return rows.map((row) =>
+      this.buildRequestDTO(
+        row,
+        itemsByReq.get(row.id) ?? [],
+        isAdmin,
+        overlapsByReq?.get(row.id),
+      ),
+    );
+  }
+
+  getRequest(actor: AuthUser, requestId: number): RequestDTO {
+    const req = this.db
+      .query<RequestWithUserRow, [number]>(
+        `SELECT r.*, u.username
+         FROM requests r
+         INNER JOIN users u ON u.id = r.user_id
+         WHERE r.id = ?`,
+      )
+      .get(requestId);
+
+    if (!req) {
+      throw new RequestError('NOT_FOUND', 'Request not found', 404);
+    }
+
+    const isAdmin = actor.role === 'admin';
+    if (!isAdmin && req.user_id !== actor.id) {
+      throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
+    }
+
+    const itemsByReq = this.loadItemsForRequestIds([requestId]);
+    const overlaps = isAdmin
+      ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
+      : undefined;
+
+    return this.buildRequestDTO(req, itemsByReq.get(requestId) ?? [], isAdmin, overlaps);
+  }
+
+  private async executeAtomicFulfill(
+    admin: AuthUser,
+    requestId: number,
+    options: {
+      expectedVersion?: number;
+      triggerJellyfinRefresh?: boolean;
+      resolveDispositions: (
+        reqRow: RequestRow,
+        items: RequestItemRow[],
+      ) => FulfillDispositionInput[];
+      idempotencyRoute: string;
+      idempotencyKey?: string | null;
+      idempotencyPayload: unknown;
+    },
+  ): Promise<FulfillRequestResult> {
+    if (admin.role !== 'admin') {
+      throw new RequestError('FORBIDDEN', 'Admin access required', 403);
+    }
+
+    const normalizedKey = normalizeIdempotencyKey(options.idempotencyKey);
+    const scopedKey = normalizedKey
+      ? `${admin.id}:${options.idempotencyRoute}:${normalizedKey}`
+      : null;
+    const requestHash = scopedKey ? hashRequestPayload(options.idempotencyPayload) : '';
+    const now = this.now();
+
+    interface PreparedDownloadEntry {
+      download: DownloadDTO;
+      sourceUrl: string;
+      headers: Record<string, string>;
+    }
+
+    const txOutcome = withImmediateTx(this.db, () => {
+      if (scopedKey) {
+        const cached = this.lookupIdempotencyInTx<FulfillRequestResult>(
+          scopedKey,
+          requestHash,
+          now,
+        );
+        if (cached) {
+          return {
+            replayed: true as const,
+            result: cached.body,
+          };
+        }
+      }
+
+      const reqRow = this.db
+        .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+        .get(requestId);
+      if (!reqRow) {
+        throw new RequestError('NOT_FOUND', 'Request not found', 404);
+      }
+
+      if (
+        options.expectedVersion !== undefined &&
+        reqRow.version !== options.expectedVersion
+      ) {
+        throw new RequestError(
+          'VERSION_CONFLICT',
+          'Request was modified concurrently; refresh and retry',
+          409,
+          {
+            currentVersion: reqRow.version,
+            expectedVersion: options.expectedVersion,
+          },
+        );
+      }
+
+      if (reqRow.status === 'cancelled') {
+        throw new RequestError(
+          'CONFLICTING_TRANSITION',
+          'Cannot fulfill a cancelled request',
+          409,
+        );
+      }
+
+      const allItems = this.db
+        .query<RequestItemRow, [number]>(
+          'SELECT * FROM request_items WHERE request_id = ? ORDER BY season_key ASC, episode_key ASC, id ASC',
+        )
+        .all(requestId);
+      const itemMap = new Map<number, RequestItemRow>(allItems.map((item) => [item.id, item]));
+
+      const dispositions = options.resolveDispositions(reqRow, allItems);
+      if (dispositions.length === 0) {
+        throw new RequestError(
+          'CONFLICTING_TRANSITION',
+          'No eligible request items to update',
+          409,
+        );
+      }
+
+      // Validate uniqueness and state transitions for EVERY disposition before mutating
+      const seenItemIds = new Set<number>();
+      for (const disp of dispositions) {
+        if (seenItemIds.has(disp.requestItemId)) {
+          throw new RequestError(
+            'DUPLICATE_ITEM_DISPOSITION',
+            `Duplicate disposition for request item ${disp.requestItemId}`,
+            400,
+          );
+        }
+        seenItemIds.add(disp.requestItemId);
+
+        const item = itemMap.get(disp.requestItemId);
+        if (!item) {
+          throw new RequestError(
+            'ITEM_NOT_FOUND',
+            `Request item ${disp.requestItemId} does not belong to request ${requestId}`,
+            400,
+          );
+        }
+
+        if (item.status === 'cancelled') {
+          throw new RequestError(
+            'CONFLICTING_TRANSITION',
+            `Cannot modify cancelled item ${item.id}`,
+            409,
+          );
+        }
+        if (item.status === 'queued' || item.status === 'downloading') {
+          throw new RequestError(
+            'CONFLICTING_TRANSITION',
+            `Cannot apply "${disp.action}" to item ${item.id} while status is "${item.status}"; cancel active download first`,
+            409,
+          );
+        }
+        if (item.status === 'available') {
+          throw new RequestError(
+            'CONFLICTING_TRANSITION',
+            `Cannot apply "${disp.action}" to item ${item.id} because it is already available`,
+            409,
+          );
+        }
+
+        if (disp.action === 'download') {
+          if (!disp.stream?.url || !disp.destination?.dir) {
+            throw new RequestError(
+              'INVALID_DISPOSITION',
+              `Download disposition for item ${item.id} requires stream.url and destination.dir`,
+              400,
+            );
+          }
+        } else if (disp.action === 'decline') {
+          if (!disp.reason || disp.reason.trim().length === 0) {
+            throw new RequestError(
+              'INVALID_DISPOSITION',
+              `Decline disposition for item ${item.id} requires a non-empty reason`,
+              400,
+            );
+          }
+        }
+      }
+
+      const preparedDownloads: PreparedDownloadEntry[] = [];
+      const downloadItemIds: number[] = [];
+      const externalItemIds: number[] = [];
+      const declinedItemIds: number[] = [];
+      const externalNotes: string[] = [];
+      const declineReasons: string[] = [];
+
+      for (const disp of dispositions) {
+        const item = itemMap.get(disp.requestItemId)!;
+
+        if (disp.action === 'download') {
+          const stream = disp.stream!;
+          const destination = disp.destination!;
+          let prepared;
+          try {
+            prepared = this.downloadManager.createDownloadRecordInTx({
+              requestId,
+              requestItemId: item.id,
+              mediaType: reqRow.media_type,
+              imdbId: reqRow.imdb_id,
+              title: reqRow.title,
+              year: reqRow.year,
+              season: reqRow.media_type === 'series' ? item.season_key : null,
+              episode: reqRow.media_type === 'series' ? item.episode_key : null,
+              sourceUrl: stream.url,
+              sourceHeaders: stream.headers,
+              sourceFingerprint:
+                stream.fingerprint ??
+                (stream.sourceName ? { sourceName: stream.sourceName } : null),
+              destinationBaseDir: destination.dir,
+              originalFilename: stream.originalFilename ?? stream.sourceName ?? null,
+              extension: stream.extension ?? null,
+              useJellyfinNaming: destination.useJellyfinNaming,
+              collisionPolicy: destination.collisionPolicy,
+              expectedBytes: stream.expectedBytes ?? null,
+              createdBy: admin.id,
+              skipRequestRollup: true,
+            });
+          } catch (err) {
+            if (err instanceof DownloadError) {
+              throw new RequestError(err.code, err.message, err.statusCode, err.details);
+            }
+            throw err;
+          }
+
+          this.db
+            .query(
+              `UPDATE request_items
+               SET status = 'queued',
+                   download_id = ?,
+                   fulfillment_method = 'download',
+                   fulfillment_note = NULL,
+                   decline_reason = NULL,
+                   resolved_by = ?,
+                   resolved_at = NULL,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(prepared.download.id, admin.id, now, item.id);
+
+          preparedDownloads.push(prepared);
+          downloadItemIds.push(item.id);
+        } else if (disp.action === 'external') {
+          const safeNote = this.redactUserText(disp.note);
+          this.db
+            .query(
+              `UPDATE request_items
+               SET status = 'available',
+                   download_id = NULL,
+                   fulfillment_method = 'external',
+                   fulfillment_note = ?,
+                   decline_reason = NULL,
+                   resolved_by = ?,
+                   resolved_at = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(safeNote, admin.id, now, now, item.id);
+
+          externalItemIds.push(item.id);
+          if (safeNote) externalNotes.push(safeNote);
+        } else if (disp.action === 'decline') {
+          const safeReason = this.redactUserText(disp.reason) ?? 'Declined by admin';
+          this.db
+            .query(
+              `UPDATE request_items
+               SET status = 'declined',
+                   download_id = NULL,
+                   fulfillment_method = NULL,
+                   fulfillment_note = NULL,
+                   decline_reason = ?,
+                   resolved_by = ?,
+                   resolved_at = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(safeReason, admin.id, now, now, item.id);
+
+          declinedItemIds.push(item.id);
+          declineReasons.push(safeReason);
+        } else if (disp.action === 'pending') {
+          if (item.status !== 'pending') {
+            this.db
+              .query(
+                `UPDATE request_items
+                 SET status = 'pending',
+                     download_id = NULL,
+                     fulfillment_method = NULL,
+                     fulfillment_note = NULL,
+                     decline_reason = NULL,
+                     resolved_by = NULL,
+                     resolved_at = NULL,
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(now, item.id);
+          }
+        }
+      }
+
+      // Authoritative in-transaction parent rollup (single version bump)
+      const rollup = recomputeRequestSummary(this.db, requestId, now)!;
+
+      // Sync parent-level summary note/reason cleanly
+      if (rollup.status === 'declined' && declineReasons.length > 0) {
+        this.db
+          .query('UPDATE requests SET decline_reason = ? WHERE id = ?')
+          .run(declineReasons[0]!, requestId);
+      } else if (rollup.status !== 'declined' && reqRow.decline_reason !== null) {
+        this.db
+          .query('UPDATE requests SET decline_reason = NULL WHERE id = ?')
+          .run(requestId);
+      }
+
+      if (externalItemIds.length > 0 && externalNotes.length > 0) {
+        this.db
+          .query('UPDATE requests SET fulfillment_note = ? WHERE id = ?')
+          .run(externalNotes[0]!, requestId);
+      }
+
+      // Optional coalesced Jellyfin refresh outbox job inside the SAME transaction
+      let jellyfinRefreshQueuedInTx = false;
+      if (externalItemIds.length > 0 && options.triggerJellyfinRefresh === true) {
+        const settings = getRawSettings(this.db);
+        if (settings.jellyfinEnabled) {
+          const refreshRoot =
+            settings.libraryRoots[0]?.containerPath ?? this.config.mediaRoots[0] ?? '/';
+          enqueueJellyfinRefresh(this.db, {
+            containerPath: refreshRoot,
+            mountRoot: refreshRoot,
+            debounceMs: this.jellyfinDebounceMs,
+            now,
+          });
+          jellyfinRefreshQueuedInTx = true;
+        }
+      }
+
+      const requestDto = this.loadRequestDTOById(requestId, true)!;
+      const result: FulfillRequestResult = {
+        request: requestDto,
+        queuedDownloads: preparedDownloads.map((p) => p.download),
+      };
+
+      if (scopedKey) {
+        this.storeIdempotencyInTx(
+          scopedKey,
+          options.idempotencyRoute,
+          admin.id,
+          requestHash,
+          200,
+          result,
+          now,
+        );
+      }
+
+      return {
+        replayed: false as const,
+        result,
+        userId: reqRow.user_id,
+        rollup,
+        preparedDownloads,
+        downloadItemIds,
+        externalItemIds,
+        declinedItemIds,
+        declineReasons,
+        jellyfinRefreshQueuedInTx,
+      };
+    });
+
+    if (txOutcome.replayed) {
+      return txOutcome.result;
+    }
+
+    // Post-commit ONLY: dispatch prepared downloads to aria2c
+    const dispatchedDownloads: DownloadDTO[] = [];
+    let dispatchChanged = false;
+
+    for (const prepared of txOutcome.preparedDownloads) {
+      try {
+        const dispatched = await this.downloadManager.dispatchPreparedDownload(
+          prepared.download.id,
+          {
+            url: prepared.sourceUrl,
+            headers: prepared.headers,
+          },
+        );
+        dispatchedDownloads.push(dispatched);
+        dispatchChanged = true;
+      } catch {
+        // dispatchPreparedDownload already marked download + request item failed and recomputed rollup
+        const failedDto = this.downloadManager.getDownload(prepared.download.id) ?? prepared.download;
+        dispatchedDownloads.push(failedDto);
+        dispatchChanged = true;
+      }
+    }
+
+    const finalRequest = dispatchChanged
+      ? this.loadRequestDTOById(requestId, true) ?? txOutcome.result.request
+      : txOutcome.result.request;
+    const finalResult: FulfillRequestResult = {
+      request: finalRequest,
+      queuedDownloads: dispatchedDownloads,
+    };
+
+    // Update cached idempotency response with post-dispatch DTOs if downloads were dispatched
+    if (scopedKey && dispatchChanged) {
+      withImmediateTx(this.db, () => {
+        this.storeIdempotencyInTx(
+          scopedKey,
+          options.idempotencyRoute,
+          admin.id,
+          requestHash,
+          200,
+          finalResult,
+          this.now(),
+        );
+      });
+    }
+
+    // Emit post-commit domain events
+    const fulfilledItemIds = [...txOutcome.downloadItemIds, ...txOutcome.externalItemIds];
+    if (fulfilledItemIds.length > 0) {
+      const method: 'download' | 'external' | 'mixed' =
+        txOutcome.downloadItemIds.length > 0 && txOutcome.externalItemIds.length > 0
+          ? 'mixed'
+          : txOutcome.externalItemIds.length > 0
+            ? 'external'
+            : 'download';
+      this.eventBus.emit('request.fulfilled', {
+        requestId,
+        userId: txOutcome.userId,
+        itemIds: fulfilledItemIds,
+        method,
+        triggerJellyfinRefresh: Boolean(
+          options.triggerJellyfinRefresh && txOutcome.externalItemIds.length > 0,
+        ),
+        jellyfinRefreshQueuedInTx: txOutcome.jellyfinRefreshQueuedInTx,
+      });
+    }
+
+    if (txOutcome.declinedItemIds.length > 0) {
+      this.eventBus.emit('request.declined', {
+        requestId,
+        userId: txOutcome.userId,
+        itemIds: txOutcome.declinedItemIds,
+        reason: txOutcome.declineReasons[0] ?? null,
+      });
+    }
+
+    this.eventBus.emit('request.updated', {
+      requestId,
+      userId: txOutcome.userId,
+      status: finalRequest.status,
+      counts: { ...finalRequest.counts },
+    });
+
+    return finalResult;
+  }
+
+  async fulfillRequestAtomic(
+    admin: AuthUser,
+    requestId: number,
+    input: FulfillRequestInput,
+    rawIdempotencyKey?: string | null,
+  ): Promise<FulfillRequestResult> {
+    return this.executeAtomicFulfill(admin, requestId, {
+      expectedVersion: input.expectedVersion,
+      triggerJellyfinRefresh: input.triggerJellyfinRefresh,
+      resolveDispositions: () => input.dispositions,
+      idempotencyRoute: `POST:/api/requests/${requestId}/fulfill`,
+      idempotencyKey: rawIdempotencyKey,
+      idempotencyPayload: input,
+    });
+  }
+
+  async fulfillExternal(
+    admin: AuthUser,
+    requestId: number,
+    input: FulfillExternalInput,
+    rawIdempotencyKey?: string | null,
+  ): Promise<RequestDTO> {
+    const result = await this.executeAtomicFulfill(admin, requestId, {
+      expectedVersion: input.expectedVersion,
+      triggerJellyfinRefresh: input.triggerJellyfinRefresh,
+      resolveDispositions: (_reqRow, allItems) => {
+        const targetIds =
+          input.requestItemIds && input.requestItemIds.length > 0
+            ? input.requestItemIds
+            : allItems
+                .filter(
+                  (item) =>
+                    item.status === 'pending' ||
+                    item.status === 'failed' ||
+                    item.status === 'declined',
+                )
+                .map((item) => item.id);
+
+        return targetIds.map((itemId) => ({
+          requestItemId: itemId,
+          action: 'external' as const,
+          note: input.note ?? null,
+        }));
+      },
+      idempotencyRoute: `POST:/api/requests/${requestId}/fulfill-external`,
+      idempotencyKey: rawIdempotencyKey,
+      idempotencyPayload: input,
+    });
+    return result.request;
+  }
+
+  async declineRequest(
+    admin: AuthUser,
+    requestId: number,
+    input: DeclineRequestInput,
+    rawIdempotencyKey?: string | null,
+  ): Promise<RequestDTO> {
+    const result = await this.executeAtomicFulfill(admin, requestId, {
+      expectedVersion: input.expectedVersion,
+      resolveDispositions: (_reqRow, allItems) => {
+        const targetIds =
+          input.requestItemIds && input.requestItemIds.length > 0
+            ? input.requestItemIds
+            : allItems
+                .filter((item) => item.status === 'pending' || item.status === 'failed')
+                .map((item) => item.id);
+
+        return targetIds.map((itemId) => ({
+          requestItemId: itemId,
+          action: 'decline' as const,
+          reason: input.reason,
+        }));
+      },
+      idempotencyRoute: `POST:/api/requests/${requestId}/decline`,
+      idempotencyKey: rawIdempotencyKey,
+      idempotencyPayload: input,
+    });
+    return result.request;
+  }
+
+  reopenRequestItems(
+    admin: AuthUser,
+    requestId: number,
+    input: ReopenRequestInput = {},
+  ): RequestDTO {
+    if (admin.role !== 'admin') {
+      throw new RequestError('FORBIDDEN', 'Admin access required', 403);
+    }
+
+    const now = this.now();
+    const outcome = withImmediateTx(this.db, () => {
+      const reqRow = this.db
+        .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+        .get(requestId);
+      if (!reqRow) {
+        throw new RequestError('NOT_FOUND', 'Request not found', 404);
+      }
+
+      if (input.expectedVersion !== undefined && reqRow.version !== input.expectedVersion) {
+        throw new RequestError(
+          'VERSION_CONFLICT',
+          'Request was modified concurrently; refresh and retry',
+          409,
+          {
+            currentVersion: reqRow.version,
+            expectedVersion: input.expectedVersion,
+          },
+        );
+      }
+
+      if (reqRow.status === 'cancelled') {
+        throw new RequestError(
+          'CONFLICTING_TRANSITION',
+          'Cannot reopen items on a cancelled request',
+          409,
+        );
+      }
+
+      const allItems = this.db
+        .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE request_id = ?')
+        .all(requestId);
+      const itemMap = new Map<number, RequestItemRow>(allItems.map((item) => [item.id, item]));
+
+      let targetIds: number[];
+      if (input.requestItemIds && input.requestItemIds.length > 0) {
+        targetIds = Array.from(new Set(input.requestItemIds));
+        for (const itemId of targetIds) {
+          const item = itemMap.get(itemId);
+          if (!item) {
+            throw new RequestError(
+              'ITEM_NOT_FOUND',
+              `Request item ${itemId} does not belong to request ${requestId}`,
+              400,
+            );
+          }
+          if (item.status !== 'declined') {
+            throw new RequestError(
+              'CONFLICTING_TRANSITION',
+              `Cannot reopen item ${itemId} in "${item.status}" state; only declined items can be reopened`,
+              409,
+            );
+          }
+        }
+      } else {
+        targetIds = allItems
+          .filter((item) => item.status === 'declined')
+          .map((item) => item.id);
+        if (targetIds.length === 0) {
+          throw new RequestError(
+            'CONFLICTING_TRANSITION',
+            'No declined items available to reopen',
+            409,
+          );
+        }
+      }
+
+      const stmt = this.db.query(
+        `UPDATE request_items
+         SET status = 'pending',
+             decline_reason = NULL,
+             resolved_by = NULL,
+             resolved_at = NULL,
+             updated_at = ?
+         WHERE id = ?`,
+      );
+      for (const itemId of targetIds) {
+        stmt.run(now, itemId);
+      }
+
+      this.db
+        .query('UPDATE requests SET decline_reason = NULL WHERE id = ?')
+        .run(requestId);
+
+      const rollup = recomputeRequestSummary(this.db, requestId, now)!;
+      const dto = this.loadRequestDTOById(requestId, true)!;
+      return { dto, rollup, userId: reqRow.user_id };
+    });
+
+    this.eventBus.emit('request.updated', {
+      requestId,
+      userId: outcome.userId,
+      status: outcome.rollup.status,
+      counts: { ...outcome.rollup.counts },
+    });
+
+    return outcome.dto;
+  }
+
+  async cancelRequest(actor: AuthUser, requestId: number): Promise<RequestDTO> {
+    const existing = this.db
+      .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+      .get(requestId);
+    if (!existing) {
+      throw new RequestError('NOT_FOUND', 'Request not found', 404);
+    }
+
+    const isAdmin = actor.role === 'admin';
+    if (!isAdmin) {
+      if (existing.user_id !== actor.id) {
+        throw new RequestError('FORBIDDEN', 'You can only cancel your own requests', 403);
+      }
+
+      const now = this.now();
+      const outcome = withImmediateTx(this.db, () => {
+        const reqRow = this.db
+          .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+          .get(requestId);
+        if (!reqRow) {
+          throw new RequestError('NOT_FOUND', 'Request not found', 404);
+        }
+        const items = this.db
+          .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE request_id = ?')
+          .all(requestId);
+        const allPending = items.every((item) => item.status === 'pending');
+
+        if (reqRow.status !== 'pending' || !allPending) {
+          throw new RequestError(
+            'CONFLICTING_TRANSITION',
+            'Only pending requests can be cancelled by the requester',
+            409,
+          );
+        }
+
+        this.db
+          .query("UPDATE request_items SET status = 'cancelled', updated_at = ? WHERE request_id = ?")
+          .run(now, requestId);
+
+        const rollup = recomputeRequestSummary(this.db, requestId, now, {
+          forceCancelled: true,
+        })!;
+        const dto = this.loadRequestDTOById(requestId, false)!;
+        return { dto, rollup, userId: reqRow.user_id };
+      });
+
+      this.eventBus.emit('request.updated', {
+        requestId,
+        userId: outcome.userId,
+        status: outcome.rollup.status,
+        counts: { ...outcome.rollup.counts },
+      });
+
+      return outcome.dto;
+    }
+
+    // Admin cancellation: reject already-terminal requests
+    if (existing.status === 'cancelled' || existing.status === 'available') {
+      throw new RequestError(
+        'CONFLICTING_TRANSITION',
+        `Cannot cancel request in "${existing.status}" state`,
+        409,
+      );
+    }
+
+    // Stop all linked active downloads cleanly (cleans .incomplete, never deletes finished /media files)
+    const placeholders = ACTIVE_DOWNLOAD_STATUSES.map(() => '?').join(', ');
+    const activeDownloads = this.db
+      .query<Pick<DownloadRow, 'id'>, [number, number, ...DownloadStatus[]]>(
+        `SELECT DISTINCT d.id
+         FROM downloads d
+         LEFT JOIN request_items ri ON ri.download_id = d.id
+         WHERE (d.request_id = ? OR ri.request_id = ?)
+           AND d.status IN (${placeholders})`,
+      )
+      .all(requestId, requestId, ...ACTIVE_DOWNLOAD_STATUSES);
+
+    for (const dl of activeDownloads) {
+      try {
+        await this.downloadManager.cancelDownload(dl.id, { skipRequestItemUpdate: true });
+      } catch (err) {
+        if (err instanceof DownloadError && err.statusCode === 409) {
+          // Download already transitioned to completed/cancelled concurrently
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const now = this.now();
+    const outcome = withImmediateTx(this.db, () => {
+      const reqRow = this.db
+        .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+        .get(requestId);
+      if (!reqRow) {
+        throw new RequestError('NOT_FOUND', 'Request not found', 404);
+      }
+      if (reqRow.status === 'cancelled' || reqRow.status === 'available') {
+        throw new RequestError(
+          'CONFLICTING_TRANSITION',
+          `Cannot cancel request in "${reqRow.status}" state`,
+          409,
+        );
+      }
+
+      // Preserve already-available items and finished media files; mark non-available items cancelled
+      this.db
+        .query(
+          `UPDATE request_items
+           SET status = 'cancelled', download_id = NULL, updated_at = ?
+           WHERE request_id = ? AND status != 'available'`,
+        )
+        .run(now, requestId);
+
+      const rollup = recomputeRequestSummary(this.db, requestId, now, {
+        forceCancelled: true,
+      })!;
+      const dto = this.loadRequestDTOById(requestId, true)!;
+      return { dto, rollup, userId: reqRow.user_id };
+    });
+
+    this.eventBus.emit('request.updated', {
+      requestId,
+      userId: outcome.userId,
+      status: outcome.rollup.status,
+      counts: { ...outcome.rollup.counts },
+    });
+
+    return outcome.dto;
+  }
+}

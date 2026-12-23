@@ -1,0 +1,1317 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SESSION_COOKIE_NAME } from '../src/auth';
+import { loadConfig } from '../src/config';
+import {
+  openDatabase,
+  type DownloadRow,
+  type EventJobRow,
+  type IdempotencyKeyRow,
+  type RequestRow,
+} from '../src/db';
+import { createAppRuntime, type AppRuntime } from '../src/index';
+import {
+  type AddDownloadTaskInput,
+  type DownloadTaskStatus,
+  type DownloaderAdapter,
+  type GlobalDownloaderOptions,
+} from '../src/services/aria2';
+import { buildDestinationPath } from '../src/services/filesystem';
+import {
+  recomputeRequestSummary,
+  reconcileRequestsOnStartup,
+  type RequestDTO,
+} from '../src/services/requests';
+
+function makeMkvBuffer(size: number): Buffer {
+  const buf = Buffer.alloc(size, 0x22);
+  buf[0] = 0x1a;
+  buf[1] = 0x45;
+  buf[2] = 0xdf;
+  buf[3] = 0xa3;
+  return buf;
+}
+
+function extractCookie(res: Response): string {
+  const header = res.headers.get('set-cookie') ?? '';
+  const match = header.match(new RegExp(`${SESSION_COOKIE_NAME}=([^;]+)`));
+  if (!match?.[1]) throw new Error('Missing cookie');
+  return `${SESSION_COOKIE_NAME}=${match[1]}`;
+}
+
+async function readChunksUntil(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  predicate: (accumulated: string) => boolean,
+  timeoutMs = 2000,
+): Promise<{ text: string; done: boolean }> {
+  const decoder = new TextDecoder();
+  let accumulated = '';
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now());
+    const result = await Promise.race([
+      reader.read(),
+      new Promise<{ timeout: true }>((resolve) =>
+        setTimeout(() => resolve({ timeout: true }), remaining),
+      ),
+    ]);
+
+    if ('timeout' in result) {
+      return { text: accumulated, done: false };
+    }
+    if (result.done) {
+      return { text: accumulated, done: true };
+    }
+    accumulated += decoder.decode(result.value, { stream: true });
+    if (predicate(accumulated)) {
+      return { text: accumulated, done: false };
+    }
+  }
+  return { text: accumulated, done: false };
+}
+
+class MockDownloaderAdapter implements DownloaderAdapter {
+  public tasks = new Map<string, DownloadTaskStatus>();
+  public addedInputs: Array<{ gid: string; input: AddDownloadTaskInput }> = [];
+  public removedGids: string[] = [];
+  public failAddUriOnCall: number | null = null;
+  private callCount = 0;
+  private nextId = 1;
+
+  async addUri(input: AddDownloadTaskInput): Promise<string> {
+    this.callCount += 1;
+    if (this.failAddUriOnCall !== null && this.callCount === this.failAddUriOnCall) {
+      throw new Error('Upstream engine rejected URI https://cdn.secret.invalid/tok-999/ep.mkv');
+    }
+    const gid = `gid-${this.nextId++}`;
+    this.addedInputs.push({ gid, input });
+    this.tasks.set(gid, {
+      gid,
+      status: 'active',
+      totalLength: 4096,
+      completedLength: 1024,
+      downloadSpeed: 512,
+      files: [
+        {
+          path: path.join(input.dir, input.out ?? 'media.mkv'),
+          length: 4096,
+          completedLength: 1024,
+          selected: true,
+        },
+      ],
+    });
+    return gid;
+  }
+
+  async tellStatus(gid: string): Promise<DownloadTaskStatus | null> {
+    return this.tasks.get(gid) ?? null;
+  }
+
+  async pause(gid: string): Promise<void> {
+    const task = this.tasks.get(gid);
+    if (task) task.status = 'paused';
+  }
+
+  async unpause(gid: string): Promise<void> {
+    const task = this.tasks.get(gid);
+    if (task) task.status = 'active';
+  }
+
+  async forceRemove(gid: string): Promise<void> {
+    this.removedGids.push(gid);
+    this.tasks.delete(gid);
+  }
+
+  async ping(): Promise<{ ok: boolean; version?: string; detail?: string }> {
+    return { ok: true, version: '1.37.0-mock' };
+  }
+
+  async changeGlobalOption(_options: GlobalDownloaderOptions): Promise<void> {
+    // no-op
+  }
+}
+
+describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', () => {
+  let tempRoot: string;
+  let moviesRoot: string;
+  let tvRoot: string;
+  const runtimes: AppRuntime[] = [];
+
+  beforeEach(() => {
+    tempRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'bro-watch-req-')));
+    moviesRoot = path.join(tempRoot, 'movies');
+    tvRoot = path.join(tempRoot, 'tv');
+    mkdirSync(moviesRoot, { recursive: true });
+    mkdirSync(tvRoot, { recursive: true });
+  });
+
+  afterEach(() => {
+    while (runtimes.length > 0) {
+      runtimes.pop()?.close();
+    }
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  async function setupRuntime(options?: {
+    jellyfinFetch?: typeof fetch;
+    adapter?: MockDownloaderAdapter;
+  }) {
+    const adapter = options?.adapter ?? new MockDownloaderAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({ MEDIA_ROOTS: `${moviesRoot},${tvRoot}` }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      jellyfinFetch: options?.jellyfinFetch,
+      minMediaBytes: 512,
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app } = runtime;
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookie = extractCookie(setupRes);
+
+    const createAlice = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!', role: 'user' }),
+    });
+    const aliceId = ((await createAlice.json()) as { user: { id: number } }).user.id;
+
+    const createBob = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'bob', password: 'BobPassword123!', role: 'user' }),
+    });
+    const bobId = ((await createBob.json()) as { user: { id: number } }).user.id;
+
+    const aliceLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!' }),
+    });
+    const aliceCookie = extractCookie(aliceLogin);
+
+    const bobLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'bob', password: 'BobPassword123!' }),
+    });
+    const bobCookie = extractCookie(bobLogin);
+
+    return { runtime, adapter, adminCookie, aliceCookie, bobCookie, aliceId, bobId };
+  }
+
+  test('gracefully deduplicates user requests and skips Jellyfin library items without double-counting or 409', async () => {
+    const mockJellyfin = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('AnyProviderIdEquals=imdb.tt0133093')) {
+        return new Response(
+          JSON.stringify({ Items: [{ Id: 'm-1', Type: 'Movie', Name: 'The Matrix' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('AnyProviderIdEquals=imdb.tt0903747')) {
+        return new Response(
+          JSON.stringify({ Items: [{ Id: 's-1', Type: 'Series', Name: 'Test Drama' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('ParentId=s-1')) {
+        return new Response(
+          JSON.stringify({
+            Items: [
+              { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1 },
+              { Id: 'ep-3', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 3 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ Items: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    const { runtime, adminCookie, aliceCookie } = await setupRuntime({
+      jellyfinFetch: mockJellyfin,
+    });
+    const { app, db } = runtime;
+
+    // Enable Jellyfin settings
+    const putSettings = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: 'jf-key-secret-123',
+        libraryRoots: [
+          { id: 'movies', label: 'Movies', containerPath: moviesRoot, jellyfinPath: '/data/movies' },
+          { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/data/tv' },
+        ],
+      }),
+    });
+    expect(putSettings.status).toBe(200);
+
+    // 1) Movie already in Jellyfin -> 200 with request: null, NO 409, NO empty row in DB
+    const movieRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0133093',
+        title: 'The Matrix',
+        year: '1999',
+      }),
+    });
+    expect(movieRes.status).toBe(200);
+    expect(await movieRes.json()).toEqual({
+      request: null,
+      addedCount: 0,
+      skippedDuplicateCount: 0,
+      skippedLibraryCount: 1,
+    });
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests').get()!.c).toBe(0);
+
+    // 2) Admin is NEVER restricted from downloading a title already in Jellyfin via /api/downloads
+    const adminDlRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0133093',
+        title: 'The Matrix',
+        year: '1999',
+        sourceUrl: 'https://cdn.example.invalid/matrix-remux.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'matrix-remux.mkv',
+      }),
+    });
+    expect(adminDlRes.status).toBe(201);
+
+    // 3) Alice first requests S01E02 (pending) and S01E03 (which is also in Jellyfin!)
+    //    E03 is in Jellyfin -> skippedLibraryCount=1, E02 is net-new -> addedCount=1
+    const firstSeries = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Test Drama',
+        year: '2008',
+        episodes: [
+          { season: 1, episode: 2, title: 'Episode 2' },
+          { season: 1, episode: 3, title: 'Episode 3' },
+        ],
+      }),
+    });
+    expect(firstSeries.status).toBe(201);
+    const firstBody = (await firstSeries.json()) as {
+      request: RequestDTO;
+      addedCount: number;
+      skippedDuplicateCount: number;
+      skippedLibraryCount: number;
+    };
+    expect(firstBody.addedCount).toBe(1);
+    expect(firstBody.skippedDuplicateCount).toBe(0);
+    expect(firstBody.skippedLibraryCount).toBe(1);
+    expect(firstBody.request.items.map((i) => i.episode)).toEqual([2]);
+
+    // 4) Alice now submits E01..E05:
+    //    E01 (Jellyfin) -> library
+    //    E02 (Alice's active pending request) -> duplicate
+    //    E03 (Jellyfin) -> library (NOT double-counted in duplicate)
+    //    E04, E05 -> net-new (addedCount=2)
+    const secondSeries = await app.request('/api/requests', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        'Idempotency-Key': 'alice-create-s1-batch',
+      },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Test Drama',
+        year: '2008',
+        episodes: [
+          { season: 1, episode: 1 },
+          { season: 1, episode: 2 },
+          { season: 1, episode: 3 },
+          { season: 1, episode: 4, title: 'Episode 4' },
+          { season: 1, episode: 5, title: 'Episode 5' },
+        ],
+      }),
+    });
+    expect(secondSeries.status).toBe(201);
+    const secondBody = (await secondSeries.json()) as {
+      request: RequestDTO;
+      addedCount: number;
+      skippedDuplicateCount: number;
+      skippedLibraryCount: number;
+    };
+    expect(secondBody.addedCount).toBe(2);
+    expect(secondBody.skippedDuplicateCount).toBe(1);
+    expect(secondBody.skippedLibraryCount).toBe(2);
+    expect(secondBody.request.items.map((i) => i.episode)).toEqual([4, 5]);
+
+    // 5) Replaying POST /api/requests with the same Idempotency-Key returns cached 201 without creating another request
+    const replay = await app.request('/api/requests', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        'Idempotency-Key': 'alice-create-s1-batch',
+      },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Test Drama',
+        year: '2008',
+        episodes: [
+          { season: 1, episode: 1 },
+          { season: 1, episode: 2 },
+          { season: 1, episode: 3 },
+          { season: 1, episode: 4, title: 'Episode 4' },
+          { season: 1, episode: 5, title: 'Episode 5' },
+        ],
+      }),
+    });
+    expect(replay.status).toBe(201);
+    const replayBody = (await replay.json()) as { request: RequestDTO; addedCount: number };
+    expect(replayBody.request.id).toBe(secondBody.request.id);
+    expect(replayBody.addedCount).toBe(2);
+
+    // 6) Reusing the same Idempotency-Key with a DIFFERENT payload returns 409
+    const conflictKey = await app.request('/api/requests', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: aliceCookie,
+        'Idempotency-Key': 'alice-create-s1-batch',
+      },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Different Title',
+        episodes: [{ season: 1, episode: 6 }],
+      }),
+    });
+    expect(conflictKey.status).toBe(409);
+  });
+
+  test('atomically fulfills E01-E04 Download + E05 Decline in one pass, then reopens E05 and fulfills externally to available (mixed)', async () => {
+    const emptyJellyfinFetch = (async () =>
+      new Response(JSON.stringify({ Items: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as unknown as typeof fetch;
+
+    const { runtime, adapter, adminCookie, aliceCookie } = await setupRuntime({
+      jellyfinFetch: emptyJellyfinFetch,
+    });
+    const { app, db, downloadManager } = runtime;
+
+    // Enable Jellyfin so external fulfillment can enqueue coalesced refresh in-tx
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: 'jf-secret-token',
+        libraryRoots: [
+          { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/mnt/tv' },
+        ],
+      }),
+    });
+
+    const createRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt1475582',
+        title: 'Detective Show',
+        year: '2010',
+        episodes: [1, 2, 3, 4, 5].map((ep) => ({
+          season: 1,
+          episode: ep,
+          title: `Case ${ep}`,
+        })),
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = ((await createRes.json()) as { request: RequestDTO }).request;
+    expect(created.status).toBe('pending');
+    expect(created.version).toBe(1);
+    expect(created.counts).toEqual({
+      total: 5,
+      available: 0,
+      downloading: 0,
+      pending: 5,
+      failed: 0,
+      declined: 0,
+      cancelled: 0,
+    });
+
+    const items = created.items;
+    expect(items.length).toBe(5);
+
+    // Single atomic pass: E01-E04 Download + E05 Decline
+    const fulfillPayload = {
+      expectedVersion: 1,
+      dispositions: [
+        ...items.slice(0, 4).map((item, idx) => ({
+          requestItemId: item.id,
+          action: 'download' as const,
+          stream: {
+            url: `https://cdn.example.invalid/token-secret-xyz/show-s01e0${idx + 1}.mkv`,
+            sourceName: `Show.S01E0${idx + 1}.1080p.mkv`,
+            expectedBytes: 4096,
+          },
+          destination: {
+            dir: tvRoot,
+            useJellyfinNaming: true,
+            collisionPolicy: 'error' as const,
+          },
+        })),
+        {
+          requestItemId: items[4]!.id,
+          action: 'decline' as const,
+          reason: 'Episode not released yet',
+        },
+      ],
+    };
+
+    const fulfillRes = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'fulfill-pass-1',
+      },
+      body: JSON.stringify(fulfillPayload),
+    });
+    expect(fulfillRes.status).toBe(200);
+    const fulfillBody = (await fulfillRes.json()) as {
+      request: RequestDTO;
+      queuedDownloads: Array<{ id: number; stagingDir: string; aria2Gid: string | null }>;
+    };
+    expect(fulfillBody.queuedDownloads.length).toBe(4);
+    expect(adapter.addedInputs.length).toBe(4);
+    expect(fulfillBody.request.status).toBe('downloading');
+    expect(fulfillBody.request.version).toBe(2);
+    expect(fulfillBody.request.counts).toEqual({
+      total: 5,
+      available: 0,
+      downloading: 4,
+      pending: 0,
+      failed: 0,
+      declined: 1,
+      cancelled: 0,
+    });
+    expect(fulfillBody.request.items[4]!.status).toBe('declined');
+    expect(fulfillBody.request.items[4]!.declineReason).toBe('Episode not released yet');
+
+    // Replay same Idempotency-Key -> returns 200 without creating duplicate downloads!
+    const replayFulfill = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'fulfill-pass-1',
+      },
+      body: JSON.stringify(fulfillPayload),
+    });
+    expect(replayFulfill.status).toBe(200);
+    expect(adapter.addedInputs.length).toBe(4);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM downloads').get()!.c).toBe(4);
+
+    // Reusing same Idempotency-Key with modified payload -> 409
+    const badKeyReuse = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'fulfill-pass-1',
+      },
+      body: JSON.stringify({
+        expectedVersion: 2,
+        dispositions: [
+          {
+            requestItemId: items[4]!.id,
+            action: 'external',
+            note: 'Changed payload',
+          },
+        ],
+      }),
+    });
+    expect(badKeyReuse.status).toBe(409);
+
+    // Conflicting transition: cannot decline an actively queued/downloading item -> 409
+    const conflictDecline = await app.request(`/api/requests/${created.id}/decline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        requestItemIds: [items[0]!.id],
+        reason: 'Try declining active download',
+      }),
+    });
+    expect(conflictDecline.status).toBe(409);
+
+    // Poll once while active so progress is synced to DB and verify aggregate progress %
+    await downloadManager.pollOnce();
+    const inProgressRes = await app.request(`/api/requests/${created.id}`, {
+      headers: { Cookie: aliceCookie },
+    });
+    const inProgressReq = ((await inProgressRes.json()) as { request: RequestDTO }).request;
+    expect(inProgressReq.status).toBe('downloading');
+    expect(inProgressReq.progress).toBe(25); // 4 active items at 1024/4096 = 25%, 1 declined excluded
+
+    // Complete E01-E04 downloads via DownloadManager
+    for (const dl of fulfillBody.queuedDownloads) {
+      const fullDl = downloadManager.getDownload(dl.id)!;
+      mkdirSync(fullDl.stagingDir, { recursive: true });
+      writeFileSync(
+        path.join(fullDl.stagingDir, path.basename(fullDl.destinationPath)),
+        makeMkvBuffer(4096),
+      );
+      adapter.tasks.get(fullDl.aria2Gid!)!.status = 'complete';
+    }
+    await downloadManager.pollOnce();
+
+    // Concurrent completion vs. decline: cannot decline already-available E01 -> 409
+    const declineCompleted = await app.request(`/api/requests/${created.id}/decline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        requestItemIds: [items[0]!.id],
+        reason: 'Too late, already completed',
+      }),
+    });
+    expect(declineCompleted.status).toBe(409);
+
+    // Parent request rolls up cleanly to `partial` (4 available + 1 declined)
+    const afterCompleteRes = await app.request(`/api/requests/${created.id}`, {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(afterCompleteRes.status).toBe(200);
+    const afterComplete = ((await afterCompleteRes.json()) as { request: RequestDTO }).request;
+    expect(afterComplete.status).toBe('partial');
+    expect(afterComplete.fulfillmentMode).toBe('download');
+    expect(afterComplete.counts).toEqual({
+      total: 5,
+      available: 4,
+      downloading: 0,
+      pending: 0,
+      failed: 0,
+      declined: 1,
+      cancelled: 0,
+    });
+
+    // Clear prior download-triggered Jellyfin jobs so we specifically verify external fulfillment's in-tx job
+    db.query('DELETE FROM event_jobs').run();
+
+    // Stale expectedVersion on reopen -> 409 VERSION_CONFLICT
+    const staleReopen = await app.request(`/api/requests/${created.id}/reopen`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        requestItemIds: [items[4]!.id],
+      }),
+    });
+    expect(staleReopen.status).toBe(409);
+    expect(((await staleReopen.json()) as { code: string }).code).toBe('VERSION_CONFLICT');
+
+    // Reopen E05 -> transitions back to pending and clears decline_reason
+    const reopenRes = await app.request(`/api/requests/${created.id}/reopen`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: afterComplete.version,
+        requestItemIds: [items[4]!.id],
+      }),
+    });
+    expect(reopenRes.status).toBe(200);
+    const reopened = ((await reopenRes.json()) as { request: RequestDTO }).request;
+    expect(reopened.status).toBe('partial');
+    expect(reopened.version).toBe(afterComplete.version + 1);
+    expect(reopened.items[4]!.status).toBe('pending');
+    expect(reopened.items[4]!.declineReason).toBeNull();
+
+    // Externally fulfill E05 with note + triggerJellyfinRefresh: true -> upgrades cleanly to available (mixed)
+    const extRes = await app.request(`/api/requests/${created.id}/fulfill-external`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'ext-e05-key',
+      },
+      body: JSON.stringify({
+        expectedVersion: reopened.version,
+        requestItemIds: [items[4]!.id],
+        note: 'Added from Blu-ray backup',
+        triggerJellyfinRefresh: true,
+      }),
+    });
+    expect(extRes.status).toBe(200);
+    const extReq = ((await extRes.json()) as { request: RequestDTO }).request;
+
+    // Replay same fulfill-external Idempotency-Key returns 200 idempotently
+    const extReplay = await app.request(`/api/requests/${created.id}/fulfill-external`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'ext-e05-key',
+      },
+      body: JSON.stringify({
+        expectedVersion: reopened.version,
+        requestItemIds: [items[4]!.id],
+        note: 'Added from Blu-ray backup',
+        triggerJellyfinRefresh: true,
+      }),
+    });
+    expect(extReplay.status).toBe(200);
+    expect(extReq.status).toBe('available');
+    expect(extReq.fulfillmentMode).toBe('mixed');
+    expect(extReq.progress).toBe(100);
+    expect(extReq.counts).toEqual({
+      total: 5,
+      available: 5,
+      downloading: 0,
+      pending: 0,
+      failed: 0,
+      declined: 0,
+      cancelled: 0,
+    });
+    expect(extReq.items[4]!.fulfillmentMethod).toBe('external');
+    expect(extReq.items[4]!.fulfillmentNote).toBe('Added from Blu-ray backup');
+    expect(extReq.items[4]!.resolvedBy).toBeNumber();
+    expect(extReq.items[4]!.resolvedAt).toBeNumber();
+
+    // Verify exactly ONE coalesced jellyfin.refresh outbox job was inserted in-tx (not duplicated by listener)
+    const jobs = db
+      .query<EventJobRow, []>("SELECT * FROM event_jobs WHERE event_type = 'jellyfin.refresh'")
+      .all();
+    expect(jobs.length).toBe(1);
+  });
+
+  test('rolls back ENTIRE atomic fulfill transaction on mid-batch destination collision leaving zero orphan downloads', async () => {
+    const { runtime, adapter, adminCookie, aliceCookie } = await setupRuntime();
+    const { app, db } = runtime;
+
+    const createRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt2356777',
+        title: 'Rollback Show',
+        year: '2014',
+        episodes: [1, 2, 3].map((ep) => ({ season: 1, episode: ep })),
+      }),
+    });
+    const created = ((await createRes.json()) as { request: RequestDTO }).request;
+
+    // Pre-create a file colliding with Episode 2's destination path
+    const collidingDest = buildDestinationPath({
+      baseDir: tvRoot,
+      mediaRoots: [moviesRoot, tvRoot],
+      mediaType: 'series',
+      title: 'Rollback Show',
+      year: '2014',
+      season: 1,
+      episode: 2,
+      originalFilename: 'ep2.mkv',
+      useJellyfinNaming: true,
+    });
+    mkdirSync(path.dirname(collidingDest.fullPath), { recursive: true });
+    writeFileSync(collidingDest.fullPath, makeMkvBuffer(1024));
+
+    const fulfillRes = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: adminCookie,
+        'Idempotency-Key': 'rollback-collision-key',
+      },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        dispositions: [
+          {
+            requestItemId: created.items[0]!.id,
+            action: 'download',
+            stream: { url: 'https://cdn.example.invalid/ep1.mkv', originalFilename: 'ep1.mkv' },
+            destination: { dir: tvRoot, useJellyfinNaming: true, collisionPolicy: 'error' },
+          },
+          {
+            requestItemId: created.items[1]!.id,
+            action: 'download',
+            stream: { url: 'https://cdn.example.invalid/ep2.mkv', originalFilename: 'ep2.mkv' },
+            destination: { dir: tvRoot, useJellyfinNaming: true, collisionPolicy: 'error' },
+          },
+          {
+            requestItemId: created.items[2]!.id,
+            action: 'decline',
+            reason: 'Skip ep3',
+          },
+        ],
+      }),
+    });
+    expect(fulfillRes.status).toBe(409);
+    expect(((await fulfillRes.json()) as { code: string }).code).toBe('DESTINATION_EXISTS');
+
+    // Verify ZERO orphan downloads, ZERO aria2 dispatches, ZERO committed idempotency keys, ALL items still pending!
+    expect(db.query<DownloadRow, []>('SELECT * FROM downloads').all().length).toBe(0);
+    expect(adapter.addedInputs.length).toBe(0);
+    expect(db.query<IdempotencyKeyRow, []>('SELECT * FROM idempotency_keys').all().length).toBe(0);
+
+    const checkRes = await app.request(`/api/requests/${created.id}`, {
+      headers: { Cookie: adminCookie },
+    });
+    const checkReq = ((await checkRes.json()) as { request: RequestDTO }).request;
+    expect(checkReq.status).toBe('pending');
+    expect(checkReq.version).toBe(1);
+    expect(checkReq.items.every((i) => i.status === 'pending')).toBe(true);
+  });
+
+  test('produces all-failed parent status and repairs drifted parent rows on startup reconcile', async () => {
+    const { runtime, adapter, adminCookie, aliceCookie } = await setupRuntime();
+    const { app, db, downloadManager } = runtime;
+
+    const createRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt3032476',
+        title: 'Failure Test Show',
+        year: '2015',
+        episodes: [
+          { season: 1, episode: 1 },
+          { season: 1, episode: 2 },
+        ],
+      }),
+    });
+    const created = ((await createRes.json()) as { request: RequestDTO }).request;
+
+    const fulfillRes = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        dispositions: [
+          {
+            requestItemId: created.items[0]!.id,
+            action: 'download',
+            stream: { url: 'https://cdn.example.invalid/bad1.mkv', originalFilename: 'bad1.mkv' },
+            destination: { dir: tvRoot, useJellyfinNaming: true },
+          },
+          {
+            requestItemId: created.items[1]!.id,
+            action: 'decline',
+            reason: 'Unavailable',
+          },
+        ],
+      }),
+    });
+    expect(fulfillRes.status).toBe(200);
+    const { queuedDownloads } = (await fulfillRes.json()) as {
+      queuedDownloads: Array<{ id: number }>;
+    };
+
+    // Fail the only non-declined download via HTML error payload validation failure
+    const dl = downloadManager.getDownload(queuedDownloads[0]!.id)!;
+    mkdirSync(dl.stagingDir, { recursive: true });
+    writeFileSync(
+      path.join(dl.stagingDir, path.basename(dl.destinationPath)),
+      `<!DOCTYPE html><html><body>Error${' '.repeat(1024)}</body></html>`,
+    );
+    adapter.tasks.get(dl.aria2Gid!)!.status = 'complete';
+    await downloadManager.pollOnce();
+
+    // Parent must roll up to `failed` (all non-cancelled/non-declined items failed, 0 available/pending/downloading)
+    const afterFail = (
+      (await (await app.request(`/api/requests/${created.id}`, { headers: { Cookie: aliceCookie } })).json()) as {
+        request: RequestDTO;
+      }
+    ).request;
+    expect(afterFail.status).toBe('failed');
+    expect(afterFail.counts.failed).toBe(1);
+    expect(afterFail.counts.declined).toBe(1);
+
+    // Manually corrupt parent row in SQLite to simulate drift
+    db.query("UPDATE requests SET status = 'pending', fulfillment_mode = 'mixed' WHERE id = ?").run(
+      created.id,
+    );
+
+    const repairSummary = reconcileRequestsOnStartup(db);
+    expect(repairSummary.repaired).toBe(1);
+    expect(repairSummary.repairedIds).toEqual([created.id]);
+
+    const repairedRow = db
+      .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+      .get(created.id)!;
+    expect(repairedRow.status).toBe('failed');
+    expect(repairedRow.fulfillment_mode).toBeNull();
+
+    // Also verify createAppRuntime runs startup integrity repair automatically on boot
+    db.query("UPDATE requests SET status = 'available' WHERE id = ?").run(created.id);
+    const rebooted = createAppRuntime({
+      db,
+      config: loadConfig({ MEDIA_ROOTS: `${moviesRoot},${tvRoot}` }),
+    });
+    runtimes.push(rebooted);
+    const afterBootRow = db
+      .query<RequestRow, [number]>('SELECT * FROM requests WHERE id = ?')
+      .get(created.id)!;
+    expect(afterBootRow.status).toBe('failed');
+  });
+
+  test('supports user pending cancel vs admin active cancel preserving finished media files', async () => {
+    const { runtime, adapter, adminCookie, aliceCookie, bobCookie } = await setupRuntime();
+    const { app, db, downloadManager } = runtime;
+
+    // 1) Alice creates a pending movie request; Bob gets 403 trying to cancel; Alice cancels cleanly
+    const movieReq = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt0816692',
+            title: 'Interstellar',
+            year: '2014',
+          }),
+        })
+      ).json()) as { request: RequestDTO }
+    ).request;
+
+    const bobCancel = await app.request(`/api/requests/${movieReq.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: bobCookie },
+    });
+    expect(bobCancel.status).toBe(403);
+
+    const aliceCancel = await app.request(`/api/requests/${movieReq.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: aliceCookie },
+    });
+    expect(aliceCancel.status).toBe(200);
+    const cancelledMovie = ((await aliceCancel.json()) as { request: RequestDTO }).request;
+    expect(cancelledMovie.status).toBe('cancelled');
+    expect(cancelledMovie.items[0]!.status).toBe('cancelled');
+
+    // Cannot fulfill a cancelled request -> 409
+    const fulfillCancelled = await app.request(`/api/requests/${movieReq.id}/fulfill-external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ note: 'Too late' }),
+    });
+    expect(fulfillCancelled.status).toBe(409);
+
+    // 2) Series request with E01 completed (file in media root), E02 actively downloading, E03 pending
+    const seriesReq = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({
+            mediaType: 'series',
+            imdbId: 'tt0944947',
+            title: 'Fantasy Series',
+            year: '2011',
+            episodes: [1, 2, 3].map((ep) => ({ season: 1, episode: ep })),
+          }),
+        })
+      ).json()) as { request: RequestDTO }
+    ).request;
+
+    const fulfillRes = await app.request(`/api/requests/${seriesReq.id}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        dispositions: [
+          {
+            requestItemId: seriesReq.items[0]!.id,
+            action: 'download',
+            stream: { url: 'https://cdn.example.invalid/f1.mkv', originalFilename: 'f1.mkv' },
+            destination: { dir: tvRoot, useJellyfinNaming: true },
+          },
+          {
+            requestItemId: seriesReq.items[1]!.id,
+            action: 'download',
+            stream: { url: 'https://cdn.example.invalid/f2.mkv', originalFilename: 'f2.mkv' },
+            destination: { dir: tvRoot, useJellyfinNaming: true },
+          },
+          {
+            requestItemId: seriesReq.items[2]!.id,
+            action: 'pending',
+          },
+        ],
+      }),
+    });
+    const { queuedDownloads } = (await fulfillRes.json()) as {
+      queuedDownloads: Array<{ id: number }>;
+    };
+
+    // Complete E01 so a real finished file exists in tvRoot; keep E02 actively downloading
+    const dl1 = downloadManager.getDownload(queuedDownloads[0]!.id)!;
+    const dl2 = downloadManager.getDownload(queuedDownloads[1]!.id)!;
+    mkdirSync(dl1.stagingDir, { recursive: true });
+    writeFileSync(path.join(dl1.stagingDir, path.basename(dl1.destinationPath)), makeMkvBuffer(4096));
+    adapter.tasks.get(dl1.aria2Gid!)!.status = 'complete';
+    await downloadManager.pollOnce();
+
+    expect(existsSync(dl1.destinationPath)).toBe(true);
+    expect(existsSync(dl2.stagingDir)).toBe(true);
+
+    // Normal user CANNOT cancel a downloading request -> 409
+    const userCancelActive = await app.request(`/api/requests/${seriesReq.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: aliceCookie },
+    });
+    expect(userCancelActive.status).toBe(409);
+
+    // Admin cancels the active request
+    const adminCancelActive = await app.request(`/api/requests/${seriesReq.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminCancelActive.status).toBe(200);
+    const cancelledSeries = ((await adminCancelActive.json()) as { request: RequestDTO }).request;
+    expect(cancelledSeries.status).toBe('cancelled');
+    expect(cancelledSeries.items[0]!.status).toBe('available');
+    expect(cancelledSeries.items[1]!.status).toBe('cancelled');
+    expect(cancelledSeries.items[2]!.status).toBe('cancelled');
+
+    // Verify aria2 forceRemove was called for E02, E02 staging cleaned, and E01 finished file PRESERVED!
+    expect(adapter.removedGids).toContain(dl2.aria2Gid!);
+    expect(existsSync(dl2.stagingDir)).toBe(false);
+    expect(existsSync(dl1.destinationPath)).toBe(true);
+    expect(downloadManager.getDownload(dl2.id)!.status).toBe('cancelled');
+
+    // Startup reconcile keeps cancelled status intact (does not flip back to available)
+    const reconcile = reconcileRequestsOnStartup(db);
+    expect(reconcile.repaired).toBe(0);
+    expect(recomputeRequestSummary(db, seriesReq.id, Date.now(), { onlyIfChanged: true })!.status).toBe(
+      'cancelled',
+    );
+  });
+
+  test('enforces strict RBAC, cross-user overlap indicators for admins, and zero secret/path leakage in user DTOs & SSE', async () => {
+    const { runtime, adminCookie, aliceCookie, bobCookie } = await setupRuntime();
+    const { app } = runtime;
+
+    // Alice requests S01E01-E02; Bob requests S01E02-E03
+    const aliceReq = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({
+            mediaType: 'series',
+            imdbId: 'tt11198330',
+            title: 'Overlap Drama',
+            year: '2022',
+            episodes: [
+              { season: 1, episode: 1 },
+              { season: 1, episode: 2 },
+            ],
+          }),
+        })
+      ).json()) as { request: RequestDTO }
+    ).request;
+
+    const bobReq = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+          body: JSON.stringify({
+            mediaType: 'series',
+            imdbId: 'tt11198330',
+            title: 'Overlap Drama',
+            year: '2022',
+            episodes: [
+              { season: 1, episode: 2 },
+              { season: 1, episode: 3 },
+            ],
+          }),
+        })
+      ).json()) as { request: RequestDTO }
+    ).request;
+
+    // Normal user RBAC checks: cannot read Bob's request or call admin endpoints
+    expect(
+      (await app.request(`/api/requests/${bobReq.id}`, { headers: { Cookie: aliceCookie } })).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${aliceReq.id}/fulfill`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ dispositions: [] }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${aliceReq.id}/fulfill-external`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${aliceReq.id}/decline`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ reason: 'nope' }),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${aliceReq.id}/reopen`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(403);
+
+    // Admin list shows both requests with usernames and cross-user overlap indicators
+    const adminListRes = await app.request('/api/requests?status=pending', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminListRes.status).toBe(200);
+    const adminList = ((await adminListRes.json()) as { requests: RequestDTO[] }).requests;
+    expect(adminList.length).toBe(2);
+    const adminAlice = adminList.find((r) => r.id === aliceReq.id)!;
+    expect(adminAlice.username).toBe('alice');
+    expect(adminAlice.hasOverlap).toBe(true);
+    expect(adminAlice.overlappingRequests).toEqual([
+      {
+        requestId: bobReq.id,
+        userId: bobReq.userId,
+        username: 'bob',
+        status: 'pending',
+        overlappingItems: [{ season: 1, episode: 2 }],
+      },
+    ]);
+
+    // Open Alice's SSE stream (/api/requests/events) before admin fulfills Alice's request
+    const sseRes = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(sseRes.status).toBe(200);
+    const reader = sseRes.body!.getReader();
+    await readChunksUntil(reader, (s) => s.includes(': connected\n\n'));
+
+    // Admin fulfills Alice's E01 with a secret stream URL & server path, and declines E02
+    const secretToken = 'SUPER-SECRET-STREAM-TOKEN-98765';
+    const fulfillRes = await app.request(`/api/requests/${aliceReq.id}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        dispositions: [
+          {
+            requestItemId: aliceReq.items[0]!.id,
+            action: 'download',
+            stream: {
+              url: `https://upstream.example.invalid/${secretToken}/ep1.mkv`,
+              headers: { Authorization: `Bearer ${secretToken}` },
+              originalFilename: 'ep1.mkv',
+            },
+            destination: { dir: tvRoot, useJellyfinNaming: true },
+          },
+          {
+            requestItemId: aliceReq.items[1]!.id,
+            action: 'decline',
+            reason: 'Missing source',
+          },
+        ],
+      }),
+    });
+    expect(fulfillRes.status).toBe(200);
+
+    // Also decline Bob's request (Alice must NOT receive Bob's SSE event!)
+    await app.request(`/api/requests/${bobReq.id}/decline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ reason: 'Bob-only decline' }),
+    });
+
+    // Verify Alice's SSE stream received her sanitized events with ZERO URLs, tokens, paths, or Bob's data
+    const sseOut = await readChunksUntil(
+      reader,
+      (s) => s.includes('event: request.fulfilled') && s.includes('event: request.updated'),
+    );
+    await reader.cancel();
+
+    expect(sseOut.text).toContain('event: request.fulfilled');
+    expect(sseOut.text).toContain('event: request.declined');
+    expect(sseOut.text).toContain('event: request.updated');
+    expect(sseOut.text).not.toContain(secretToken);
+    expect(sseOut.text).not.toContain('upstream.example.invalid');
+    expect(sseOut.text).not.toContain(tvRoot);
+    expect(sseOut.text).not.toContain('Bob-only decline');
+
+    // Verify Alice's GET /api/requests and GET /api/requests/:id contain ONLY her request and ZERO secrets/paths/downloadIds
+    const aliceListRes = await app.request('/api/requests', {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(aliceListRes.status).toBe(200);
+    const aliceListText = await aliceListRes.text();
+    const aliceList = (JSON.parse(aliceListText) as { requests: RequestDTO[] }).requests;
+    expect(aliceList.length).toBe(1);
+    expect(aliceList[0]!.id).toBe(aliceReq.id);
+    expect(aliceList[0]!.hasOverlap).toBeUndefined();
+    expect(aliceList[0]!.overlappingRequests).toBeUndefined();
+    expect(aliceList[0]!.items[0]!.downloadId).toBeUndefined();
+    expect(aliceListText).not.toContain(secretToken);
+    expect(aliceListText).not.toContain('upstream.example.invalid');
+    expect(aliceListText).not.toContain(tvRoot);
+    expect(aliceListText).not.toContain('.incomplete');
+    expect(aliceListText).not.toContain('gid-');
+  });
+
+  test('handles post-commit download dispatch failure gracefully by marking item failed and recomputing parent rollup', async () => {
+    const adapter = new MockDownloaderAdapter();
+    adapter.failAddUriOnCall = 1;
+
+    const { runtime, adminCookie, aliceCookie } = await setupRuntime({ adapter });
+    const { app } = runtime;
+
+    const created = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt0111161',
+            title: 'Dispatch Fail Movie',
+            year: '1994',
+          }),
+        })
+      ).json()) as { request: RequestDTO }
+    ).request;
+
+    const fulfillRes = await app.request(`/api/requests/${created.id}/fulfill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        dispositions: [
+          {
+            requestItemId: created.items[0]!.id,
+            action: 'download',
+            stream: {
+              url: 'https://cdn.secret.invalid/tok-999/ep.mkv',
+              originalFilename: 'movie.mkv',
+            },
+            destination: { dir: moviesRoot, useJellyfinNaming: true },
+          },
+        ],
+      }),
+    });
+
+    expect(fulfillRes.status).toBe(200);
+    const body = (await fulfillRes.json()) as {
+      request: RequestDTO;
+      queuedDownloads: Array<{ status: string; errorMessage: string | null }>;
+    };
+    expect(body.request.status).toBe('failed');
+    expect(body.request.items[0]!.status).toBe('failed');
+    expect(body.queuedDownloads[0]!.status).toBe('failed');
+    expect(body.queuedDownloads[0]!.errorMessage).not.toContain('tok-999');
+  });
+
+  test('openDatabase + pure rollup priority order handles all 7 statuses cleanly', () => {
+    const db = openDatabase(':memory:');
+    try {
+      const now = Date.now();
+      db.query(
+        'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      ).run('u1', 'hash', 'user', now, now);
+      db.query(
+        `INSERT INTO requests (user_id, media_type, imdb_id, title, status, created_at, updated_at)
+         VALUES (1, 'series', 'tt1000001', 'Priority Test', 'pending', ?, ?)`,
+      ).run(now, now);
+
+      const insertItem = (ep: number, status: string, method: string | null = null) => {
+        db.query(
+          `INSERT INTO request_items (request_id, season_key, episode_key, status, fulfillment_method, created_at, updated_at)
+           VALUES (1, 1, ?, ?, ?, ?, ?)`,
+        ).run(ep, status, method, now, now);
+      };
+
+      // 1) All pending -> pending
+      insertItem(1, 'pending');
+      insertItem(2, 'pending');
+      expect(recomputeRequestSummary(db, 1, now)!.status).toBe('pending');
+
+      // 2) 1 queued + 1 declined -> downloading (downloading takes priority over declined/partial)
+      db.query("UPDATE request_items SET status = 'queued' WHERE episode_key = 1").run();
+      db.query("UPDATE request_items SET status = 'declined' WHERE episode_key = 2").run();
+      expect(recomputeRequestSummary(db, 1, now)!.status).toBe('downloading');
+
+      // 3) 1 available (download) + 1 available (external) -> available + mixed
+      db.query(
+        "UPDATE request_items SET status = 'available', fulfillment_method = 'download' WHERE episode_key = 1",
+      ).run();
+      db.query(
+        "UPDATE request_items SET status = 'available', fulfillment_method = 'external' WHERE episode_key = 2",
+      ).run();
+      const mixed = recomputeRequestSummary(db, 1, now)!;
+      expect(mixed.status).toBe('available');
+      expect(mixed.fulfillmentMode).toBe('mixed');
+
+      // 4) All declined -> declined
+      db.query("UPDATE request_items SET status = 'declined', fulfillment_method = NULL").run();
+      expect(recomputeRequestSummary(db, 1, now)!.status).toBe('declined');
+
+      // 5) 1 failed + 1 declined -> failed
+      db.query("UPDATE request_items SET status = 'failed' WHERE episode_key = 1").run();
+      expect(recomputeRequestSummary(db, 1, now)!.status).toBe('failed');
+
+      // 6) 1 available + 1 pending -> partial
+      db.query(
+        "UPDATE request_items SET status = 'available', fulfillment_method = 'external' WHERE episode_key = 1",
+      ).run();
+      db.query("UPDATE request_items SET status = 'pending' WHERE episode_key = 2").run();
+      const partial = recomputeRequestSummary(db, 1, now)!;
+      expect(partial.status).toBe('partial');
+      expect(partial.fulfillmentMode).toBe('external');
+
+      // 7) All cancelled -> cancelled
+      db.query("UPDATE request_items SET status = 'cancelled', fulfillment_method = NULL").run();
+      expect(recomputeRequestSummary(db, 1, now)!.status).toBe('cancelled');
+    } finally {
+      db.close();
+    }
+  });
+});
