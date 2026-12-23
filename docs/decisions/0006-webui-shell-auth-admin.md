@@ -28,7 +28,7 @@ Implement the Angular 22 + Spartan UI + Tailwind CSS v4 WebUI foundation in `web
 4. **Auth, Admin Users & Write-Only Admin Settings Views (`web/src/app/features/`):**
    - `features/auth/setup.component.ts` (`/setup`) & `features/auth/login.component.ts` (`/login`): First-run Admin account wizard (username pattern + password >= 8 chars + confirmation) and Sign-In view with generic auth errors and `429` rate-limit countdown/retry feedback.
    - `features/users/users.component.ts` (`/users`): Responsive Spartan table/list of local accounts with role badges, Create User dialog, Edit User (role change / password reset >= 8 chars) dialog with explicit notice that active sessions are immediately revoked, and Delete User confirmation dialog disabling deletion of self or the sole remaining admin.
-   - `features/settings/settings.component.ts` (`/settings`): Tabbed Spartan settings screen enforcing **write-only secrets** via a pure payload builder (`buildSettingsUpdatePayload`):
+   - `features/settings/settings.component.ts` (`/settings`): Tabbed Spartan settings screen enforcing **write-only secrets** via pure payload builders (`buildStreamAddonUpdatePayload`, `buildStorageUpdatePayload`, `buildJellyfinUpdatePayload`, `buildDownloaderUpdatePayload` in `core/settings-payload.ts`):
      - Never renders stored manifest URLs or Jellyfin API keys; shows configured status hints (`Configured: <hostHint>` / `Not configured`, `Configured` / `Not set`).
      - Blank secret fields are omitted from `PUT /api/settings` so stored secrets remain untouched; explicit clear checkboxes send `clearAIOStreamsUrl` / `clearJellyfinApiKey` mutually exclusively with replacement inputs.
      - **Stream Addon (Manifest):** Status badge, write-only URL input, default `Cached only` toggle, and **Test Manifest** (`POST /api/settings/test-aiostreams`) testing unsaved input or stored secret without persisting.
@@ -54,7 +54,7 @@ Implement the Angular 22 + Spartan UI + Tailwind CSS v4 WebUI foundation in `web
 
 - `web/src/app/app.config.ts` registers `provideRouter(routes)` and `provideHttpClient(withFetch())`.
 - `web/src/app/app.ts` becomes a lightweight root host (`<router-outlet />` + toast overlay) delegating authenticated layout to `ShellComponent`.
-- Frontend unit tests cover route guards (`setupGuard`, `noSetupGuard`, `authGuard`, `guestGuard`, `adminGuard`), `AuthService` bootstrap/setup/login/logout flows, and `buildSettingsUpdatePayload` write-only secret semantics.
+- Frontend unit tests cover route guards (`setupGuard`, `noSetupGuard`, `authGuard`, `guestGuard`, `adminGuard`), `AuthService` bootstrap/setup/login/logout flows, `ThemeService`, `extractApiError`, and the pure write-only settings payload helpers (`settings-payload.ts`).
 
 ## References
 

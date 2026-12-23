@@ -170,7 +170,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                 </p>
               } @else {
                 <p class="text-xs text-muted-foreground">
-                  Enter an HTTP(S) Stremio-compatible stream addon manifest URL.
+                  Enter an HTTP(S) stream addon manifest URL.
                 </p>
               }
             </div>
