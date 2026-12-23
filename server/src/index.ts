@@ -1,7 +1,22 @@
+import type { Database } from 'bun:sqlite';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
+import {
+  AuthRateLimiter,
+  cleanupExpiredSessions,
+  createCsrfGuard,
+  seedAdminFromConfigSync,
+} from './auth';
 import { loadConfig, type AppConfig } from './config';
+import { checkDatabaseHealth, openDatabase } from './db';
+import { DomainEventBus } from './events/bus';
+import { OutboxWorker } from './events/outbox';
+import { createAuthRouter } from './routes/auth';
+import { createOutboxRouter } from './routes/outbox';
+import { createSettingsRouter, getKnownSecrets } from './routes/settings';
+import { createUsersRouter } from './routes/users';
+import { redactSecrets } from './security/redact';
 
 export interface ReadinessCheckResult {
   ok: boolean;
@@ -10,9 +25,29 @@ export interface ReadinessCheckResult {
 
 export type ReadinessCheck = () => ReadinessCheckResult | Promise<ReadinessCheckResult>;
 
+export interface AppRuntimeContext {
+  config: AppConfig;
+  db: Database;
+  eventBus: DomainEventBus;
+  outboxWorker: OutboxWorker;
+  rateLimiter: AuthRateLimiter;
+}
+
+export interface AppRuntime extends AppRuntimeContext {
+  app: Hono;
+  close: () => void;
+}
+
 export interface CreateAppOptions {
   config?: AppConfig;
-  registerRoutes?: (app: Hono, config: AppConfig) => void;
+  db?: Database;
+  dbPath?: string;
+  eventBus?: DomainEventBus;
+  outboxWorker?: OutboxWorker;
+  rateLimiter?: AuthRateLimiter;
+  startBackgroundWorkers?: boolean;
+  sessionCleanupIntervalMs?: number;
+  registerRoutes?: (app: Hono, config: AppConfig, context?: AppRuntimeContext) => void;
   readinessChecks?: Record<string, ReadinessCheck>;
 }
 
@@ -131,17 +166,65 @@ function resolveStaticRoot(staticDir: string | undefined): string | undefined {
   }
 }
 
-export function createApp(options: CreateAppOptions = {}): Hono {
+export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   const config = options.config ?? loadConfig();
+  const ownsDb = !options.db;
+  const dbPath = options.dbPath ?? path.join(config.configDir, 'bro-watch.db');
+  const db =
+    options.db ??
+    openDatabase(dbPath, {
+      backupDir: dbPath === ':memory:' ? undefined : path.join(config.configDir, 'backups'),
+    });
+
+  seedAdminFromConfigSync(db, config);
+
+  const getSecrets = () => getKnownSecrets(db, config);
+  const eventBus = options.eventBus ?? new DomainEventBus({ getSecrets });
+  const outboxWorker = options.outboxWorker ?? new OutboxWorker({ db, getSecrets });
+  const rateLimiter = options.rateLimiter ?? new AuthRateLimiter();
+
+  const runtimeContext: AppRuntimeContext = {
+    config,
+    db,
+    eventBus,
+    outboxWorker,
+    rateLimiter,
+  };
+
+  let sessionCleanupTimer: ReturnType<typeof setInterval> | null = null;
+  if (options.startBackgroundWorkers) {
+    outboxWorker.start();
+    const cleanupMs = options.sessionCleanupIntervalMs ?? 15 * 60 * 1000;
+    cleanupExpiredSessions(db);
+    sessionCleanupTimer = setInterval(() => {
+      try {
+        cleanupExpiredSessions(db);
+      } catch (err) {
+        console.error(`[auth] Session cleanup error: ${redactSecrets(err, getSecrets())}`);
+      }
+    }, cleanupMs);
+  }
+
   const app = new Hono();
 
+  app.onError((err, c) => {
+    const safeLog = redactSecrets(err, getSecrets());
+    console.error(`[server] Unhandled error: ${safeLog}`);
+    return c.json({ error: 'Internal server error' }, 500);
+  });
+
   app.get('/api/health', (c) => c.json({ ok: true }, 200));
+
+  const mergedReadinessChecks: Record<string, ReadinessCheck> = {
+    database: () => checkDatabaseHealth(db),
+    ...(options.readinessChecks ?? {}),
+  };
 
   app.get('/api/ready', async (c) => {
     const checks: Record<string, ReadinessCheckResult> = {};
     let allOk = true;
 
-    for (const [name, check] of Object.entries(options.readinessChecks ?? {})) {
+    for (const [name, check] of Object.entries(mergedReadinessChecks)) {
       try {
         const result = await check();
         checks[name] = result;
@@ -157,7 +240,14 @@ export function createApp(options: CreateAppOptions = {}): Hono {
     return c.json({ ok: allOk, checks }, allOk ? 200 : 503);
   });
 
-  options.registerRoutes?.(app, config);
+  app.use('/api/*', createCsrfGuard(config));
+
+  app.route('/api/auth', createAuthRouter({ db, config, rateLimiter }));
+  app.route('/api/users', createUsersRouter({ db, eventBus }));
+  app.route('/api/settings', createSettingsRouter({ db }));
+  app.route('/api/outbox', createOutboxRouter({ db }));
+
+  options.registerRoutes?.(app, config, runtimeContext);
 
   app.all('/api', (c) => c.json({ error: 'Not found' }, 404));
   app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));
@@ -264,15 +354,52 @@ export function createApp(options: CreateAppOptions = {}): Hono {
     });
   }
 
-  return app;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    outboxWorker.stop();
+    if (sessionCleanupTimer) {
+      clearInterval(sessionCleanupTimer);
+      sessionCleanupTimer = null;
+    }
+    if (ownsDb) {
+      try {
+        db.close();
+      } catch {
+        // Ignore if already closed
+      }
+    }
+  };
+
+  return {
+    app,
+    ...runtimeContext,
+    close,
+  };
+}
+
+export function createApp(options: CreateAppOptions = {}): Hono {
+  return createAppRuntime(options).app;
 }
 
 if (import.meta.main) {
   const config = loadConfig();
-  const app = createApp({ config });
+  const runtime = createAppRuntime({
+    config,
+    startBackgroundWorkers: true,
+  });
   const server = Bun.serve({
     port: config.port,
-    fetch: app.fetch,
+    fetch: runtime.app.fetch,
   });
   console.log(`bro-watch server listening on http://127.0.0.1:${server.port}`);
+
+  const shutdown = () => {
+    server.stop(true);
+    runtime.close();
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
