@@ -60,6 +60,7 @@ export interface AppEventMap {
   };
   'user.sessions_revoked': {
     userId: number;
+    sessionId?: number;
     reason: string;
   };
 }

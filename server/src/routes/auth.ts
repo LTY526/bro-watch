@@ -14,6 +14,7 @@ import {
   createSession,
   deleteSessionByToken,
   extractClientIp,
+  getSessionUser,
   hashPassword,
   isRequestSecure,
   parseCookie,
@@ -22,11 +23,13 @@ import {
 } from '../auth';
 import type { AppConfig } from '../config';
 import { withImmediateTx, type UserRow } from '../db';
+import type { DomainEventBus } from '../events/bus';
 
 export interface AuthRouterDeps {
   db: Database;
   config: AppConfig;
   rateLimiter: AuthRateLimiter;
+  eventBus?: DomainEventBus;
   sessionTtlMs?: number;
 }
 
@@ -50,7 +53,7 @@ const loginSchema = z.object({
 });
 
 export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVariables }> {
-  const { db, config, rateLimiter } = deps;
+  const { db, config, rateLimiter, eventBus } = deps;
   const sessionTtlMs = deps.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const sessionMaxAgeSec = Math.floor(sessionTtlMs / 1000);
   const router = new Hono<{ Variables: AuthVariables }>();
@@ -194,7 +197,15 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
 
   router.post('/logout', (c) => {
     const token = parseCookie(c.req.header('cookie'), SESSION_COOKIE_NAME);
+    const session = getSessionUser(db, token);
     deleteSessionByToken(db, token);
+    if (session && eventBus) {
+      eventBus.emit('user.sessions_revoked', {
+        userId: session.user.id,
+        sessionId: session.sessionId,
+        reason: 'logout',
+      });
+    }
     const secure = isRequestSecure(c, config);
     c.header('Set-Cookie', buildClearSessionCookie(secure));
     return c.json({ ok: true }, 200);
