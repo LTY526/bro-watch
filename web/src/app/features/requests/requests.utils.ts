@@ -1,7 +1,9 @@
 import type {
+  CatalogMediaType,
   CreateRequestResponse,
   RequestCounts,
   RequestDTO,
+  RequestItemDTO,
   RequestItemStatus,
   RequestStatus,
 } from '../../core/models';
@@ -17,6 +19,93 @@ export type RequestFilterTab =
 export interface DedupeToastSummary {
   message: string;
   variant: 'success' | 'default';
+}
+
+export interface MovieInlineDetails {
+  fulfillmentNote: string | null;
+  declineReason: string | null;
+}
+
+export interface TimestampFormatOptions {
+  now?: number;
+  locale?: string;
+  timeZone?: string;
+}
+
+export type TimelineEventKind =
+  | 'requested'
+  | 'fulfilled'
+  | 'declined'
+  | 'cancelled'
+  | 'failed'
+  | 'updated';
+
+export type TimelineEventTone = 'neutral' | 'success' | 'destructive' | 'muted';
+
+export interface RequestTimelineEvent {
+  kind: TimelineEventKind;
+  label: string;
+  epochMs: number;
+  formatted: string;
+  fullTitle: string;
+  tone: TimelineEventTone;
+}
+
+function normalizeOptionalText(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isValidEpochMs(value: number | null | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function getYearInTimeZone(epochMs: number, timeZone?: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      year: 'numeric',
+      ...(timeZone ? { timeZone } : {}),
+    }).format(new Date(epochMs));
+  } catch {
+    return String(new Date(epochMs).getFullYear());
+  }
+}
+
+function findLatestResolvedAt(
+  items: readonly Pick<RequestItemDTO, 'status' | 'resolvedAt'>[],
+  targetStatus: RequestItemStatus,
+): number | null {
+  let latest: number | null = null;
+  for (const item of items) {
+    if (item.status !== targetStatus) continue;
+    if (isValidEpochMs(item.resolvedAt)) {
+      if (latest === null || item.resolvedAt > latest) {
+        latest = item.resolvedAt;
+      }
+    }
+  }
+  return latest;
+}
+
+function makeTimelineEvent(
+  kind: TimelineEventKind,
+  label: string,
+  epochMs: number | null | undefined,
+  tone: TimelineEventTone,
+  options?: TimestampFormatOptions,
+): RequestTimelineEvent | null {
+  if (!isValidEpochMs(epochMs)) return null;
+  const formatted = formatRequestTimestamp(epochMs, options);
+  if (!formatted) return null;
+  return {
+    kind,
+    label,
+    epochMs,
+    formatted,
+    fullTitle: formatFullTimestamp(epochMs, options),
+    tone,
+  };
 }
 
 export function formatDedupeRequestSummary(
@@ -106,6 +195,158 @@ export function matchesRequestTab(request: Pick<RequestDTO, 'status'>, tab: Requ
       return request.status === 'available';
     case 'declined':
       return request.status === 'declined' || request.status === 'cancelled';
+  }
+}
+
+export function formatMediaTypeLabel(mediaType: CatalogMediaType): 'MOVIE' | 'SERIES' {
+  return mediaType === 'movie' ? 'MOVIE' : 'SERIES';
+}
+
+export function shouldShowExpandToggle(req: Pick<RequestDTO, 'mediaType'>): boolean {
+  return req.mediaType === 'series';
+}
+
+export function getMovieInlineDetails(
+  req: Pick<RequestDTO, 'mediaType' | 'fulfillmentNote' | 'declineReason' | 'items'>,
+): MovieInlineDetails {
+  if (req.mediaType !== 'movie') {
+    return { fulfillmentNote: null, declineReason: null };
+  }
+  const firstItem = req.items[0];
+  return {
+    fulfillmentNote:
+      normalizeOptionalText(req.fulfillmentNote) ??
+      normalizeOptionalText(firstItem?.fulfillmentNote) ??
+      null,
+    declineReason:
+      normalizeOptionalText(req.declineReason) ??
+      normalizeOptionalText(firstItem?.declineReason) ??
+      null,
+  };
+}
+
+export function formatRequestTimestamp(
+  epochMs: number | null | undefined,
+  options?: TimestampFormatOptions,
+): string {
+  if (!isValidEpochMs(epochMs)) return '';
+  const nowMs = isValidEpochMs(options?.now) ? options.now : Date.now();
+  const sameYear =
+    getYearInTimeZone(epochMs, options?.timeZone) === getYearInTimeZone(nowMs, options?.timeZone);
+
+  try {
+    return new Intl.DateTimeFormat(options?.locale, {
+      ...(sameYear ? {} : { year: 'numeric' }),
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      ...(options?.timeZone ? { timeZone: options.timeZone } : {}),
+    }).format(new Date(epochMs));
+  } catch {
+    return new Date(epochMs).toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+export function formatFullTimestamp(
+  epochMs: number | null | undefined,
+  options?: TimestampFormatOptions,
+): string {
+  if (!isValidEpochMs(epochMs)) return '';
+  try {
+    return new Intl.DateTimeFormat(options?.locale, {
+      dateStyle: 'medium',
+      timeStyle: 'medium',
+      ...(options?.timeZone ? { timeZone: options.timeZone } : {}),
+    }).format(new Date(epochMs));
+  } catch {
+    return new Date(epochMs).toISOString();
+  }
+}
+
+export function buildRequestTimeline(
+  req: Pick<RequestDTO, 'status' | 'createdAt' | 'updatedAt' | 'counts' | 'items'>,
+  options?: TimestampFormatOptions,
+): RequestTimelineEvent[] {
+  const events: RequestTimelineEvent[] = [];
+
+  const requested = makeTimelineEvent('requested', 'Requested', req.createdAt, 'neutral', options);
+  if (requested) {
+    events.push(requested);
+  }
+
+  let secondary: RequestTimelineEvent | null = null;
+  switch (req.status) {
+    case 'available': {
+      const fulfilledAt = findLatestResolvedAt(req.items, 'available') ?? req.updatedAt;
+      secondary = makeTimelineEvent('fulfilled', 'Fulfilled', fulfilledAt, 'success', options);
+      break;
+    }
+    case 'partial': {
+      const hasAvailable =
+        req.counts.available > 0 || req.items.some((item) => item.status === 'available');
+      if (hasAvailable) {
+        const fulfilledAt = findLatestResolvedAt(req.items, 'available') ?? req.updatedAt;
+        secondary = makeTimelineEvent('fulfilled', 'Fulfilled', fulfilledAt, 'success', options);
+      } else {
+        secondary = makeTimelineEvent('updated', 'Updated', req.updatedAt, 'muted', options);
+      }
+      break;
+    }
+    case 'declined': {
+      const declinedAt = findLatestResolvedAt(req.items, 'declined') ?? req.updatedAt;
+      secondary = makeTimelineEvent('declined', 'Declined', declinedAt, 'destructive', options);
+      break;
+    }
+    case 'cancelled': {
+      secondary = makeTimelineEvent('cancelled', 'Cancelled', req.updatedAt, 'muted', options);
+      break;
+    }
+    case 'failed': {
+      secondary = makeTimelineEvent('failed', 'Failed', req.updatedAt, 'destructive', options);
+      break;
+    }
+    case 'pending':
+    case 'downloading':
+      break;
+  }
+
+  if (secondary) {
+    events.push(secondary);
+  }
+
+  return events;
+}
+
+export function buildEpisodeTimestamp(
+  item: Pick<RequestItemDTO, 'status' | 'resolvedAt' | 'updatedAt'>,
+  options?: TimestampFormatOptions,
+): RequestTimelineEvent | null {
+  switch (item.status) {
+    case 'available':
+      return makeTimelineEvent(
+        'fulfilled',
+        'Fulfilled',
+        item.resolvedAt ?? item.updatedAt,
+        'success',
+        options,
+      );
+    case 'declined':
+      return makeTimelineEvent(
+        'declined',
+        'Declined',
+        item.resolvedAt ?? item.updatedAt,
+        'destructive',
+        options,
+      );
+    case 'cancelled':
+      return makeTimelineEvent('cancelled', 'Cancelled', item.updatedAt, 'muted', options);
+    case 'failed':
+      return makeTimelineEvent('failed', 'Failed', item.updatedAt, 'destructive', options);
+    case 'pending':
+    case 'queued':
+    case 'downloading':
+      return null;
   }
 }
 
