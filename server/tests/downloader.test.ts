@@ -779,4 +779,148 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(retryBody.error).toContain('timed out');
     expect(retryBody.error).not.toContain('secret-token');
   });
+
+  test('T12: GET /api/downloads supports page/pageSize pagination, status filtering, legacy limit/offset, and 400 validation', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const configDir = path.join(tempRoot, 'config-dl-page');
+    mkdirSync(configDir, { recursive: true });
+
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        CONFIG_DIR: configDir,
+        MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+        COOKIE_SECURE: 'false',
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, db } = runtime;
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    expect(setupRes.status).toBe(201);
+    const adminCookie = extractCookie(setupRes);
+
+    type PaginatedDownloadsResponse = {
+      downloads: Array<{ id: number; title: string; status: string }>;
+      pagination: { page: number; pageSize: number; total: number; totalPages: number };
+    };
+
+    // 1) Empty downloads table returns total 0, totalPages 1
+    const emptyBody = (await (
+      await app.request('/api/downloads?status=completed,failed,cancelled&page=1&pageSize=20', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(emptyBody.downloads).toEqual([]);
+    expect(emptyBody.pagination).toEqual({ page: 1, pageSize: 20, total: 0, totalPages: 1 });
+
+    // Seed 7 downloads: 2 active + 5 terminal history rows
+    const rows: Array<{ title: string; status: string; createdAt: number }> = [
+      { title: 'History 1 Completed', status: 'completed', createdAt: 2001 },
+      { title: 'History 2 Failed', status: 'failed', createdAt: 2002 },
+      { title: 'Active 1 Downloading', status: 'downloading', createdAt: 2003 },
+      { title: 'History 3 Cancelled', status: 'cancelled', createdAt: 2004 },
+      { title: 'History 4 Completed', status: 'completed', createdAt: 2005 },
+      { title: 'Active 2 Queued', status: 'queued', createdAt: 2006 },
+      { title: 'History 5 Failed', status: 'failed', createdAt: 2007 },
+    ];
+
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      const row = rows[idx]!;
+      db.query(
+        `INSERT INTO downloads (
+          media_type, imdb_id, title, season_key, episode_key, status,
+          destination_root, destination_path, staging_dir, collision_policy, jellyfin_naming,
+          downloaded_bytes, total_bytes, speed_bytes, created_at, updated_at
+        ) VALUES ('movie', ?, ?, -1, -1, ?, ?, ?, ?, 'error', 1, 0, 1000, 0, ?, ?)`,
+      ).run(
+        `tt800000${idx}`,
+        row.title,
+        row.status,
+        moviesRoot,
+        path.join(moviesRoot, `${row.title}.mkv`),
+        path.join(moviesRoot, '.incomplete', String(idx + 1)),
+        row.createdAt,
+        row.createdAt,
+      );
+    }
+
+    // 2) Paginated History query (page 1 & page 3)
+    const histPage1 = (await (
+      await app.request('/api/downloads?status=completed,failed,cancelled&page=1&pageSize=2', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(histPage1.downloads.map((d) => d.title)).toEqual([
+      'History 5 Failed',
+      'History 4 Completed',
+    ]);
+    expect(histPage1.pagination).toEqual({ page: 1, pageSize: 2, total: 5, totalPages: 3 });
+
+    const histPage3 = (await (
+      await app.request('/api/downloads?status=completed,failed,cancelled&page=3&pageSize=2', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(histPage3.downloads.map((d) => d.title)).toEqual(['History 1 Completed']);
+    expect(histPage3.pagination).toEqual({ page: 3, pageSize: 2, total: 5, totalPages: 3 });
+
+    // 3) Empty page beyond totalPages
+    const histBeyond = (await (
+      await app.request('/api/downloads?status=completed,failed,cancelled&page=10&pageSize=2', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(histBeyond.downloads).toEqual([]);
+    expect(histBeyond.pagination).toEqual({ page: 10, pageSize: 2, total: 5, totalPages: 3 });
+
+    // 4) Unpaginated active queue query via legacy limit
+    const activeRes = (await (
+      await app.request('/api/downloads?status=queued,downloading,paused,validating,moving&limit=500', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(activeRes.downloads.map((d) => d.title)).toEqual([
+      'Active 2 Queued',
+      'Active 1 Downloading',
+    ]);
+    expect(activeRes.pagination).toEqual({ page: 1, pageSize: 500, total: 2, totalPages: 1 });
+
+    // 5) Legacy limit + offset compatibility across all downloads
+    const legacyOffset = (await (
+      await app.request('/api/downloads?limit=2&offset=2', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as PaginatedDownloadsResponse;
+    expect(legacyOffset.downloads.map((d) => d.title)).toEqual([
+      'History 4 Completed',
+      'History 3 Cancelled',
+    ]);
+    expect(legacyOffset.pagination).toEqual({ page: 2, pageSize: 2, total: 7, totalPages: 4 });
+
+    // 6) Invalid pagination parameters return 400
+    for (const invalidQuery of [
+      'page=0',
+      'page=-2',
+      'page=abc',
+      'pageSize=0',
+      'pageSize=101',
+      'pageSize=NaN',
+      'limit=0',
+      'limit=501',
+      'offset=-1',
+      'offset=bad',
+    ]) {
+      const badRes = await app.request(`/api/downloads?${invalidQuery}`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

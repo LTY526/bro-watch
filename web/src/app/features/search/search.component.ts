@@ -1,10 +1,13 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   OnDestroy,
   computed,
+  effect,
   inject,
   signal,
+  viewChild,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
@@ -31,8 +34,10 @@ import type {
   LibraryAvailabilityResult,
 } from '../../core/models';
 import {
+  SEARCH_BATCH_SIZE,
   SearchStateService,
   buildSearchQueryParams,
+  clampVisibleCount,
   parseSearchRouteParams,
   type SearchSnapshot,
 } from '../../core/search-state.service';
@@ -189,11 +194,13 @@ const FALLBACK_GRADIENTS = [
         </div>
       } @else {
         <div class="flex items-center justify-between text-xs text-muted-foreground">
-          <span>Showing {{ results().length }} result{{ results().length === 1 ? '' : 's' }} for "{{ lastQuery() }}"</span>
+          <span class="tabular-nums">
+            Showing {{ visibleResults().length }} of {{ results().length }} result{{ results().length === 1 ? '' : 's' }} for "{{ lastQuery() }}"
+          </span>
         </div>
 
         <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4 xl:grid-cols-5">
-          @for (card of results(); track card.mediaType + ':' + card.imdbId) {
+          @for (card of visibleResults(); track card.mediaType + ':' + card.imdbId) {
             @let avail = availabilityMap().get(card.imdbId);
             @let requested = requestedImdbIds().has(card.imdbId);
             <a
@@ -262,6 +269,26 @@ const FALLBACK_GRADIENTS = [
             </a>
           }
         </div>
+
+        @if (hasMoreResults()) {
+          <div
+            #scrollSentinel
+            class="flex flex-col items-center justify-center gap-2 py-4"
+          >
+            <button
+              hlmBtn
+              type="button"
+              variant="outline"
+              size="sm"
+              (click)="loadMoreResults()"
+            >
+              Load more results ({{ nextBatchCount() }} more)
+            </button>
+            <span class="text-[11px] text-muted-foreground tabular-nums">
+              Showing {{ visibleResults().length }} of {{ results().length }}
+            </span>
+          </div>
+        }
       }
     </div>
   `,
@@ -282,9 +309,28 @@ export class SearchComponent implements OnDestroy {
   protected readonly hasSearched = signal<boolean>(false);
   protected readonly errorMessage = signal<string | null>(null);
   protected readonly results = signal<CatalogSearchCard[]>([]);
+  protected readonly visibleCount = signal<number>(SEARCH_BATCH_SIZE);
   protected readonly brokenPosters = signal<Set<string>>(new Set());
   protected readonly availabilityMap = signal<Map<string, LibraryAvailabilityResult>>(
     this.searchState.getAvailabilityMap(),
+  );
+
+  private readonly scrollSentinel = viewChild<ElementRef<HTMLElement>>('scrollSentinel');
+
+  protected readonly visibleResults = computed(() =>
+    this.results().slice(0, this.visibleCount()),
+  );
+
+  protected readonly hasMoreResults = computed(
+    () => this.visibleCount() < this.results().length,
+  );
+
+  protected readonly remainingResultsCount = computed(() =>
+    Math.max(0, this.results().length - this.visibleCount()),
+  );
+
+  protected readonly nextBatchCount = computed(() =>
+    Math.min(SEARCH_BATCH_SIZE, this.remainingResultsCount()),
   );
 
   protected readonly skeletonSlots = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
@@ -311,6 +357,8 @@ export class SearchComponent implements OnDestroy {
   private isRestoringScroll = false;
   private restoreRaf1: number | null = null;
   private restoreRaf2: number | null = null;
+  private scrollObserver: IntersectionObserver | null = null;
+  private readonly inFlightAvailabilityIds = new Set<string>();
 
   private readonly onWindowScroll = (): void => {
     if (this.isRestoringScroll || !this.hasSearched()) return;
@@ -328,16 +376,39 @@ export class SearchComponent implements OnDestroy {
       globalThis.window.addEventListener('scroll', this.onWindowScroll, { passive: true });
     }
 
+    effect(() => {
+      const sentinelRef = this.scrollSentinel();
+      this.disconnectScrollObserver();
+
+      if (!sentinelRef || typeof globalThis.IntersectionObserver !== 'function') {
+        return;
+      }
+
+      this.scrollObserver = new globalThis.IntersectionObserver(
+        (entries) => {
+          if (this.isRestoringScroll) return;
+          if (entries.some((entry) => entry.isIntersecting)) {
+            this.loadMoreResults();
+          }
+        },
+        { rootMargin: '250px 0px' },
+      );
+      this.scrollObserver.observe(sentinelRef.nativeElement);
+    });
+
     this.route.queryParamMap.pipe(takeUntilDestroyed()).subscribe((paramMap) => {
       this.handleRouteParams(paramMap);
     });
   }
 
   ngOnDestroy(): void {
+    this.searchSeq += 1;
+    this.inFlightAvailabilityIds.clear();
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.disconnectScrollObserver();
     this.cancelPendingScrollRestore();
     if (typeof globalThis.window?.removeEventListener === 'function') {
       globalThis.window.removeEventListener('scroll', this.onWindowScroll);
@@ -416,14 +487,35 @@ export class SearchComponent implements OnDestroy {
     this.clearQuery();
   }
 
+  protected loadMoreResults(): void {
+    const all = this.results();
+    const prevCount = this.visibleCount();
+    if (prevCount >= all.length) return;
+
+    const nextCount = Math.min(all.length, prevCount + SEARCH_BATCH_SIZE);
+    this.visibleCount.set(nextCount);
+
+    const activeQ = this.lastQuery().trim();
+    if (activeQ) {
+      this.searchState.updateVisibleCount(nextCount, {
+        query: activeQ,
+        type: this.typeFilter(),
+      });
+    }
+
+    void this.hydrateAvailability(all.slice(prevCount, nextCount), this.searchSeq);
+  }
+
   protected onCardClick(): void {
     const activeQ = this.lastQuery().trim();
     if (!activeQ) return;
     const scrollY = globalThis.window?.scrollY ?? 0;
-    this.searchState.updateScrollY(scrollY, {
+    const target = {
       query: activeQ,
       type: this.typeFilter(),
-    });
+    };
+    this.searchState.updateScrollY(scrollY, target);
+    this.searchState.updateVisibleCount(this.visibleCount(), target);
   }
 
   protected markPosterBroken(imdbId: string): void {
@@ -524,14 +616,18 @@ export class SearchComponent implements OnDestroy {
 
   private restoreFromSnapshot(snapshot: SearchSnapshot, syncUrl: boolean): void {
     const seq = ++this.searchSeq;
+    this.inFlightAvailabilityIds.clear();
     const routeKey = this.buildRouteKey(snapshot.query, snapshot.type, snapshot.person);
     this.appliedRouteKey = routeKey;
+
+    const restoredVisible = clampVisibleCount(snapshot.visibleCount, snapshot.results.length);
 
     this.query.set(snapshot.query);
     this.lastQuery.set(snapshot.query);
     this.typeFilter.set(snapshot.type);
     this.activePerson.set(snapshot.person);
     this.results.set(snapshot.results);
+    this.visibleCount.set(restoredVisible);
     this.hasSearched.set(snapshot.hasSearched);
     this.loading.set(false);
     this.errorMessage.set(null);
@@ -543,6 +639,7 @@ export class SearchComponent implements OnDestroy {
       person: snapshot.person,
       results: snapshot.results,
       hasSearched: snapshot.hasSearched,
+      visibleCount: restoredVisible,
       scrollY: snapshot.scrollY,
     });
 
@@ -555,10 +652,11 @@ export class SearchComponent implements OnDestroy {
     }
 
     this.scheduleScrollRestore(snapshot.scrollY);
-    void this.hydrateAvailability(snapshot.results, seq);
+    void this.hydrateAvailability(snapshot.results.slice(0, restoredVisible), seq);
   }
 
   private resetLocalState(): void {
+    this.inFlightAvailabilityIds.clear();
     this.query.set('');
     this.lastQuery.set('');
     this.typeFilter.set('all');
@@ -567,7 +665,15 @@ export class SearchComponent implements OnDestroy {
     this.hasSearched.set(false);
     this.errorMessage.set(null);
     this.results.set([]);
+    this.visibleCount.set(SEARCH_BATCH_SIZE);
     this.appliedRouteKey = '';
+  }
+
+  private disconnectScrollObserver(): void {
+    if (this.scrollObserver) {
+      this.scrollObserver.disconnect();
+      this.scrollObserver = null;
+    }
   }
 
   private buildRouteKey(
@@ -631,6 +737,7 @@ export class SearchComponent implements OnDestroy {
   ): Promise<void> {
     this.cancelPendingScrollRestore();
     const seq = ++this.searchSeq;
+    this.inFlightAvailabilityIds.clear();
     this.loading.set(true);
     this.errorMessage.set(null);
 
@@ -640,7 +747,9 @@ export class SearchComponent implements OnDestroy {
         type,
       });
       if (seq !== this.searchSeq) return;
+      const initialVisible = clampVisibleCount(SEARCH_BATCH_SIZE, res.results.length);
       this.results.set(res.results);
+      this.visibleCount.set(initialVisible);
       this.lastQuery.set(query);
       this.hasSearched.set(true);
       this.searchState.saveSearch({
@@ -649,16 +758,18 @@ export class SearchComponent implements OnDestroy {
         person,
         results: res.results,
         hasSearched: true,
+        visibleCount: initialVisible,
         scrollY: 0,
       });
       this.availabilityMap.set(this.searchState.getAvailabilityMap());
-      void this.hydrateAvailability(res.results, seq);
+      void this.hydrateAvailability(res.results.slice(0, initialVisible), seq);
     } catch (err) {
       if (seq !== this.searchSeq) return;
       this.errorMessage.set(
         err instanceof ApiError ? err.message : 'Unable to search catalog right now.',
       );
       this.results.set([]);
+      this.visibleCount.set(0);
       this.lastQuery.set(query);
       this.hasSearched.set(true);
     } finally {
@@ -672,11 +783,12 @@ export class SearchComponent implements OnDestroy {
     cards: readonly CatalogSearchCard[],
     seq: number,
   ): Promise<void> {
-    const uniqueIds = [...new Set(cards.slice(0, 16).map((c) => c.imdbId))];
+    const uniqueIds = [...new Set(cards.map((c) => c.imdbId))];
     const missingIds: string[] = [];
 
     for (const id of uniqueIds) {
-      if (!this.searchState.getAvailability(id)) {
+      if (!this.searchState.getAvailability(id) && !this.inFlightAvailabilityIds.has(id)) {
+        this.inFlightAvailabilityIds.add(id);
         missingIds.push(id);
       }
     }
@@ -689,7 +801,7 @@ export class SearchComponent implements OnDestroy {
 
     const worker = async (): Promise<void> => {
       while (cursor < missingIds.length && seq === this.searchSeq) {
-        const imdbId = missingIds[cursor++];
+        const imdbId = missingIds[cursor++]!;
         try {
           const result = await this.api.get<LibraryAvailabilityResult>(
             `/api/library/availability/${encodeURIComponent(imdbId)}`,
@@ -699,6 +811,8 @@ export class SearchComponent implements OnDestroy {
           this.availabilityMap.set(this.searchState.getAvailabilityMap());
         } catch {
           // Ignore individual availability check failures
+        } finally {
+          this.inFlightAvailabilityIds.delete(imdbId);
         }
       }
     };

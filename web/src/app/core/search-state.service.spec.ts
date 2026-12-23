@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import type { CatalogSearchCard, LibraryAvailabilityResult } from './models';
 import {
+  SEARCH_BATCH_SIZE,
   SearchStateService,
   buildPersonSearchQueryParams,
   buildSearchCacheKey,
   buildSearchQueryParams,
+  clampVisibleCount,
   isFromSearchNavigationState,
   parseSearchRouteParams,
 } from './search-state.service';
@@ -251,5 +253,63 @@ describe('SearchStateService & route helpers', () => {
     expect(isFromSearchNavigationState({ fromSearch: false })).toBe(false);
     expect(isFromSearchNavigationState(null)).toBe(false);
     expect(isFromSearchNavigationState(undefined)).toBe(false);
+  });
+
+  it('persists and restores infinite-scroll visibleCount alongside scrollY across Back navigation', () => {
+    const service = new SearchStateService();
+    const manyResults = Array.from({ length: 65 }, (_, idx) =>
+      makeCard({
+        imdbId: `tt1000${String(idx + 1).padStart(3, '0')}`,
+        title: `Title ${idx + 1}`,
+      }),
+    );
+
+    // Initial search defaults visibleCount to SEARCH_BATCH_SIZE (20)
+    service.saveSearch({
+      query: 'Star',
+      type: 'all',
+      person: null,
+      results: manyResults,
+      hasSearched: true,
+      scrollY: 0,
+    });
+    expect(service.getActiveState()?.visibleCount).toBe(SEARCH_BATCH_SIZE);
+
+    // User scrolls down through batch 2 and batch 3 -> 60 revealed cards at scrollY 2480
+    service.updateVisibleCount(40, { query: 'Star', type: 'all' });
+    service.updateVisibleCount(60, { query: 'Star', type: 'all' });
+    service.updateScrollY(2480, { query: 'Star', type: 'all' });
+
+    // Clicking a card and hitting Back restores exact visibleCount (60) and scrollY (2480)
+    const restored = service.getCachedEntry('star', 'all');
+    expect(restored?.visibleCount).toBe(60);
+    expect(restored?.scrollY).toBe(2480);
+    expect(service.getActiveState()?.visibleCount).toBe(60);
+
+    // Clamps visibleCount beyond total results to results.length
+    service.updateVisibleCount(200, { query: 'Star', type: 'all' });
+    expect(service.getActiveState()?.visibleCount).toBe(65);
+
+    // preparePersonSearch resets both scrollY and visibleCount to batch 1 (20)
+    service.saveSearch({
+      query: 'Christopher Nolan',
+      type: 'all',
+      person: 'Christopher Nolan',
+      results: manyResults,
+      hasSearched: true,
+      visibleCount: 40,
+      scrollY: 1200,
+    });
+    service.preparePersonSearch('Christopher Nolan');
+    const personReset = service.getCachedEntry('Christopher Nolan', 'all');
+    expect(personReset?.scrollY).toBe(0);
+    expect(personReset?.visibleCount).toBe(SEARCH_BATCH_SIZE);
+
+    // Direct clampVisibleCount edge cases
+    expect(clampVisibleCount(undefined, 0)).toBe(0);
+    expect(clampVisibleCount(undefined, 12)).toBe(12);
+    expect(clampVisibleCount(undefined, 50)).toBe(SEARCH_BATCH_SIZE);
+    expect(clampVisibleCount(40, 50)).toBe(40);
+    expect(clampVisibleCount(80, 50)).toBe(50);
   });
 });

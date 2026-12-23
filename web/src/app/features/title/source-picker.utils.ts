@@ -13,6 +13,46 @@ import type {
 
 export type StreamSortOrder = 'addon' | 'size_desc' | 'size_asc';
 
+export const SOURCE_PICKER_BATCH_SIZE = 25;
+
+export interface StreamBatchSlice {
+  items: ParsedStreamDTO[];
+  visibleCount: number;
+  totalCount: number;
+  remainingCount: number;
+  hasMore: boolean;
+}
+
+export function sliceVisibleStreams(
+  streams: readonly ParsedStreamDTO[],
+  limit: number,
+  batchSize = SOURCE_PICKER_BATCH_SIZE,
+): StreamBatchSlice {
+  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE));
+  const safeLimit = Math.max(safeBatch, Math.floor(Number.isFinite(limit) ? limit : safeBatch));
+  const items = streams.slice(0, safeLimit);
+  const remainingCount = Math.max(0, streams.length - items.length);
+  return {
+    items,
+    visibleCount: items.length,
+    totalCount: streams.length,
+    remainingCount,
+    hasMore: remainingCount > 0,
+  };
+}
+
+export function nextStreamBatchLimit(
+  currentLimit: number,
+  totalCount: number,
+  batchSize = SOURCE_PICKER_BATCH_SIZE,
+): number {
+  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE));
+  const base = Math.max(safeBatch, Math.floor(Number.isFinite(currentLimit) ? currentLimit : safeBatch));
+  const safeTotal = Math.max(0, Math.floor(Number.isFinite(totalCount) ? totalCount : 0));
+  if (safeTotal <= 0) return safeBatch;
+  return Math.min(safeTotal, base + safeBatch);
+}
+
 export interface StreamFilterCriteria {
   resolution: string;
   cachedOnly: boolean;

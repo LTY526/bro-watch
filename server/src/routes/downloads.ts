@@ -12,6 +12,7 @@ import {
   DownloadError,
   type DownloadManager,
 } from '../services/downloader';
+import { parsePaginationQuery } from './pagination';
 
 export interface DownloadsRouterDeps {
   db: Database;
@@ -100,7 +101,6 @@ export function createDownloadsRouter(
 
   router.get('/', (c) => {
     const rawStatus = c.req.query('status');
-    const rawLimit = c.req.query('limit');
     let statuses: DownloadStatus[] | undefined;
 
     if (rawStatus && rawStatus.trim().length > 0) {
@@ -116,17 +116,18 @@ export function createDownloadsRouter(
       statuses = requested as DownloadStatus[];
     }
 
-    let limit: number | undefined;
-    if (rawLimit !== undefined && rawLimit.trim().length > 0) {
-      const parsed = Number(rawLimit);
-      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
-        return c.json({ error: 'limit must be an integer between 1 and 500' }, 400);
-      }
-      limit = parsed;
+    const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
+    if (!parsedPagination.ok) {
+      return c.json({ error: parsedPagination.error }, 400);
     }
 
-    const downloads = downloadManager.listDownloads({ status: statuses, limit });
-    return c.json({ downloads }, 200);
+    const result = downloadManager.listDownloadsPaginated({
+      status: statuses,
+      page: parsedPagination.value.page,
+      pageSize: parsedPagination.value.pageSize,
+      offset: parsedPagination.value.offset,
+    });
+    return c.json(result, 200);
   });
 
   router.post('/', async (c) => {

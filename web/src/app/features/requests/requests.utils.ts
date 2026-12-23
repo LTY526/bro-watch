@@ -6,6 +6,7 @@ import type {
   RequestItemDTO,
   RequestItemStatus,
   RequestStatus,
+  RequestStatusCounts,
 } from '../../core/models';
 
 export type RequestFilterTab =
@@ -195,6 +196,44 @@ export function matchesRequestTab(request: Pick<RequestDTO, 'status'>, tab: Requ
       return request.status === 'available';
     case 'declined':
       return request.status === 'declined' || request.status === 'cancelled';
+  }
+}
+
+export function getRequestTabStatusQuery(tab: RequestFilterTab): string | null {
+  switch (tab) {
+    case 'all':
+      return null;
+    case 'pending':
+      return 'pending';
+    case 'active':
+      return 'downloading';
+    case 'partial_failed':
+      return 'partial,failed';
+    case 'completed':
+      return 'available';
+    case 'declined':
+      return 'declined,cancelled';
+  }
+}
+
+export function getRequestTabCount(
+  counts: RequestStatusCounts | null | undefined,
+  tab: RequestFilterTab,
+): number {
+  if (!counts) return 0;
+  switch (tab) {
+    case 'all':
+      return counts.all;
+    case 'pending':
+      return counts.pending;
+    case 'active':
+      return counts.active;
+    case 'partial_failed':
+      return counts.partialFailed;
+    case 'completed':
+      return counts.completed;
+    case 'declined':
+      return counts.declined;
   }
 }
 
