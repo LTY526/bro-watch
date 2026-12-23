@@ -149,7 +149,7 @@ describe('SQLite database initialization and migrations', () => {
     }
   });
 
-  test('withImmediateTx commits, rolls back on error, supports nested savepoints, and rejects async callbacks', () => {
+  test('withImmediateTx commits, rolls back on error, supports nested savepoints, and rejects async callbacks before execution', async () => {
     const db = openDatabase(':memory:');
     const now = Date.now();
 
@@ -187,14 +187,32 @@ describe('SQLite database initialization and migrations', () => {
         }
       });
 
-      // Async callback inside withImmediateTx must throw and rollback
+      // Async function must be rejected BEFORE starting tx so neither pre- nor post-await writes run
       expect(() => {
         withImmediateTx(db, (async () => {
           db.query(
             'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('k5', '"v5"', now);
+          ).run('k5_before_await', '"v5"', now);
+          await Promise.resolve();
+          db.query(
+            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+          ).run('k5_after_await', '"v5"', now);
         }) as unknown as () => void);
-      }).toThrow();
+      }).toThrow('withImmediateTx callback must be synchronous');
+
+      // Plain function returning a rejected Promise must roll back cleanly without unhandled rejection
+      expect(() => {
+        withImmediateTx(db, (() => {
+          db.query(
+            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+          ).run('k6_thenable', '"v6"', now);
+          return Promise.reject(new Error('late promise rejection'));
+        }) as unknown as () => void);
+      }).toThrow('withImmediateTx callback must be synchronous');
+
+      // Flush microtasks to verify no post-await write occurred
+      await Promise.resolve();
+      await Promise.resolve();
 
       const keys = db
         .query<{ key: string }, []>('SELECT key FROM settings ORDER BY key')

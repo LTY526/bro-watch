@@ -5,6 +5,8 @@ import {
   SESSION_COOKIE_NAME,
   cleanupExpiredSessions,
   hashSessionToken,
+  requireAdmin,
+  requireAuth,
 } from '../src/auth';
 import { createAppRuntime, type AppRuntime } from '../src/index';
 
@@ -523,5 +525,36 @@ describe('Auth setup, startup seed, and session security', () => {
     runtime.db.close();
     const readyFail = await runtime.app.request('/api/ready');
     expect(readyFail.status).toBe(503);
+  });
+
+  test('exports requireAuth(db) and requireAdmin middleware aliases for downstream routers', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'Password123!',
+      }),
+      dbPath: ':memory:',
+      registerRoutes(app, _config, ctx) {
+        app.get('/api/custom-admin', requireAuth(ctx!.db), requireAdmin, (c) =>
+          c.json({ ok: true }),
+        );
+      },
+    });
+    runtimes.push(runtime);
+
+    expect((await runtime.app.request('/api/custom-admin')).status).toBe(401);
+
+    const loginRes = await runtime.app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
+    });
+    const token = extractCookieToken(loginRes.headers.get('set-cookie'))!;
+
+    const okRes = await runtime.app.request('/api/custom-admin', {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${token}` },
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({ ok: true });
   });
 });

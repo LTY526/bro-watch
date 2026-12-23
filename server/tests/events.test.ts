@@ -323,4 +323,84 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
       .get(deadJob.id);
     expect(finalState?.status).toBe('completed');
   });
+
+  test('recoverStaleJobs and retryOutboxJob handle dedupe_key collisions with existing pending jobs cleanly', async () => {
+    const { app, db } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    // Scenario A: stale running job + newer pending job with same dedupe_key
+    const staleRunning = withImmediateTx(db, () =>
+      enqueueOutboxJob(db, {
+        eventType: 'jellyfin.refresh',
+        dedupeKey: 'jellyfin:/media/anime',
+        payload: { root: '/media/anime', batch: 1 },
+        maxAttempts: 5,
+      }),
+    );
+    db.query("UPDATE event_jobs SET status = 'running', locked_at = ? WHERE id = ?").run(
+      Date.now() - 30_000,
+      staleRunning.id,
+    );
+
+    const newerPending = withImmediateTx(db, () =>
+      enqueueOutboxJob(db, {
+        eventType: 'jellyfin.refresh',
+        dedupeKey: 'jellyfin:/media/anime',
+        payload: { root: '/media/anime', batch: 2 },
+        maxAttempts: 3,
+        delayMs: 10_000,
+      }),
+    );
+    expect(newerPending.id).not.toBe(staleRunning.id);
+
+    const worker = new OutboxWorker({ db });
+    expect(() => worker.start()).not.toThrow();
+    worker.stop();
+
+    // Only the coalesced pending job remains, ready to run promptly with preserved latest payload
+    const remainingAnimeJobs = db
+      .query<{ id: number; status: string; payload_json: string; max_attempts: number }, []>(
+        "SELECT id, status, payload_json, max_attempts FROM event_jobs WHERE dedupe_key = 'jellyfin:/media/anime'",
+      )
+      .all();
+    expect(remainingAnimeJobs).toHaveLength(1);
+    expect(remainingAnimeJobs[0]?.id).toBe(newerPending.id);
+    expect(remainingAnimeJobs[0]?.status).toBe('pending');
+    expect(remainingAnimeJobs[0]?.max_attempts).toBe(5);
+    expect(JSON.parse(remainingAnimeJobs[0]!.payload_json)).toEqual({
+      root: '/media/anime',
+      batch: 2,
+    });
+
+    // Scenario B: retrying a failed/dead job when a pending duplicate already exists returns 409 (not 500)
+    const failedDup = withImmediateTx(db, () =>
+      enqueueOutboxJob(db, {
+        eventType: 'jellyfin.refresh',
+        dedupeKey: 'jellyfin:/media/docs',
+        payload: { root: '/media/docs', batch: 1 },
+      }),
+    );
+    db.query("UPDATE event_jobs SET status = 'failed', last_error = 'timeout' WHERE id = ?").run(
+      failedDup.id,
+    );
+
+    const activePendingDup = withImmediateTx(db, () =>
+      enqueueOutboxJob(db, {
+        eventType: 'jellyfin.refresh',
+        dedupeKey: 'jellyfin:/media/docs',
+        payload: { root: '/media/docs', batch: 2 },
+      }),
+    );
+
+    const retryConflict = await app.request(`/api/outbox/${failedDup.id}/retry`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(retryConflict.status).toBe(409);
+    const conflictBody = (await retryConflict.json()) as {
+      error: string;
+      pendingJobId: number;
+    };
+    expect(conflictBody.pendingJobId).toBe(activePendingDup.id);
+  });
 });

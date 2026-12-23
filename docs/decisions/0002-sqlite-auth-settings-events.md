@@ -19,7 +19,7 @@ Establish the persistent backend foundation in `server/src/` on top of `bun:sqli
    - Generate CSPRNG opaque session tokens and store only their `SHA-256` hex digest in `sessions.token_hash`.
    - Set `HttpOnly; SameSite=Lax; Path=/` session cookies with `Secure` controlled by `COOKIE_SECURE=auto|true|false` and `TRUST_PROXY` so HTTPS reverse-proxy access and direct LAN HTTP access work concurrently (`D07`).
    - Guard first-run `POST /api/auth/setup` inside `BEGIN IMMEDIATE` so concurrent bootstrap requests can never create duplicate admins; optionally seed the first admin from `ADMIN_USERNAME` + `ADMIN_PASSWORD` when the database is empty and the password meets the minimum length.
-   - Apply per-IP and per-username rate limiting (`429`) to `/api/auth/login` and `/api/auth/setup`, and enforce an `Origin` / `Sec-Fetch-Site` / `Referer` CSRF guard across all state-changing `/api/*` routes (`POST`, `PUT`, `PATCH`, `DELETE`).
+   - Apply per-IP rate limiting (`429`) to `/api/auth/setup` and per-IP + per-username rate limiting (`429`) to `/api/auth/login`, and enforce an `Origin` / `Sec-Fetch-Site` / `Referer` CSRF guard across all state-changing `/api/*` routes (`POST`, `PUT`, `PATCH`, `DELETE`).
    - Protect admin user CRUD (`/api/users`) against self-deletion and deleting or demoting the sole remaining admin, and immediately revoke all active sessions whenever a user's password changes, role changes, or account is deleted.
 
 4. **Admin Write-Only Settings (`server/src/routes/settings.ts`):**
@@ -46,7 +46,7 @@ Establish the persistent backend foundation in `server/src/` on top of `bun:sqli
 ## Consequences
 
 - `createApp()` and `createAppRuntime()` in `server/src/index.ts` wire the SQLite database, CSRF middleware, auth/users/settings/outbox routers, and a default writable-database readiness check while preserving full backwards compatibility with `T01` tests and options.
-- Downstream tasks (`T03`, `T04`, `T05`) build directly on exported database helpers, `withImmediateTx`, `requireAuth`/`requireAdmin`, `getRawSettings`, `redactSecrets`, `DomainEventBus`, and `enqueueOutboxJob`/`OutboxWorker`.
+- Downstream tasks (`T03`, `T04`, `T05`) build directly on exported database helpers, `withImmediateTx`, `requireAuth(db)`/`requireAdmin`, `getRawSettings`, `redactSecrets`, `DomainEventBus`, and `enqueueOutboxJob`/`OutboxWorker`.
 - Any future schema changes must be appended as monotonic migrations in `server/src/db.ts` so pre-migration `VACUUM INTO` backups run automatically on existing installations.
 
 ## References

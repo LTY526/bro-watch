@@ -133,11 +133,17 @@ export function listOutboxJobs(
   return rows.map(toOutboxJobDTO);
 }
 
+export type RetryOutboxJobResult =
+  | { kind: 'ok'; job: OutboxJobDTO }
+  | { kind: 'not_found' }
+  | { kind: 'invalid_state'; status: EventJobStatus }
+  | { kind: 'duplicate_pending'; pendingJobId: number };
+
 export function retryOutboxJob(
   db: Database,
   jobId: number,
   now: number = Date.now(),
-): { kind: 'ok'; job: OutboxJobDTO } | { kind: 'not_found' } | { kind: 'invalid_state'; status: EventJobStatus } {
+): RetryOutboxJobResult {
   return withImmediateTx(db, () => {
     const existing = db
       .query<EventJobRow, [number]>('SELECT * FROM event_jobs WHERE id = ?')
@@ -149,6 +155,18 @@ export function retryOutboxJob(
 
     if (existing.status !== 'failed' && existing.status !== 'dead') {
       return { kind: 'invalid_state' as const, status: existing.status };
+    }
+
+    if (existing.dedupe_key !== null) {
+      const pending = db
+        .query<{ id: number }, [string, number]>(
+          "SELECT id FROM event_jobs WHERE dedupe_key = ? AND status = 'pending' AND id != ? LIMIT 1",
+        )
+        .get(existing.dedupe_key, jobId);
+
+      if (pending) {
+        return { kind: 'duplicate_pending' as const, pendingJobId: pending.id };
+      }
     }
 
     db.query(
@@ -194,26 +212,63 @@ export class OutboxWorker {
   recoverStaleJobs(staleThresholdMs: number = this.staleLeaseMs): number {
     const current = this.now();
     return withImmediateTx(this.db, () => {
-      if (staleThresholdMs <= 0) {
-        const res = this.db
+      const staleRows =
+        staleThresholdMs <= 0
+          ? this.db
+              .query<EventJobRow, []>(
+                "SELECT * FROM event_jobs WHERE status = 'running' ORDER BY id ASC",
+              )
+              .all()
+          : this.db
+              .query<EventJobRow, [number]>(
+                `SELECT * FROM event_jobs
+                 WHERE status = 'running' AND (locked_at IS NULL OR locked_at <= ?)
+                 ORDER BY id ASC`,
+              )
+              .all(current - staleThresholdMs);
+
+      let recovered = 0;
+      for (const row of staleRows) {
+        if (row.dedupe_key !== null) {
+          const existingPending = this.db
+            .query<{ id: number; max_attempts: number; next_run_at: number }, [string, number]>(
+              `SELECT id, max_attempts, next_run_at
+               FROM event_jobs
+               WHERE dedupe_key = ? AND status = 'pending' AND id != ?
+               LIMIT 1`,
+            )
+            .get(row.dedupe_key, row.id);
+
+          if (existingPending) {
+            this.db
+              .query(
+                `UPDATE event_jobs
+                 SET max_attempts = ?, next_run_at = ?, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(
+                Math.max(existingPending.max_attempts, row.max_attempts),
+                Math.min(existingPending.next_run_at, current),
+                current,
+                existingPending.id,
+              );
+            this.db.query('DELETE FROM event_jobs WHERE id = ?').run(row.id);
+            recovered += 1;
+            continue;
+          }
+        }
+
+        this.db
           .query(
             `UPDATE event_jobs
              SET status = 'pending', locked_at = NULL, next_run_at = ?, updated_at = ?
-             WHERE status = 'running'`,
+             WHERE id = ?`,
           )
-          .run(current, current);
-        return res.changes;
+          .run(current, current, row.id);
+        recovered += 1;
       }
 
-      const cutoff = current - staleThresholdMs;
-      const res = this.db
-        .query(
-          `UPDATE event_jobs
-           SET status = 'pending', locked_at = NULL, next_run_at = ?, updated_at = ?
-           WHERE status = 'running' AND (locked_at IS NULL OR locked_at <= ?)`,
-        )
-        .run(current, current, cutoff);
-      return res.changes;
+      return recovered;
     });
   }
 

@@ -318,6 +318,10 @@ function tryChmod(targetPath: string, mode: number): void {
 }
 
 export function withImmediateTx<T>(db: Database, fn: () => T): T {
+  if (fn.constructor?.name === 'AsyncFunction') {
+    throw new Error('withImmediateTx callback must be synchronous');
+  }
+
   const depth = txDepthByDb.get(db) ?? 0;
   const isRoot = depth === 0;
   const savepointName = `sp_${depth}`;
@@ -337,6 +341,13 @@ export function withImmediateTx<T>(db: Database, fn: () => T): T {
       (typeof result === 'object' || typeof result === 'function') &&
       typeof (result as { then?: unknown }).then === 'function'
     ) {
+      const maybeCatch = (result as unknown as { catch?: (onRejected: () => void) => unknown })
+        .catch;
+      if (typeof maybeCatch === 'function') {
+        maybeCatch.call(result, () => {
+          // Suppress unhandled rejection from rejected thenable returned to sync tx
+        });
+      }
       throw new Error('withImmediateTx callback must be synchronous');
     }
 

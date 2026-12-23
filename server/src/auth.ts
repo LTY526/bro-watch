@@ -522,6 +522,9 @@ export function createRequireAdmin(): MiddlewareHandler<{ Variables: AuthVariabl
   };
 }
 
+export const requireAuth = createRequireAuth;
+export const requireAdmin = createRequireAdmin();
+
 export function toPublicUser(row: UserRow): {
   id: number;
   username: string;

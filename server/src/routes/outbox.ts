@@ -79,6 +79,15 @@ export function createOutboxRouter(deps: OutboxRouterDeps): Hono<{ Variables: Au
         409,
       );
     }
+    if (outcome.kind === 'duplicate_pending') {
+      return c.json(
+        {
+          error: 'A pending job with the same dedupe key is already queued',
+          pendingJobId: outcome.pendingJobId,
+        },
+        409,
+      );
+    }
 
     return c.json({ job: outcome.job }, 200);
   });
