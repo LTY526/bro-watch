@@ -24,15 +24,15 @@ import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
 import { createUsersRouter } from './routes/users';
-import { redactSecrets } from './security/redact';
-import { AioStreamsService, type SourceFingerprint } from './services/aiostreams';
+import { redactSecrets, sanitizeErrorMessage } from './security/redact';
+import { AioStreamsError, AioStreamsService, type SourceFingerprint } from './services/aiostreams';
 import {
   Aria2Adapter,
   UnconfiguredDownloaderAdapter,
   type DownloaderAdapter,
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
-import { DownloadManager } from './services/downloader';
+import { DownloadError, DownloadManager } from './services/downloader';
 import type { JellyfinAvailabilityCache } from './services/jellyfin';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
@@ -272,22 +272,31 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
           cacheStatus: fpRaw.cacheStatus,
         };
 
-        const match = await aiostreamsService.matchSourceForRetry(
-          manifestUrl,
-          download.mediaType,
-          stremioId,
-          fingerprint,
-          {
-            preferCached: rawSettings.cachedOnlyDefault,
-            knownSecrets: [...getSecrets(), manifestUrl],
-          },
-        );
-        if (!match.matchedStream?.url) return null;
-        return {
-          url: match.matchedStream.url,
-          headers: match.matchedStream.proxyHeaders,
-          expectedBytes: match.matchedStream.sizeBytes,
-        };
+        const knownSecrets = [...getSecrets(), manifestUrl];
+        try {
+          const match = await aiostreamsService.matchSourceForRetry(
+            manifestUrl,
+            download.mediaType,
+            stremioId,
+            fingerprint,
+            {
+              preferCached: rawSettings.cachedOnlyDefault,
+              knownSecrets,
+            },
+          );
+          if (!match.matchedStream?.url) return null;
+          return {
+            url: match.matchedStream.url,
+            headers: match.matchedStream.proxyHeaders,
+            expectedBytes: match.matchedStream.sizeBytes,
+          };
+        } catch (err) {
+          const safeMessage = sanitizeErrorMessage(err, knownSecrets);
+          if (err instanceof AioStreamsError) {
+            throw new DownloadError(err.code, safeMessage, err.status);
+          }
+          throw new DownloadError('UPSTREAM_ERROR', safeMessage, 502);
+        }
       },
     });
 

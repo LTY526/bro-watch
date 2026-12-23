@@ -234,6 +234,26 @@ export function createBatchReviewRows(
     });
 }
 
+export function shouldShowAlternativeSelector(
+  row: Pick<BatchReviewRow, 'selectedStream' | 'alternatives'>,
+): boolean {
+  return row.alternatives.length > 1 || (!row.selectedStream && row.alternatives.length === 1);
+}
+
+export function applyAlternativeSelection(
+  row: BatchReviewRow,
+  streamId: string,
+): BatchReviewRow {
+  const nextStream = streamId
+    ? (row.alternatives.find((a) => a.id === streamId) ?? null)
+    : null;
+  return {
+    ...row,
+    selectedStream: nextStream,
+    action: nextStream ? 'download' : row.action === 'download' ? 'pending' : row.action,
+  };
+}
+
 export function buildFulfillRequestPayload(
   rows: readonly BatchReviewRow[],
   options: {

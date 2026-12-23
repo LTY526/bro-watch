@@ -15,6 +15,7 @@ import { loadConfig } from '../src/config';
 import { openDatabase, type EventJobRow } from '../src/db';
 import { DomainEventBus } from '../src/events/bus';
 import { createAppRuntime, type AppRuntime } from '../src/index';
+import { AioStreamsError, AioStreamsService } from '../src/services/aiostreams';
 import {
   Aria2Adapter,
   type AddDownloadTaskInput,
@@ -696,5 +697,86 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       httpServer.stop(true);
       db.close();
     }
+  });
+
+  test('POST /api/downloads/:id/retry maps AioStreamsError from resolveFreshStreamUrl to HTTP 502 (not 500)', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const failingAioStreams = {
+      matchSourceForRetry: async () => {
+        throw new AioStreamsError(502, 'UPSTREAM_TIMEOUT', 'Stream addon timed out');
+      },
+    } as unknown as AioStreamsService;
+
+    const configDir = path.join(tempRoot, 'config');
+    mkdirSync(configDir, { recursive: true });
+
+    const config = loadConfig({
+      CONFIG_DIR: configDir,
+      MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+      COOKIE_SECURE: 'false',
+    });
+    const runtime = createAppRuntime({
+      config,
+      dbPath: path.join(configDir, 'retry-err.db'),
+      downloaderAdapter: adapter,
+      aiostreamsService: failingAioStreams,
+      minMediaBytes: 1024,
+    });
+    runtimes.push(runtime);
+
+    const { app } = runtime;
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'password123' }),
+    });
+    expect(setupRes.status).toBe(201);
+    const adminCookie = extractCookie(setupRes);
+
+    // Configure stream addon manifest URL so resolveFreshStreamUrl calls aiostreamsService
+    const settingsRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        aiostreamsManifestUrl: 'https://addon.example.invalid/secret-token/manifest.json',
+      }),
+    });
+    expect(settingsRes.status).toBe(200);
+
+    const enqueueRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0083658',
+        title: 'Blade Runner',
+        year: '1982',
+        sourceUrl: 'https://cdn.example.invalid/br.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'br.mkv',
+        useJellyfinNaming: true,
+      }),
+    });
+    expect(enqueueRes.status).toBe(201);
+    const { download } = (await enqueueRes.json()) as { download: { id: number } };
+
+    // Cancel so it can be retried
+    const cancelRes = await app.request(`/api/downloads/${download.id}/cancel`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(cancelRes.status).toBe(200);
+
+    // Retry without manual URL invokes resolveFreshStreamUrl -> AioStreamsError(502) -> structured 502 JSON
+    const retryRes = await app.request(`/api/downloads/${download.id}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({}),
+    });
+    expect(retryRes.status).toBe(502);
+    const retryBody = (await retryRes.json()) as { code: string; error: string };
+    expect(retryBody.code).toBe('UPSTREAM_TIMEOUT');
+    expect(retryBody.error).toContain('timed out');
+    expect(retryBody.error).not.toContain('secret-token');
   });
 });

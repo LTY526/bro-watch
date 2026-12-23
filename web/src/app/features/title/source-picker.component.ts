@@ -50,6 +50,7 @@ import {
   type BatchEpisodeSelection,
   type BatchReviewRow,
   type StreamSortOrder,
+  applyAlternativeSelection,
   buildDirectDownloadPayloads,
   buildFulfillRequestPayload,
   createBatchReviewRows,
@@ -58,6 +59,7 @@ import {
   formatUnsupportedReason,
   groupSelectionsBySeason,
   requiresUncachedConfirmation,
+  shouldShowAlternativeSelector,
 } from './source-picker.utils';
 
 export interface SourcePickerContext {
@@ -536,13 +538,16 @@ export interface SourcePickerContext {
                         </div>
 
                         <div class="flex flex-wrap items-center gap-1.5">
-                          @if (row.alternatives.length > 1) {
+                          @if (showAlternativeSelect(row)) {
                             <select
                               aria-label="Swap candidate stream"
                               class="h-8 max-w-[220px] rounded-md border border-input bg-background px-2 text-xs text-foreground"
                               [value]="row.selectedStream?.id ?? ''"
                               (change)="swapRowStream(row.season, row.episode, $any($event.target).value)"
                             >
+                              @if (!row.selectedStream) {
+                                <option value="">Choose candidate stream...</option>
+                              }
                               @for (alt of row.alternatives; track alt.id) {
                                 <option [value]="alt.id">
                                   {{ alt.resolution || '?' }} · {{ alt.releaseGroup || alt.addonName || 'Stream' }} · {{ formatFileSize(alt.sizeBytes) }} ({{ alt.cacheStatus }})
@@ -1273,15 +1278,12 @@ export class SourcePickerComponent {
     }
   }
 
+  protected showAlternativeSelect(row: BatchReviewRow): boolean {
+    return shouldShowAlternativeSelector(row);
+  }
+
   protected swapRowStream(season: number, episode: number, streamId: string): void {
-    this.mutateRow(season, episode, (row) => {
-      const nextStream = row.alternatives.find((a) => a.id === streamId) ?? null;
-      return {
-        ...row,
-        selectedStream: nextStream,
-        action: nextStream ? 'download' : row.action === 'download' ? 'pending' : row.action,
-      };
-    });
+    this.mutateRow(season, episode, (row) => applyAlternativeSelection(row, streamId));
   }
 
   protected updateRowDisposition(season: number, episode: number, action: FulfillAction): void {

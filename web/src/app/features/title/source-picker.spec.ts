@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'bun:test';
 import type { BatchMatchEpisodeResult, ParsedStreamDTO } from '../../core/models';
 import {
+  applyAlternativeSelection,
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
   groupSelectionsBySeason,
   requiresUncachedConfirmation,
+  shouldShowAlternativeSelector,
 } from './source-picker.utils';
 
 function makeStream(overrides: Partial<ParsedStreamDTO> = {}): ParsedStreamDTO {
@@ -177,5 +179,47 @@ describe('source-picker.utils', () => {
       action: 'decline',
       reason: 'No source available',
     });
+  });
+
+  it('shows alternative selector for unmatched rows with 1 or more candidates and selects alternatives[0] cleanly', () => {
+    const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
+    const singleFallback = makeStream({ id: 'ep2-alt-0', filename: 'Show.S01E02.1080p.mkv', resolution: '1080p' });
+    const multiAlt0 = makeStream({ id: 'ep3-alt-0', filename: 'Show.S01E03.1080p.A.mkv', resolution: '1080p' });
+    const multiAlt1 = makeStream({ id: 'ep3-alt-1', filename: 'Show.S01E03.720p.B.mkv', resolution: '720p' });
+
+    const episodes = [
+      { season: 1, episode: 1, episodeTitle: 'Ep 1', requestItemId: 201 },
+      { season: 1, episode: 2, episodeTitle: 'Ep 2', requestItemId: 202 },
+      { season: 1, episode: 3, episodeTitle: 'Ep 3', requestItemId: 203 },
+      { season: 1, episode: 4, episodeTitle: 'Ep 4', requestItemId: 204 },
+    ];
+
+    const matchResults: BatchMatchEpisodeResult[] = [
+      { episode: 2, confidence: 'none', matchedStream: null, alternatives: [singleFallback] },
+      { episode: 3, confidence: 'none', matchedStream: null, alternatives: [multiAlt0, multiAlt1] },
+      { episode: 4, confidence: 'none', matchedStream: null, alternatives: [] },
+    ];
+
+    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], matchResults, true);
+
+    // Single-alternative unmatched row shows selector (does not discard candidate)
+    expect(rows[1].selectedStream).toBeNull();
+    expect(rows[1].action).toBe('pending');
+    expect(shouldShowAlternativeSelector(rows[1])).toBe(true);
+
+    // Selecting alternatives[0] assigns selectedStream and flips action to 'download'
+    const selectedSingle = applyAlternativeSelection(rows[1], 'ep2-alt-0');
+    expect(selectedSingle.selectedStream?.id).toBe('ep2-alt-0');
+    expect(selectedSingle.action).toBe('download');
+
+    // Multi-alternative unmatched row shows selector and selects alternatives[0] cleanly
+    expect(rows[2].selectedStream).toBeNull();
+    expect(shouldShowAlternativeSelector(rows[2])).toBe(true);
+    const selectedFirstMulti = applyAlternativeSelection(rows[2], 'ep3-alt-0');
+    expect(selectedFirstMulti.selectedStream?.id).toBe('ep3-alt-0');
+    expect(selectedFirstMulti.action).toBe('download');
+
+    // Zero-alternative unmatched row falls back to Fetch Streams button
+    expect(shouldShowAlternativeSelector(rows[3])).toBe(false);
   });
 });
