@@ -633,6 +633,12 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       declined: 1,
       cancelled: 0,
     });
+    for (const completedItem of afterComplete.items.slice(0, 4)) {
+      expect(completedItem.status).toBe('available');
+      expect(completedItem.resolvedAt).toBeNumber();
+    }
+    expect(afterComplete.items[4]!.status).toBe('declined');
+    expect(afterComplete.items[4]!.resolvedAt).toBeNumber();
 
     // Clear prior download-triggered Jellyfin jobs so we specifically verify external fulfillment's in-tx job
     db.query('DELETE FROM event_jobs').run();
@@ -664,6 +670,7 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     expect(reopened.version).toBe(afterComplete.version + 1);
     expect(reopened.items[4]!.status).toBe('pending');
     expect(reopened.items[4]!.declineReason).toBeNull();
+    expect(reopened.items[4]!.resolvedAt).toBeNull();
 
     // Externally fulfill E05 with note + triggerJellyfinRefresh: true -> upgrades cleanly to available (mixed)
     const extRes = await app.request(`/api/requests/${created.id}/fulfill-external`, {

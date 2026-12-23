@@ -13,6 +13,7 @@ import {
   lucideCheck,
   lucideChevronDown,
   lucideChevronUp,
+  lucideClock,
   lucideDownload,
   lucideExternalLink,
   lucideInbox,
@@ -31,15 +32,22 @@ import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { ApiError } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
-import type { RequestDTO, RequestItemDTO } from '../../core/models';
+import type { CatalogMediaType, RequestDTO, RequestItemDTO } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import { SourcePickerComponent, type SourcePickerContext } from '../title/source-picker.component';
 import {
+  type MovieInlineDetails,
   type RequestFilterTab,
+  type RequestTimelineEvent,
+  buildEpisodeTimestamp,
+  buildRequestTimeline,
   formatEpisodeCode,
+  formatMediaTypeLabel,
   formatRequestSummaryCounts,
   formatStatusLabel,
+  getMovieInlineDetails,
   matchesRequestTab,
+  shouldShowExpandToggle,
 } from './requests.utils';
 
 @Component({
@@ -70,6 +78,7 @@ import {
       lucideRotateCcw,
       lucideChevronDown,
       lucideChevronUp,
+      lucideClock,
       lucideExternalLink,
       lucideX,
     }),
@@ -136,208 +145,274 @@ import {
       <!-- Requests List -->
       <div class="space-y-3">
         @for (req of filteredRequests(); track req.id) {
-          @let isOpen = expandedIds().has(req.id);
+          @let expandable = canExpand(req);
+          @let isOpen = expandable && expandedIds().has(req.id);
+          @let timeline = requestTimeline(req);
+          @let movieDetails = movieInlineDetails(req);
           <section hlmCard class="overflow-hidden">
-            <div class="flex flex-wrap items-start gap-3.5 p-4">
-              <a
-                [routerLink]="['/title', req.mediaType, req.imdbId]"
-                class="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-border bg-muted shadow-xs"
-                style="background: linear-gradient(135deg, #0e4d64 0%, #0b1120 100%)"
-              >
-                @if (req.posterUrl) {
-                  <img
-                    [src]="req.posterUrl"
-                    [alt]="req.title"
-                    loading="lazy"
-                    class="h-full w-full object-cover"
-                    (error)="$any($event.target).style.display = 'none'"
-                  />
-                }
-              </a>
-
-              <div class="min-w-[200px] flex-1 space-y-1.5">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <a
-                    [routerLink]="['/title', req.mediaType, req.imdbId]"
-                    class="text-sm font-bold text-foreground hover:underline"
-                  >
-                    {{ req.title }}
-                  </a>
-                  @if (req.year) {
-                    <span class="text-xs text-muted-foreground">{{ req.year }}</span>
+            <div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
+              <div class="flex min-w-0 flex-1 items-start gap-3.5">
+                <a
+                  [routerLink]="['/title', req.mediaType, req.imdbId]"
+                  class="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-border bg-muted shadow-xs"
+                  style="background: linear-gradient(135deg, #0e4d64 0%, #0b1120 100%)"
+                >
+                  @if (req.posterUrl) {
+                    <img
+                      [src]="req.posterUrl"
+                      [alt]="req.title"
+                      loading="lazy"
+                      class="h-full w-full object-cover"
+                      (error)="$any($event.target).style.display = 'none'"
+                    />
                   }
-                  <span
-                    hlmBadge
-                    class="font-mono text-[10px]"
-                    [variant]="req.status === 'declined' || req.status === 'failed' ? 'destructive' : req.status === 'available' ? 'secondary' : 'outline'"
-                    [class.bg-emerald-500/15]="req.status === 'available'"
-                    [class.text-emerald-600]="req.status === 'available'"
-                    [class.dark:text-emerald-400]="req.status === 'available'"
-                    [class.bg-sky-500/15]="req.status === 'downloading'"
-                    [class.text-sky-600]="req.status === 'downloading'"
-                    [class.dark:text-sky-400]="req.status === 'downloading'"
-                  >
-                    {{ statusLabel(req.status) }}
-                    @if (auth.isAdmin() && req.fulfillmentMode === 'external') { · EXTERNAL }
-                    @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
-                  </span>
+                </a>
 
-                  @if (auth.isAdmin() && req.hasOverlap) {
+                <div class="min-w-0 flex-1 space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <a
+                      [routerLink]="['/title', req.mediaType, req.imdbId]"
+                      class="break-words text-sm font-bold text-foreground hover:underline"
+                    >
+                      {{ req.title }}
+                    </a>
+                    @if (req.year) {
+                      <span class="text-xs text-muted-foreground">{{ req.year }}</span>
+                    }
                     <span
                       hlmBadge
-                      variant="secondary"
-                      class="gap-1 bg-amber-500/15 font-mono text-[10px] text-amber-600 dark:text-amber-400"
-                      [title]="overlapTooltip(req)"
+                      variant="outline"
+                      class="font-mono text-[10px]"
+                      [class.border-indigo-500/30]="req.mediaType === 'movie'"
+                      [class.bg-indigo-500/10]="req.mediaType === 'movie'"
+                      [class.text-indigo-600]="req.mediaType === 'movie'"
+                      [class.dark:text-indigo-400]="req.mediaType === 'movie'"
+                      [class.border-cyan-500/30]="req.mediaType === 'series'"
+                      [class.bg-cyan-500/10]="req.mediaType === 'series'"
+                      [class.text-cyan-700]="req.mediaType === 'series'"
+                      [class.dark:text-cyan-400]="req.mediaType === 'series'"
                     >
-                      <ng-icon name="lucideAlertTriangle" size="11" />
-                      OVERLAP
+                      {{ mediaTypeLabel(req.mediaType) }}
                     </span>
-                  }
-                </div>
+                    <span
+                      hlmBadge
+                      class="font-mono text-[10px]"
+                      [variant]="req.status === 'declined' || req.status === 'failed' ? 'destructive' : req.status === 'available' ? 'secondary' : 'outline'"
+                      [class.bg-emerald-500/15]="req.status === 'available'"
+                      [class.text-emerald-600]="req.status === 'available'"
+                      [class.dark:text-emerald-400]="req.status === 'available'"
+                      [class.bg-sky-500/15]="req.status === 'downloading'"
+                      [class.text-sky-600]="req.status === 'downloading'"
+                      [class.dark:text-sky-400]="req.status === 'downloading'"
+                    >
+                      {{ statusLabel(req.status) }}
+                      @if (auth.isAdmin() && req.fulfillmentMode === 'external') { · EXTERNAL }
+                      @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
+                    </span>
 
-                <div class="text-xs text-muted-foreground">
-                  @if (auth.isAdmin() && req.username) {
-                    Requested by <strong class="text-foreground">{{ req.username }}</strong> ·
-                  }
-                  <span>{{ summaryCounts(req) }}</span>
-                </div>
-
-                @if (req.note) {
-                  <div class="text-xs text-muted-foreground/90">
-                    Note: "{{ req.note }}"
+                    @if (auth.isAdmin() && req.hasOverlap) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="gap-1 bg-amber-500/15 font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                        [title]="overlapTooltip(req)"
+                      >
+                        <ng-icon name="lucideAlertTriangle" size="11" />
+                        OVERLAP
+                      </span>
+                    }
                   </div>
-                }
 
-                @if (req.declineReason && req.items.length <= 1) {
-                  <div class="text-xs text-destructive">
-                    Reason: {{ req.declineReason }}
-                  </div>
-                }
-
-                @if (req.fulfillmentNote && req.items.length <= 1) {
-                  <div class="text-xs text-emerald-600 dark:text-emerald-400">
-                    Fulfillment note: {{ req.fulfillmentNote }}
-                  </div>
-                }
-
-                @if (auth.isAdmin() && req.hasOverlap && req.overlappingRequests && req.overlappingRequests.length > 0) {
-                  <div class="text-[11px] text-amber-600 dark:text-amber-400">
-                    Overlaps with {{ overlapTooltip(req) }}
-                  </div>
-                }
-
-                @if (req.status === 'downloading') {
-                  <div class="max-w-xs space-y-1 pt-1">
-                    <hlm-progress [value]="req.progress" [max]="100" class="h-1.5">
-                      <hlm-progress-indicator />
-                    </hlm-progress>
-                    <div class="font-mono text-[10.5px] text-muted-foreground">
-                      Downloading {{ Math.round(req.progress) }}%
+                  @if (req.mediaType === 'series' || (auth.isAdmin() && req.username)) {
+                    <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                      @if (auth.isAdmin() && req.username) {
+                        <span>
+                          Requested by <strong class="text-foreground">{{ req.username }}</strong>
+                        </span>
+                      }
+                      @if (req.mediaType === 'series') {
+                        @if (auth.isAdmin() && req.username) {
+                          <span aria-hidden="true">·</span>
+                        }
+                        <span>{{ summaryCounts(req) }}</span>
+                      }
                     </div>
-                  </div>
-                }
+                  }
+
+                  @if (timeline.length > 0) {
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
+                      @for (entry of timeline; track entry.kind) {
+                        <span
+                          class="inline-flex items-center gap-1"
+                          [class.text-emerald-600]="entry.tone === 'success'"
+                          [class.dark:text-emerald-400]="entry.tone === 'success'"
+                          [class.text-destructive]="entry.tone === 'destructive'"
+                          [title]="entry.fullTitle"
+                        >
+                          <ng-icon name="lucideClock" size="11" class="shrink-0 opacity-75" />
+                          <span class="font-medium">{{ entry.label }}</span>
+                          <span>{{ entry.formatted }}</span>
+                        </span>
+                      }
+                    </div>
+                  }
+
+                  @if (req.note) {
+                    <div class="break-words text-xs text-muted-foreground/90">
+                      Note: "{{ req.note }}"
+                    </div>
+                  }
+
+                  @if (req.mediaType === 'movie') {
+                    @if (movieDetails.declineReason) {
+                      <div class="break-words text-xs text-destructive">
+                        Reason: {{ movieDetails.declineReason }}
+                      </div>
+                    }
+                    @if (movieDetails.fulfillmentNote) {
+                      <div class="break-words text-xs text-emerald-600 dark:text-emerald-400">
+                        Fulfillment note: {{ movieDetails.fulfillmentNote }}
+                      </div>
+                    }
+                  } @else {
+                    @if (req.declineReason && (req.status === 'declined' || req.items.length <= 1)) {
+                      <div class="break-words text-xs text-destructive">
+                        Reason: {{ req.declineReason }}
+                      </div>
+                    }
+
+                    @if (req.fulfillmentNote && req.items.length <= 1) {
+                      <div class="break-words text-xs text-emerald-600 dark:text-emerald-400">
+                        Fulfillment note: {{ req.fulfillmentNote }}
+                      </div>
+                    }
+                  }
+
+                  @if (auth.isAdmin() && req.hasOverlap && req.overlappingRequests && req.overlappingRequests.length > 0) {
+                    <div class="break-words text-[11px] text-amber-600 dark:text-amber-400">
+                      Overlaps with {{ overlapTooltip(req) }}
+                    </div>
+                  }
+
+                  @if (req.status === 'downloading') {
+                    <div class="max-w-xs space-y-1 pt-1">
+                      <hlm-progress [value]="req.progress" [max]="100" class="h-1.5">
+                        <hlm-progress-indicator />
+                      </hlm-progress>
+                      <div class="font-mono text-[10.5px] text-muted-foreground">
+                        Downloading {{ Math.round(req.progress) }}%
+                      </div>
+                    </div>
+                  }
+                </div>
               </div>
 
               <!-- Action Buttons (Strict RBAC separation) -->
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  hlmBtn
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  (click)="toggleExpanded(req.id)"
-                >
-                  <ng-icon [name]="isOpen ? 'lucideChevronUp' : 'lucideChevronDown'" size="14" />
-                  {{ isOpen ? 'Hide' : 'Items (' + req.items.length + ')' }}
-                </button>
-
-                @if (auth.isAdmin()) {
-                  @if (req.counts.pending > 0 || req.counts.failed > 0) {
+              @if (hasActionButtons(req)) {
+                <div class="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
+                  @if (expandable) {
                     <button
                       hlmBtn
                       type="button"
+                      variant="outline"
                       size="sm"
-                      [disabled]="busyRequestId() === req.id"
-                      (click)="openFulfillPicker(req)"
+                      [attr.aria-expanded]="isOpen"
+                      (click)="toggleExpanded(req.id)"
                     >
-                      <ng-icon name="lucideDownload" size="14" />
-                      Fulfill
+                      <ng-icon [name]="isOpen ? 'lucideChevronUp' : 'lucideChevronDown'" size="14" />
+                      {{ isOpen ? 'Hide' : 'Episodes (' + req.items.length + ')' }}
                     </button>
                   }
 
-                  @if (hasExternalEligibleItems(req)) {
-                    <button
-                      hlmBtn
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      [disabled]="busyRequestId() === req.id"
-                      (click)="openExternalModal(req)"
-                    >
-                      External
-                    </button>
-                  }
+                  @if (auth.isAdmin()) {
+                    @if (req.counts.pending > 0 || req.counts.failed > 0) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        size="sm"
+                        [disabled]="busyRequestId() === req.id"
+                        (click)="openFulfillPicker(req)"
+                      >
+                        <ng-icon name="lucideDownload" size="14" />
+                        Fulfill
+                      </button>
+                    }
 
-                  @if (hasDeclineEligibleItems(req)) {
+                    @if (hasExternalEligibleItems(req)) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        [disabled]="busyRequestId() === req.id"
+                        (click)="openExternalModal(req)"
+                      >
+                        External
+                      </button>
+                    }
+
+                    @if (hasDeclineEligibleItems(req)) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        [disabled]="busyRequestId() === req.id"
+                        (click)="openRejectModal(req)"
+                      >
+                        Reject
+                      </button>
+                    }
+
+                    @if (req.counts.declined > 0) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        [disabled]="busyRequestId() === req.id"
+                        (click)="reopenItems(req)"
+                      >
+                        <ng-icon name="lucideRotateCcw" size="13" />
+                        Reopen
+                      </button>
+                    }
+
+                    @if (canAdminCancel(req)) {
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        class="text-destructive hover:text-destructive"
+                        [disabled]="busyRequestId() === req.id"
+                        (click)="cancelRequest(req)"
+                      >
+                        Cancel
+                      </button>
+                    }
+                  } @else if (req.status === 'pending') {
                     <button
                       hlmBtn
                       type="button"
                       variant="destructive"
                       size="sm"
                       [disabled]="busyRequestId() === req.id"
-                      (click)="openRejectModal(req)"
-                    >
-                      Reject
-                    </button>
-                  }
-
-                  @if (req.counts.declined > 0) {
-                    <button
-                      hlmBtn
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      [disabled]="busyRequestId() === req.id"
-                      (click)="reopenItems(req)"
-                    >
-                      <ng-icon name="lucideRotateCcw" size="13" />
-                      Reopen
-                    </button>
-                  }
-
-                  @if (canAdminCancel(req)) {
-                    <button
-                      hlmBtn
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      class="text-destructive hover:text-destructive"
-                      [disabled]="busyRequestId() === req.id"
                       (click)="cancelRequest(req)"
                     >
                       Cancel
                     </button>
                   }
-                } @else if (req.status === 'pending') {
-                  <button
-                    hlmBtn
-                    type="button"
-                    variant="destructive"
-                    size="sm"
-                    [disabled]="busyRequestId() === req.id"
-                    (click)="cancelRequest(req)"
-                  >
-                    Cancel
-                  </button>
-                }
-              </div>
+                </div>
+              }
             </div>
 
-            <!-- Expandable Per-Item Details -->
+            <!-- Expandable Per-Episode Details (Series only) -->
             @if (isOpen) {
               <div class="border-t border-border bg-muted/30 px-4 py-3">
                 <div class="flex flex-wrap gap-2">
                   @for (item of req.items; track item.id) {
+                    @let epTime = episodeTimestamp(item);
                     <div class="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs">
                       <span class="font-mono font-semibold text-foreground">
                         {{ episodeCode(item.season, item.episode) }}
@@ -364,6 +439,18 @@ import {
                           · EXT
                         }
                       </span>
+
+                      @if (epTime) {
+                        <span
+                          class="text-[11px] text-muted-foreground"
+                          [class.text-emerald-600]="epTime.tone === 'success'"
+                          [class.dark:text-emerald-400]="epTime.tone === 'success'"
+                          [class.text-destructive]="epTime.tone === 'destructive'"
+                          [title]="epTime.fullTitle"
+                        >
+                          {{ epTime.label }} {{ epTime.formatted }}
+                        </span>
+                      }
 
                       @if (item.declineReason) {
                         <span class="break-words text-destructive">— {{ item.declineReason }}</span>
@@ -495,7 +582,7 @@ import {
               (click)="submitExternalModal()"
             >
               <ng-icon name="lucideCheck" size="15" />
-              {{ modalSubmitting() ? 'Saving...' : 'Mark Available' }}
+              {{ modalSubmitting() ? 'Saving...' : 'Mark Fulfilled' }}
             </button>
           </div>
         </div>
@@ -671,6 +758,41 @@ export class RequestsComponent implements OnInit {
     return this.store.requests().filter((r) => matchesRequestTab(r, tab)).length;
   }
 
+  protected mediaTypeLabel(mediaType: CatalogMediaType): 'MOVIE' | 'SERIES' {
+    return formatMediaTypeLabel(mediaType);
+  }
+
+  protected canExpand(req: RequestDTO): boolean {
+    return shouldShowExpandToggle(req);
+  }
+
+  protected movieInlineDetails(req: RequestDTO): MovieInlineDetails {
+    return getMovieInlineDetails(req);
+  }
+
+  protected requestTimeline(req: RequestDTO): RequestTimelineEvent[] {
+    return buildRequestTimeline(req);
+  }
+
+  protected episodeTimestamp(item: RequestItemDTO): RequestTimelineEvent | null {
+    return buildEpisodeTimestamp(item);
+  }
+
+  protected hasActionButtons(req: RequestDTO): boolean {
+    if (this.canExpand(req)) return true;
+    if (this.auth.isAdmin()) {
+      return (
+        req.counts.pending > 0 ||
+        req.counts.failed > 0 ||
+        this.hasExternalEligibleItems(req) ||
+        this.hasDeclineEligibleItems(req) ||
+        req.counts.declined > 0 ||
+        this.canAdminCancel(req)
+      );
+    }
+    return req.status === 'pending';
+  }
+
   protected statusLabel(status: RequestDTO['status'] | RequestItemDTO['status']): string {
     return formatStatusLabel(status);
   }
@@ -808,7 +930,9 @@ export class RequestsComponent implements OnInit {
         reason,
       });
       this.toast.info(`Rejected ${ids.length} item(s) for ${req.title}`);
-      this.expandedIds.update((prev) => new Set(prev).add(req.id));
+      if (shouldShowExpandToggle(req)) {
+        this.expandedIds.update((prev) => new Set(prev).add(req.id));
+      }
       this.rejectModalReq.set(null);
     } catch (err) {
       this.modalError.set(
