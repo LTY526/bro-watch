@@ -1,0 +1,494 @@
+import { Database } from 'bun:sqlite';
+import { chmodSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+
+export type UserRole = 'admin' | 'user';
+export type MediaType = 'movie' | 'series';
+export type RequestStatus =
+  | 'pending'
+  | 'downloading'
+  | 'available'
+  | 'partial'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+export type RequestItemStatus =
+  | 'pending'
+  | 'queued'
+  | 'downloading'
+  | 'available'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+export type FulfillmentMode = 'download' | 'external' | 'mixed';
+export type FulfillmentMethod = 'download' | 'external';
+export type DownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'paused'
+  | 'validating'
+  | 'moving'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+export type CollisionPolicy = 'error' | 'suffix' | 'overwrite';
+export type EventJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'dead';
+
+export interface UserRow {
+  id: number;
+  username: string;
+  password_hash: string;
+  role: UserRole;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SessionRow {
+  id: number;
+  user_id: number;
+  token_hash: string;
+  expires_at: number;
+  created_at: number;
+}
+
+export interface SettingRow {
+  key: string;
+  value_json: string;
+  updated_at: number;
+}
+
+export interface RequestRow {
+  id: number;
+  user_id: number;
+  media_type: MediaType;
+  imdb_id: string;
+  title: string;
+  year: string | null;
+  poster_url: string | null;
+  status: RequestStatus;
+  version: number;
+  note: string | null;
+  fulfillment_mode: FulfillmentMode | null;
+  fulfillment_note: string | null;
+  decline_reason: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RequestItemRow {
+  id: number;
+  request_id: number;
+  season_key: number;
+  episode_key: number;
+  episode_title: string | null;
+  status: RequestItemStatus;
+  download_id: number | null;
+  fulfillment_method: FulfillmentMethod | null;
+  fulfillment_note: string | null;
+  decline_reason: string | null;
+  resolved_by: number | null;
+  resolved_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DownloadRow {
+  id: number;
+  request_id: number | null;
+  request_item_id: number | null;
+  media_type: MediaType;
+  imdb_id: string;
+  title: string;
+  season_key: number;
+  episode_key: number;
+  status: DownloadStatus;
+  aria2_gid: string | null;
+  source_url_redacted: string | null;
+  source_fingerprint_json: string | null;
+  destination_root: string;
+  destination_path: string;
+  staging_dir: string;
+  collision_policy: CollisionPolicy;
+  jellyfin_naming: number;
+  expected_bytes: number | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  speed_bytes: number;
+  eta_seconds: number | null;
+  error_message: string | null;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+}
+
+export interface IdempotencyKeyRow {
+  key: string;
+  route: string;
+  user_id: number | null;
+  request_hash: string;
+  status_code: number;
+  response_json: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface EventJobRow {
+  id: number;
+  event_type: string;
+  dedupe_key: string | null;
+  payload_json: string;
+  status: EventJobStatus;
+  attempts: number;
+  max_attempts: number;
+  next_run_at: number;
+  locked_at: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Migration {
+  version: number;
+  name: string;
+  up(db: Database): void;
+}
+
+export interface RunMigrationsOptions {
+  dbPath?: string;
+  backupDir?: string;
+  extraMigrations?: Migration[];
+}
+
+export interface OpenDatabaseOptions {
+  backupDir?: string;
+  extraMigrations?: Migration[];
+}
+
+const txDepthByDb = new WeakMap<Database, number>();
+
+export const MIGRATIONS: readonly Migration[] = [
+  {
+    version: 1,
+    name: '001_initial_schema',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL UNIQUE,
+          expires_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+        CREATE TABLE IF NOT EXISTS settings (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS requests (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'series')),
+          imdb_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          year TEXT,
+          poster_url TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'downloading', 'available', 'partial', 'failed', 'declined', 'cancelled')),
+          version INTEGER NOT NULL DEFAULT 1,
+          note TEXT,
+          fulfillment_mode TEXT CHECK (fulfillment_mode IN ('download', 'external', 'mixed')),
+          fulfillment_note TEXT,
+          decline_reason TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_requests_user_id ON requests(user_id);
+        CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+        CREATE INDEX IF NOT EXISTS idx_requests_imdb_id ON requests(imdb_id);
+
+        CREATE TABLE IF NOT EXISTS request_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+          season_key INTEGER NOT NULL DEFAULT -1,
+          episode_key INTEGER NOT NULL DEFAULT -1,
+          episode_title TEXT,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'queued', 'downloading', 'available', 'failed', 'declined', 'cancelled')),
+          download_id INTEGER REFERENCES downloads(id) ON DELETE SET NULL,
+          fulfillment_method TEXT CHECK (fulfillment_method IN ('download', 'external')),
+          fulfillment_note TEXT,
+          decline_reason TEXT,
+          resolved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          resolved_at INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (request_id, season_key, episode_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_request_items_request_id ON request_items(request_id);
+        CREATE INDEX IF NOT EXISTS idx_request_items_status ON request_items(status);
+        CREATE INDEX IF NOT EXISTS idx_request_items_download_id ON request_items(download_id);
+
+        CREATE TABLE IF NOT EXISTS downloads (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+          request_item_id INTEGER REFERENCES request_items(id) ON DELETE SET NULL,
+          media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'series')),
+          imdb_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          season_key INTEGER NOT NULL DEFAULT -1,
+          episode_key INTEGER NOT NULL DEFAULT -1,
+          status TEXT NOT NULL CHECK (status IN ('queued', 'downloading', 'paused', 'validating', 'moving', 'completed', 'failed', 'cancelled')),
+          aria2_gid TEXT UNIQUE,
+          source_url_redacted TEXT,
+          source_fingerprint_json TEXT,
+          destination_root TEXT NOT NULL,
+          destination_path TEXT NOT NULL,
+          staging_dir TEXT NOT NULL,
+          collision_policy TEXT NOT NULL DEFAULT 'error' CHECK (collision_policy IN ('error', 'suffix', 'overwrite')),
+          jellyfin_naming INTEGER NOT NULL DEFAULT 1 CHECK (jellyfin_naming IN (0, 1)),
+          expected_bytes INTEGER,
+          downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          speed_bytes INTEGER NOT NULL DEFAULT 0,
+          eta_seconds INTEGER,
+          error_message TEXT,
+          created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);
+        CREATE INDEX IF NOT EXISTS idx_downloads_request_id ON downloads(request_id);
+        CREATE INDEX IF NOT EXISTS idx_downloads_request_item_id ON downloads(request_item_id);
+        CREATE INDEX IF NOT EXISTS idx_downloads_created_at ON downloads(created_at);
+
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+          key TEXT PRIMARY KEY,
+          route TEXT NOT NULL,
+          user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+          request_hash TEXT NOT NULL,
+          status_code INTEGER NOT NULL,
+          response_json TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires_at ON idempotency_keys(expires_at);
+
+        CREATE TABLE IF NOT EXISTS event_jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_type TEXT NOT NULL,
+          dedupe_key TEXT,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'dead')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          next_run_at INTEGER NOT NULL,
+          locked_at INTEGER,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_jobs_status_next_run ON event_jobs(status, next_run_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_event_jobs_pending_dedupe
+          ON event_jobs(dedupe_key)
+          WHERE dedupe_key IS NOT NULL AND status = 'pending';
+      `);
+    },
+  },
+];
+
+function tryChmod(targetPath: string, mode: number): void {
+  try {
+    chmodSync(targetPath, mode);
+  } catch {
+    // Non-fatal on filesystems that ignore POSIX mode bits
+  }
+}
+
+export function withImmediateTx<T>(db: Database, fn: () => T): T {
+  const depth = txDepthByDb.get(db) ?? 0;
+  const isRoot = depth === 0;
+  const savepointName = `sp_${depth}`;
+
+  if (isRoot) {
+    db.run('BEGIN IMMEDIATE');
+  } else {
+    db.run(`SAVEPOINT ${savepointName}`);
+  }
+
+  txDepthByDb.set(db, depth + 1);
+
+  try {
+    const result = fn();
+    if (
+      result !== null &&
+      (typeof result === 'object' || typeof result === 'function') &&
+      typeof (result as { then?: unknown }).then === 'function'
+    ) {
+      throw new Error('withImmediateTx callback must be synchronous');
+    }
+
+    if (isRoot) {
+      db.run('COMMIT');
+    } else {
+      db.run(`RELEASE SAVEPOINT ${savepointName}`);
+    }
+    return result;
+  } catch (err) {
+    try {
+      if (isRoot) {
+        db.run('ROLLBACK');
+      } else {
+        db.run(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        db.run(`RELEASE SAVEPOINT ${savepointName}`);
+      }
+    } catch {
+      // Preserve the original failure when rollback cannot run
+    }
+    throw err;
+  } finally {
+    if (depth === 0) {
+      txDepthByDb.delete(db);
+    } else {
+      txDepthByDb.set(db, depth);
+    }
+  }
+}
+
+export function backupDatabase(db: Database, targetPath: string): string {
+  const dir = path.dirname(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  db.query('VACUUM INTO ?').run(targetPath);
+  tryChmod(targetPath, 0o600);
+  return targetPath;
+}
+
+export function runMigrations(db: Database, options: RunMigrationsOptions = {}): number[] {
+  const allMigrations = [...MIGRATIONS, ...(options.extraMigrations ?? [])].sort(
+    (a, b) => a.version - b.version,
+  );
+
+  const seenVersions = new Set<number>();
+  for (const migration of allMigrations) {
+    if (seenVersions.has(migration.version)) {
+      throw new Error(`Duplicate migration version: ${migration.version}`);
+    }
+    seenVersions.add(migration.version);
+  }
+
+  const existingTables = db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )
+    .all()
+    .map((row) => row.name);
+
+  const hasMigrationsTable = existingTables.includes('schema_migrations');
+  const appliedVersions = new Set<number>();
+
+  if (hasMigrationsTable) {
+    const rows = db
+      .query<{ version: number }, []>('SELECT version FROM schema_migrations')
+      .all();
+    for (const row of rows) {
+      appliedVersions.add(row.version);
+    }
+  }
+
+  const pending = allMigrations.filter((migration) => !appliedVersions.has(migration.version));
+  if (pending.length === 0) {
+    return [];
+  }
+
+  const isFileDb = Boolean(options.dbPath && options.dbPath !== ':memory:');
+  if (isFileDb && existingTables.length > 0) {
+    const backupDir =
+      options.backupDir ?? path.join(path.dirname(options.dbPath!), 'backups');
+    const targetVersion = pending[pending.length - 1]!.version;
+    const stamp = Date.now();
+    const suffix = Math.random().toString(16).slice(2, 8);
+    const backupFile = path.join(
+      backupDir,
+      `bro-watch-pre-v${targetVersion}-${stamp}-${suffix}.db`,
+    );
+    backupDatabase(db, backupFile);
+  }
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    );
+  `);
+
+  const appliedNow: number[] = [];
+  for (const migration of pending) {
+    withImmediateTx(db, () => {
+      migration.up(db);
+      db.query(
+        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+      ).run(migration.version, migration.name, Date.now());
+    });
+    appliedNow.push(migration.version);
+  }
+
+  return appliedNow;
+}
+
+export function openDatabase(dbPath: string, options: OpenDatabaseOptions = {}): Database {
+  const isMemory = dbPath === ':memory:';
+  if (!isMemory) {
+    const parentDir = path.dirname(dbPath);
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+
+  const db = new Database(dbPath, { create: true });
+
+  if (!isMemory) {
+    db.run('PRAGMA journal_mode = WAL;');
+    tryChmod(dbPath, 0o600);
+  }
+  db.run('PRAGMA foreign_keys = ON;');
+  db.run('PRAGMA busy_timeout = 5000;');
+  db.run('PRAGMA synchronous = NORMAL;');
+
+  runMigrations(db, {
+    dbPath,
+    backupDir: options.backupDir,
+    extraMigrations: options.extraMigrations,
+  });
+
+  return db;
+}
+
+export function checkDatabaseHealth(db: Database): { ok: boolean; detail?: string } {
+  try {
+    const row = db.query<{ ok: number }, []>('SELECT 1 AS ok').get();
+    if (row?.ok !== 1) {
+      return { ok: false, detail: 'Database unavailable' };
+    }
+    db.run('BEGIN IMMEDIATE');
+    db.run('ROLLBACK');
+    return { ok: true };
+  } catch {
+    try {
+      db.run('ROLLBACK');
+    } catch {
+      // Ignore rollback error if transaction never started
+    }
+    return { ok: false, detail: 'Database unavailable' };
+  }
+}

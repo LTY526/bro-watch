@@ -1,0 +1,357 @@
+import type { Database } from 'bun:sqlite';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import {
+  createRequireAdmin,
+  createRequireAuth,
+  type AuthVariables,
+} from '../auth';
+import type { AppConfig } from '../config';
+import { withImmediateTx, type SettingRow } from '../db';
+import { maskManifestHost } from '../security/redact';
+
+export interface LibraryRootSetting {
+  id: string;
+  label: string;
+  containerPath: string;
+  jellyfinPath?: string;
+}
+
+export interface RawSettings {
+  aiostreamsManifestUrl: string | null;
+  jellyfinEnabled: boolean;
+  jellyfinUrl: string | null;
+  jellyfinApiKey: string | null;
+  jellyfinNamingEnabled: boolean;
+  libraryRoots: LibraryRootSetting[];
+  maxConcurrentDownloads: number;
+  downloadSplit: number;
+  downloadSpeedLimit: string;
+  cachedOnlyDefault: boolean;
+}
+
+export interface PublicSettings {
+  hasAIOStreamsUrl: boolean;
+  aiostreamsHostHint: string | null;
+  jellyfinEnabled: boolean;
+  jellyfinUrl: string | null;
+  hasJellyfinApiKey: boolean;
+  jellyfinNamingEnabled: boolean;
+  libraryRoots: LibraryRootSetting[];
+  maxConcurrentDownloads: number;
+  downloadSplit: number;
+  downloadSpeedLimit: string;
+  cachedOnlyDefault: boolean;
+}
+
+export interface SettingsRouterDeps {
+  db: Database;
+}
+
+const DEFAULT_RAW_SETTINGS: RawSettings = {
+  aiostreamsManifestUrl: null,
+  jellyfinEnabled: false,
+  jellyfinUrl: null,
+  jellyfinApiKey: null,
+  jellyfinNamingEnabled: true,
+  libraryRoots: [],
+  maxConcurrentDownloads: 3,
+  downloadSplit: 16,
+  downloadSpeedLimit: '0',
+  cachedOnlyDefault: true,
+};
+
+const httpUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'URL must be a valid http:// or https:// address' },
+  );
+
+const libraryRootSchema = z.object({
+  id: z.string().trim().min(1, 'Library root id is required').max(64),
+  label: z.string().trim().min(1, 'Library root label is required').max(120),
+  containerPath: z.string().trim().min(1, 'Library root containerPath is required').max(512),
+  jellyfinPath: z
+    .string()
+    .trim()
+    .max(512)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+});
+
+const putSettingsSchema = z
+  .object({
+    aiostreamsManifestUrl: z
+      .union([z.literal(''), httpUrlSchema])
+      .nullable()
+      .optional(),
+    clearAIOStreamsUrl: z.boolean().optional(),
+    jellyfinEnabled: z.boolean().optional(),
+    jellyfinUrl: z
+      .union([z.literal(''), httpUrlSchema])
+      .nullable()
+      .optional(),
+    jellyfinApiKey: z.string().max(512).nullable().optional(),
+    clearJellyfinApiKey: z.boolean().optional(),
+    jellyfinNamingEnabled: z.boolean().optional(),
+    libraryRoots: z
+      .array(libraryRootSchema)
+      .max(64)
+      .refine(
+        (roots) => {
+          const ids = new Set(roots.map((r) => r.id));
+          return ids.size === roots.length;
+        },
+        { message: 'Library root ids must be unique' },
+      )
+      .optional(),
+    maxConcurrentDownloads: z.number().int().min(1).max(16).optional(),
+    downloadSplit: z.number().int().min(1).max(16).optional(),
+    downloadSpeedLimit: z
+      .string()
+      .trim()
+      .regex(/^(0|[1-9]\d*[KMG]?)$/i, 'downloadSpeedLimit must be "0" or a rate such as "10M" or "500K"')
+      .optional(),
+    cachedOnlyDefault: z.boolean().optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (
+      data.clearAIOStreamsUrl &&
+      typeof data.aiostreamsManifestUrl === 'string' &&
+      data.aiostreamsManifestUrl.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set aiostreamsManifestUrl and clearAIOStreamsUrl at the same time',
+      });
+    }
+    if (
+      data.clearJellyfinApiKey &&
+      typeof data.jellyfinApiKey === 'string' &&
+      data.jellyfinApiKey.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set jellyfinApiKey and clearJellyfinApiKey at the same time',
+      });
+    }
+  });
+
+function readStoredMap(db: Database): Map<string, unknown> {
+  const rows = db.query<SettingRow, []>('SELECT key, value_json, updated_at FROM settings').all();
+  const map = new Map<string, unknown>();
+  for (const row of rows) {
+    try {
+      map.set(row.key, JSON.parse(row.value_json));
+    } catch {
+      // Ignore corrupted JSON and fall back to default
+    }
+  }
+  return map;
+}
+
+export function getRawSettings(db: Database): RawSettings {
+  const stored = readStoredMap(db);
+
+  const aiostreamsManifestUrl =
+    typeof stored.get('aiostreamsManifestUrl') === 'string'
+      ? (stored.get('aiostreamsManifestUrl') as string)
+      : DEFAULT_RAW_SETTINGS.aiostreamsManifestUrl;
+
+  const jellyfinEnabled =
+    typeof stored.get('jellyfinEnabled') === 'boolean'
+      ? (stored.get('jellyfinEnabled') as boolean)
+      : DEFAULT_RAW_SETTINGS.jellyfinEnabled;
+
+  const jellyfinUrl =
+    typeof stored.get('jellyfinUrl') === 'string'
+      ? (stored.get('jellyfinUrl') as string)
+      : DEFAULT_RAW_SETTINGS.jellyfinUrl;
+
+  const jellyfinApiKey =
+    typeof stored.get('jellyfinApiKey') === 'string'
+      ? (stored.get('jellyfinApiKey') as string)
+      : DEFAULT_RAW_SETTINGS.jellyfinApiKey;
+
+  const jellyfinNamingEnabled =
+    typeof stored.get('jellyfinNamingEnabled') === 'boolean'
+      ? (stored.get('jellyfinNamingEnabled') as boolean)
+      : DEFAULT_RAW_SETTINGS.jellyfinNamingEnabled;
+
+  const rawRoots = stored.get('libraryRoots');
+  const parsedRoots = z.array(libraryRootSchema).safeParse(rawRoots);
+  const libraryRoots = parsedRoots.success ? parsedRoots.data : DEFAULT_RAW_SETTINGS.libraryRoots;
+
+  const maxConcurrentDownloads =
+    typeof stored.get('maxConcurrentDownloads') === 'number'
+      ? (stored.get('maxConcurrentDownloads') as number)
+      : DEFAULT_RAW_SETTINGS.maxConcurrentDownloads;
+
+  const downloadSplit =
+    typeof stored.get('downloadSplit') === 'number'
+      ? (stored.get('downloadSplit') as number)
+      : DEFAULT_RAW_SETTINGS.downloadSplit;
+
+  const downloadSpeedLimit =
+    typeof stored.get('downloadSpeedLimit') === 'string'
+      ? (stored.get('downloadSpeedLimit') as string)
+      : DEFAULT_RAW_SETTINGS.downloadSpeedLimit;
+
+  const cachedOnlyDefault =
+    typeof stored.get('cachedOnlyDefault') === 'boolean'
+      ? (stored.get('cachedOnlyDefault') as boolean)
+      : DEFAULT_RAW_SETTINGS.cachedOnlyDefault;
+
+  return {
+    aiostreamsManifestUrl,
+    jellyfinEnabled,
+    jellyfinUrl,
+    jellyfinApiKey,
+    jellyfinNamingEnabled,
+    libraryRoots,
+    maxConcurrentDownloads,
+    downloadSplit,
+    downloadSpeedLimit,
+    cachedOnlyDefault,
+  };
+}
+
+export function toPublicSettings(raw: RawSettings): PublicSettings {
+  return {
+    hasAIOStreamsUrl: Boolean(raw.aiostreamsManifestUrl),
+    aiostreamsHostHint: maskManifestHost(raw.aiostreamsManifestUrl),
+    jellyfinEnabled: raw.jellyfinEnabled,
+    jellyfinUrl: raw.jellyfinUrl,
+    hasJellyfinApiKey: Boolean(raw.jellyfinApiKey),
+    jellyfinNamingEnabled: raw.jellyfinNamingEnabled,
+    libraryRoots: raw.libraryRoots,
+    maxConcurrentDownloads: raw.maxConcurrentDownloads,
+    downloadSplit: raw.downloadSplit,
+    downloadSpeedLimit: raw.downloadSpeedLimit,
+    cachedOnlyDefault: raw.cachedOnlyDefault,
+  };
+}
+
+export function getKnownSecrets(db: Database, config?: AppConfig): string[] {
+  const secrets: string[] = [];
+  try {
+    const raw = getRawSettings(db);
+    if (raw.aiostreamsManifestUrl) secrets.push(raw.aiostreamsManifestUrl);
+    if (raw.jellyfinApiKey) secrets.push(raw.jellyfinApiKey);
+  } catch {
+    // Database may be closed during shutdown
+  }
+  if (config?.adminPassword) secrets.push(config.adminPassword);
+  if (config?.aria2RpcSecret) secrets.push(config.aria2RpcSecret);
+  return secrets;
+}
+
+function upsertSetting(db: Database, key: string, value: unknown, now: number): void {
+  db.query(
+    `INSERT INTO settings (key, value_json, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+  ).run(key, JSON.stringify(value), now);
+}
+
+export function createSettingsRouter(
+  deps: SettingsRouterDeps,
+): Hono<{ Variables: AuthVariables }> {
+  const { db } = deps;
+  const router = new Hono<{ Variables: AuthVariables }>();
+  const requireAuth = createRequireAuth(db);
+  const requireAdmin = createRequireAdmin();
+
+  router.use('*', requireAuth, requireAdmin);
+
+  router.get('/', (c) => {
+    const raw = getRawSettings(db);
+    return c.json({ settings: toPublicSettings(raw) }, 200);
+  });
+
+  router.put('/', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = putSettingsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid settings payload' },
+        400,
+      );
+    }
+
+    const input = parsed.data;
+    const now = Date.now();
+
+    const updatedRaw = withImmediateTx(db, () => {
+      const current = getRawSettings(db);
+
+      let nextManifestUrl = current.aiostreamsManifestUrl;
+      if (input.clearAIOStreamsUrl) {
+        nextManifestUrl = null;
+      } else if (
+        typeof input.aiostreamsManifestUrl === 'string' &&
+        input.aiostreamsManifestUrl.trim().length > 0
+      ) {
+        nextManifestUrl = input.aiostreamsManifestUrl.trim();
+      }
+
+      let nextJellyfinApiKey = current.jellyfinApiKey;
+      if (input.clearJellyfinApiKey) {
+        nextJellyfinApiKey = null;
+      } else if (
+        typeof input.jellyfinApiKey === 'string' &&
+        input.jellyfinApiKey.trim().length > 0
+      ) {
+        nextJellyfinApiKey = input.jellyfinApiKey.trim();
+      }
+
+      let nextJellyfinUrl = current.jellyfinUrl;
+      if (input.jellyfinUrl !== undefined) {
+        if (input.jellyfinUrl === null || input.jellyfinUrl.trim() === '') {
+          nextJellyfinUrl = null;
+        } else {
+          nextJellyfinUrl = input.jellyfinUrl.trim();
+        }
+      }
+
+      const next: RawSettings = {
+        aiostreamsManifestUrl: nextManifestUrl,
+        jellyfinEnabled: input.jellyfinEnabled ?? current.jellyfinEnabled,
+        jellyfinUrl: nextJellyfinUrl,
+        jellyfinApiKey: nextJellyfinApiKey,
+        jellyfinNamingEnabled: input.jellyfinNamingEnabled ?? current.jellyfinNamingEnabled,
+        libraryRoots: input.libraryRoots ?? current.libraryRoots,
+        maxConcurrentDownloads: input.maxConcurrentDownloads ?? current.maxConcurrentDownloads,
+        downloadSplit: input.downloadSplit ?? current.downloadSplit,
+        downloadSpeedLimit: input.downloadSpeedLimit ?? current.downloadSpeedLimit,
+        cachedOnlyDefault: input.cachedOnlyDefault ?? current.cachedOnlyDefault,
+      };
+
+      for (const [key, value] of Object.entries(next)) {
+        upsertSetting(db, key, value, now);
+      }
+
+      return next;
+    });
+
+    return c.json({ settings: toPublicSettings(updatedRaw) }, 200);
+  });
+
+  return router;
+}

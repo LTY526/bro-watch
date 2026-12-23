@@ -1,0 +1,341 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  backupDatabase,
+  checkDatabaseHealth,
+  openDatabase,
+  runMigrations,
+  withImmediateTx,
+  type Migration,
+} from '../src/db';
+import {
+  maskManifestHost,
+  redactSecrets,
+  sanitizeErrorMessage,
+} from '../src/security/redact';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = 'bro-watch-db-'): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('SQLite database initialization and migrations', () => {
+  test('opens file DB with WAL mode, foreign keys ON, busy_timeout 5000, and creates all tables', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'bro-watch.db');
+    const db = openDatabase(dbPath, { backupDir: path.join(dir, 'backups') });
+
+    try {
+      const journalMode = db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
+      const foreignKeys = db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get();
+      const busyTimeout = db.query<{ timeout: number }, []>('PRAGMA busy_timeout').get();
+
+      expect(journalMode?.journal_mode.toLowerCase()).toBe('wal');
+      expect(foreignKeys?.foreign_keys).toBe(1);
+      expect(busyTimeout?.timeout).toBe(5000);
+
+      const tables = db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .all()
+        .map((row) => row.name);
+
+      expect(tables).toEqual([
+        'downloads',
+        'event_jobs',
+        'idempotency_keys',
+        'request_items',
+        'requests',
+        'schema_migrations',
+        'sessions',
+        'settings',
+        'users',
+      ]);
+
+      expect(checkDatabaseHealth(db)).toEqual({ ok: true });
+    } finally {
+      db.close();
+    }
+  });
+
+  test('migrations are idempotent on repeated openDatabase calls', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'bro-watch.db');
+
+    const db1 = openDatabase(dbPath, { backupDir: path.join(dir, 'backups') });
+    const count1 = db1
+      .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM schema_migrations')
+      .get();
+    db1.close();
+
+    const db2 = openDatabase(dbPath, { backupDir: path.join(dir, 'backups') });
+    const count2 = db2
+      .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM schema_migrations')
+      .get();
+    db2.close();
+
+    expect(count1?.count).toBeGreaterThanOrEqual(1);
+    expect(count2?.count).toBe(count1?.count);
+  });
+
+  test('enforces UNIQUE(request_id, season_key, episode_key) including (-1, -1) movie sentinel and FK cascades', () => {
+    const db = openDatabase(':memory:');
+    const now = Date.now();
+
+    try {
+      const userId = Number(
+        db
+          .query(
+            'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+      );
+
+      const reqId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, 'movie', 'tt1375666', 'Inception', 'pending', 1, ?, ?)`,
+          )
+          .run(userId, now, now).lastInsertRowid,
+      );
+
+      db.query(
+        `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+         VALUES (?, -1, -1, 'pending', ?, ?)`,
+      ).run(reqId, now, now);
+
+      expect(() => {
+        db.query(
+          `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+           VALUES (?, -1, -1, 'pending', ?, ?)`,
+        ).run(reqId, now, now);
+      }).toThrow();
+
+      // Episode keys (1, 1) and (1, 2) are distinct
+      db.query(
+        `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+         VALUES (?, 1, 1, 'pending', ?, ?)`,
+      ).run(reqId, now, now);
+      db.query(
+        `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+         VALUES (?, 1, 2, 'pending', ?, ?)`,
+      ).run(reqId, now, now);
+
+      // Deleting user cascades to requests and request_items
+      db.query('DELETE FROM users WHERE id = ?').run(userId);
+      const remainingItems = db
+        .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM request_items')
+        .get();
+      expect(remainingItems?.count).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('withImmediateTx commits, rolls back on error, supports nested savepoints, and rejects async callbacks', () => {
+    const db = openDatabase(':memory:');
+    const now = Date.now();
+
+    try {
+      withImmediateTx(db, () => {
+        db.query(
+          'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+        ).run('k1', '"v1"', now);
+      });
+
+      expect(() => {
+        withImmediateTx(db, () => {
+          db.query(
+            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+          ).run('k2', '"v2"', now);
+          throw new Error('rollback outer');
+        });
+      }).toThrow('rollback outer');
+
+      // Nested savepoint: inner error caught preserves outer work
+      withImmediateTx(db, () => {
+        db.query(
+          'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+        ).run('k3', '"v3"', now);
+
+        try {
+          withImmediateTx(db, () => {
+            db.query(
+              'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+            ).run('k4', '"v4"', now);
+            throw new Error('rollback inner');
+          });
+        } catch {
+          // caught inner failure
+        }
+      });
+
+      // Async callback inside withImmediateTx must throw and rollback
+      expect(() => {
+        withImmediateTx(db, (async () => {
+          db.query(
+            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
+          ).run('k5', '"v5"', now);
+        }) as unknown as () => void);
+      }).toThrow();
+
+      const keys = db
+        .query<{ key: string }, []>('SELECT key FROM settings ORDER BY key')
+        .all()
+        .map((r) => r.key);
+      expect(keys).toEqual(['k1', 'k3']);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('creates a VACUUM INTO pre-migration backup when applying pending migrations to an existing DB', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'bro-watch.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const db = openDatabase(dbPath, { backupDir });
+    const now = Date.now();
+    db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+      'marker',
+      '"before-v2"',
+      now,
+    );
+
+    const extraMigrations: Migration[] = [
+      {
+        version: 999,
+        name: 'test_add_dummy_table',
+        up(targetDb) {
+          targetDb.run('CREATE TABLE dummy_test_v999 (id INTEGER PRIMARY KEY)');
+        },
+      },
+    ];
+
+    const applied = runMigrations(db, {
+      dbPath,
+      backupDir,
+      extraMigrations,
+    });
+    db.close();
+
+    expect(applied).toEqual([999]);
+    expect(existsSync(backupDir)).toBe(true);
+    const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+    expect(backups.length).toBe(1);
+
+    const backupDb = new Database(path.join(backupDir, backups[0]!), { readonly: true });
+    try {
+      const marker = backupDb
+        .query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?')
+        .get('marker');
+      expect(marker?.value_json).toBe('"before-v2"');
+
+      const dummyTable = backupDb
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dummy_test_v999'",
+        )
+        .get();
+      expect(dummyTable).toBeNull();
+    } finally {
+      backupDb.close();
+    }
+  });
+
+  test('backupDatabase creates a readable online snapshot via VACUUM INTO', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'source.db');
+    const snapshotPath = path.join(dir, 'snapshots', 'snap.db');
+    const db = openDatabase(dbPath);
+    db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+      'snapKey',
+      'true',
+      Date.now(),
+    );
+
+    backupDatabase(db, snapshotPath);
+    db.close();
+
+    const snap = new Database(snapshotPath, { readonly: true });
+    try {
+      const row = snap
+        .query<{ value_json: string }, [string]>('SELECT value_json FROM settings WHERE key = ?')
+        .get('snapKey');
+      expect(row?.value_json).toBe('true');
+    } finally {
+      snap.close();
+    }
+  });
+});
+
+describe('Secret redaction and host masking', () => {
+  test('redactSecrets scrubs configured manifest URLs, stream tokens, headers, and query params', () => {
+    const manifestUrl = 'https://addon.example.com/secret-config-blob-xyz987/manifest.json?apikey=myAddonKey123';
+    const jellyfinKey = 'jf_super_secret_api_key_999';
+
+    const rawLog = [
+      `Failed fetching ${manifestUrl}`,
+      `Base prefix https://addon.example.com/secret-config-blob-xyz987/stream/movie/tt1375666.json`,
+      `Stream URL https://cdn.example.net/dl/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6/movie.mkv?token=signedTok777&sig=hmac999`,
+      `Proxy auth https://alice:s3cr3tPass@proxy.example.com:8080/path`,
+      `Authorization: MediaBrowser Token="${jellyfinKey}"`,
+      `Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`,
+      `X-Emby-Token: ${jellyfinKey}`,
+      `Cookie: bw_session=opaque_session_token_value_12345`,
+      `{"x-emby-token":"${jellyfinKey}","authorization":"Bearer tok123"}`,
+    ].join('\n');
+
+    const scrubbed = redactSecrets(rawLog, [manifestUrl, jellyfinKey]);
+
+    expect(scrubbed).not.toContain('secret-config-blob-xyz987');
+    expect(scrubbed).not.toContain('myAddonKey123');
+    expect(scrubbed).not.toContain('jf_super_secret_api_key_999');
+    expect(scrubbed).not.toContain('signedTok777');
+    expect(scrubbed).not.toContain('hmac999');
+    expect(scrubbed).not.toContain('s3cr3tPass');
+    expect(scrubbed).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(scrubbed).not.toContain('opaque_session_token_value_12345');
+    expect(scrubbed).not.toContain('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6');
+    expect(scrubbed).toContain('[REDACTED]');
+  });
+
+  test('sanitizeErrorMessage scrubs secrets from Error objects', () => {
+    const secretKey = 'very-secret-jellyfin-key-888';
+    const err = new Error(
+      `Upstream 502 from https://media.example.org/Library/Refresh?api_key=${secretKey} (X-Emby-Token: ${secretKey})`,
+    );
+
+    const safe = sanitizeErrorMessage(err, [secretKey]);
+    expect(safe).not.toContain(secretKey);
+    expect(safe).toContain('[REDACTED]');
+  });
+
+  test('maskManifestHost extracts host safely without credentials, path, or query', () => {
+    expect(
+      maskManifestHost('https://user:pass@addon.example.com:8443/very/secret/manifest.json?key=abc'),
+    ).toBe('addon.example.com:8443');
+    expect(maskManifestHost('https://addon.example.com/secret/manifest.json')).toBe(
+      'addon.example.com',
+    );
+    expect(maskManifestHost('not-a-valid-url')).toBeNull();
+    expect(maskManifestHost('')).toBeNull();
+    expect(maskManifestHost(null)).toBeNull();
+  });
+});
