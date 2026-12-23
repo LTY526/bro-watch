@@ -111,7 +111,7 @@ export interface SourcePickerContext {
         (click)="close()"
       >
         <div
-          class="flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:max-h-[88vh] sm:max-w-4xl sm:rounded-2xl"
+          class="flex max-h-[min(92dvh,calc(100dvh-env(safe-area-inset-top,0px)-1rem))] w-full flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:max-h-[88vh] sm:max-w-4xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Stream Source Picker"
@@ -853,7 +853,7 @@ export interface SourcePickerContext {
           (click)="collisionModalMessage.set(null)"
         >
           <div
-            class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+            class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
             role="dialog"
             aria-modal="true"
             aria-label="Destination Already Exists"

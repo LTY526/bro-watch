@@ -86,7 +86,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
     <div class="flex min-h-dvh w-full bg-background text-foreground">
       <!-- Desktop Collapsible Sidebar -->
       <aside
-        class="hidden md:flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200"
+        class="hidden md:flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar pt-safe pb-safe pl-safe transition-[width] duration-200"
         [class]="sidebarCollapsed() ? 'w-16' : 'w-56'"
         aria-label="Primary navigation"
       >
@@ -265,7 +265,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
       <!-- Main Column -->
       <div class="flex min-w-0 flex-1 flex-col">
         <!-- Sticky Topbar + Mobile Scrollable Tab Strip -->
-        <header class="sticky top-0 z-30 border-b border-border bg-background/95 backdrop-blur-md">
+        <header class="sticky top-0 z-30 border-b border-border bg-background/95 pt-safe pl-safe pr-safe backdrop-blur-md md:pl-0">
           <div class="flex h-14 items-center gap-2.5 px-3.5 sm:px-5">
             <a
               routerLink="/search"
@@ -367,7 +367,9 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
         </header>
 
         <!-- Main Routed View -->
-        <main class="mx-auto w-full max-w-6xl flex-1 p-4 sm:p-6">
+        <main
+          class="mx-auto w-full max-w-6xl flex-1 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pl-[calc(1rem+env(safe-area-inset-left,0px))] pr-[calc(1rem+env(safe-area-inset-right,0px))] sm:pt-6 sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] sm:pl-[calc(1.5rem+env(safe-area-inset-left,0px))] sm:pr-[calc(1.5rem+env(safe-area-inset-right,0px))] md:pl-6"
+        >
           <router-outlet />
         </main>
       </div>
@@ -380,7 +382,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
         (click)="queueState.closeSheet()"
       >
         <div
-          class="flex max-h-[85dvh] w-full flex-col rounded-t-2xl border-t border-border bg-card shadow-2xl sm:h-full sm:max-h-full sm:max-w-md sm:rounded-none sm:border-t-0 sm:border-l"
+          class="flex max-h-[85dvh] w-full flex-col rounded-t-2xl border-t border-border bg-card pb-safe shadow-2xl sm:h-full sm:max-h-full sm:max-w-md sm:rounded-none sm:border-t-0 sm:border-l sm:pt-safe sm:pr-safe"
           role="dialog"
           aria-modal="true"
           aria-label="Live Downloads Queue"
@@ -461,7 +463,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
         (click)="accountSheetOpen.set(false)"
       >
         <div
-          class="flex w-full max-w-sm flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex w-full max-w-sm flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Account"

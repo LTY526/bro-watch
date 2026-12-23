@@ -261,7 +261,7 @@ const MIN_PASSWORD_LENGTH = 8;
         (click)="closeCreateDialog()"
       >
         <div
-          class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Create User"
@@ -365,7 +365,7 @@ const MIN_PASSWORD_LENGTH = 8;
         (click)="closeEditDialog()"
       >
         <div
-          class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Edit User"
@@ -464,7 +464,7 @@ const MIN_PASSWORD_LENGTH = 8;
         (click)="closeDeleteDialog()"
       >
         <div
-          class="flex w-full max-w-sm flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex w-full max-w-sm flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Delete User"

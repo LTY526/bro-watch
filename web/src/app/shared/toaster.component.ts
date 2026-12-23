@@ -28,7 +28,7 @@ import { ToastService } from '../core/toast.service';
   template: `
     @if (toast.toasts().length > 0) {
       <div
-        class="pointer-events-none fixed inset-x-3 bottom-4 z-50 flex flex-col items-center gap-2 sm:inset-x-auto sm:right-5 sm:bottom-5 sm:items-end"
+        class="pointer-events-none fixed inset-x-3 bottom-[calc(1rem+env(safe-area-inset-bottom,0px))] z-50 flex flex-col items-center gap-2 sm:inset-x-auto sm:right-[calc(1.25rem+env(safe-area-inset-right,0px))] sm:bottom-[calc(1.25rem+env(safe-area-inset-bottom,0px))] sm:items-end"
         aria-live="polite"
       >
         @for (item of toast.toasts(); track item.id) {

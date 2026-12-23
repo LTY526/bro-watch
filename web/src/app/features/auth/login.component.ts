@@ -39,8 +39,10 @@ import { BrandMarkComponent } from '../../shared/brand-mark.component';
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <div class="relative flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-10">
-      <div class="absolute right-4 top-4">
+    <div
+      class="relative flex min-h-dvh flex-col items-center justify-center bg-background pt-[calc(2.5rem+env(safe-area-inset-top,0px))] pb-[calc(2.5rem+env(safe-area-inset-bottom,0px))] pl-[calc(1rem+env(safe-area-inset-left,0px))] pr-[calc(1rem+env(safe-area-inset-right,0px))]"
+    >
+      <div class="absolute top-[calc(1rem+env(safe-area-inset-top,0px))] right-[calc(1rem+env(safe-area-inset-right,0px))]">
         <button
           hlmBtn
           type="button"

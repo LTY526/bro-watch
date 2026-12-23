@@ -540,7 +540,7 @@ import {
         (click)="externalModalReq.set(null)"
       >
         <div
-          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Mark Fulfilled Externally"
@@ -629,7 +629,7 @@ import {
         (click)="rejectModalReq.set(null)"
       >
         <div
-          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card shadow-2xl sm:rounded-2xl"
+          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Reject Request"
