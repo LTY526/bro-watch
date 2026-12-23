@@ -6,7 +6,7 @@
     "start": "bunx --bun ng serve --proxy-config proxy.conf.json",
     "build": "bunx --bun ng build",
     "watch": "bunx --bun ng build --watch --configuration development",
-    "test": "bunx --bun ng test"
+    "test": "bun test"
   },
   "private": true,
   "packageManager": "bun@1.5.0",
