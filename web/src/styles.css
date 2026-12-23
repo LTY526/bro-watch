@@ -111,6 +111,25 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
+.pwa-status-bar-guard {
+  display: none;
+}
+
+@media (display-mode: standalone) {
+  .pwa-status-bar-guard {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    width: 100%;
+    height: env(safe-area-inset-top, 0px);
+    background-color: var(--background);
+    z-index: 40;
+    pointer-events: none;
+  }
+}
+
 .accent-mark-border-l {
   border-left: 3px solid var(--accent-mark);
 }

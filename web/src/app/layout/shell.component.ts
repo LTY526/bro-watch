@@ -265,7 +265,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
       <!-- Main Column -->
       <div class="flex min-w-0 flex-1 flex-col">
         <!-- Sticky Topbar + Mobile Scrollable Tab Strip -->
-        <header class="sticky top-0 z-30 border-b border-border bg-background/95 pt-safe pl-safe pr-safe backdrop-blur-md md:pl-0">
+        <header class="sticky top-0 z-30 border-b border-border bg-background pt-safe pl-safe pr-safe md:pl-0">
           <div class="flex h-14 items-center gap-2.5 px-3.5 sm:px-5">
             <a
               routerLink="/search"
