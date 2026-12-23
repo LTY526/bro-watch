@@ -439,7 +439,7 @@ export class DownloadsComponent implements OnInit, OnDestroy {
         );
       }
     } finally {
-      if (seq === this.historyLoadSeq && !silent) {
+      if (seq === this.historyLoadSeq) {
         this.loadingHistory.set(false);
       }
     }

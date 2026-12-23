@@ -915,7 +915,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
         );
       }
     } finally {
-      if (seq === this.loadSeq && !silent) {
+      if (seq === this.loadSeq) {
         this.loading.set(false);
       }
     }

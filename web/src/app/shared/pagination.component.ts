@@ -70,10 +70,11 @@ export {
                   type="button"
                   size="sm"
                   class="h-8 min-w-8 px-2.5 text-xs tabular-nums"
+                  [class.cursor-default]="token.page === safePage()"
                   [variant]="token.page === safePage() ? 'default' : 'outline'"
                   [attr.aria-label]="'Page ' + token.page"
                   [attr.aria-current]="token.page === safePage() ? 'page' : null"
-                  [disabled]="disabled() || token.page === safePage()"
+                  [disabled]="disabled()"
                   (click)="selectPage(token.page)"
                 >
                   {{ token.page }}
