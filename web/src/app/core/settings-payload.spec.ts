@@ -1,19 +1,32 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  DEFAULT_ADMIN_DIGEST,
+  DEFAULT_USER_DIGEST,
+  MAX_ADMIN_EMAIL_RECIPIENTS,
+  type NotificationsSettingsDraft,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
+  buildNotificationsSettingsUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
+  buildTestEmailPayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
   formatSpeedLimitSetting,
+  isValidDailyTime,
+  isValidEmailAddress,
+  normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
+  parseAdminEmailRecipientsInput,
   parseExcludedTagInput,
   parseSpeedLimit,
   slugifyRootId,
   speedLimitToKbps,
+  validateDigestSchedule,
+  validateNotificationsSettingsDraft,
+  validateTestEmailDraft,
 } from './settings-payload';
 
 describe('Write-Only Settings Payload Builders', () => {
@@ -256,5 +269,289 @@ describe('Write-Only Settings Payload Builders', () => {
       defaultDailyCredits: 1000,
       serverTimezone: 'America/New_York',
     });
+  });
+});
+
+function createValidNotificationsDraft(
+  overrides: Partial<NotificationsSettingsDraft> = {},
+): NotificationsSettingsDraft {
+  return {
+    emailEnabled: true,
+    emailProvider: 'resend',
+    emailFromAddress: 'noreply@example.com',
+    emailFromName: 'bro-watch',
+    resendApiKeyInput: '',
+    clearResendApiKey: false,
+    smtpHost: '',
+    smtpPort: 587,
+    smtpSecure: false,
+    smtpUser: '',
+    smtpPassInput: '',
+    clearSmtpPassword: false,
+    adminEmailRecipients: [],
+    adminDigest: { ...DEFAULT_ADMIN_DIGEST },
+    userDigest: { ...DEFAULT_USER_DIGEST },
+    suppressEmailIfReadInApp: true,
+    notifyAdminOnDownloadFailed: false,
+    ...overrides,
+  };
+}
+
+describe('Notifications & Email Settings Validation and Payloads', () => {
+  it('validates email addresses and 24-hour HH:MM daily times strictly', () => {
+    expect(isValidEmailAddress('admin@example.com')).toBe(true);
+    expect(isValidEmailAddress('  user+tag@mail.example.co.uk  ')).toBe(true);
+    expect(isValidEmailAddress('not-an-email')).toBe(false);
+    expect(isValidEmailAddress('missing-domain@')).toBe(false);
+    expect(isValidEmailAddress('bad..dots@example.com')).toBe(false);
+    expect(isValidEmailAddress('bad@example..com')).toBe(false);
+    expect(isValidEmailAddress('bad\r\n@example.com')).toBe(false);
+
+    expect(isValidDailyTime('00:00')).toBe(true);
+    expect(isValidDailyTime('09:05')).toBe(true);
+    expect(isValidDailyTime('23:59')).toBe(true);
+    expect(isValidDailyTime('9:00')).toBe(false);
+    expect(isValidDailyTime('24:00')).toBe(false);
+    expect(isValidDailyTime('12:60')).toBe(false);
+    expect(isValidDailyTime('morning')).toBe(false);
+  });
+
+  it('rejects invalid email addresses, invalid HH:MM times, and maxWaitMinutes < debounceMinutes before submit', () => {
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ emailEnabled: true, emailFromAddress: '   ' }),
+      ),
+    ).toContain('From Address is required');
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ emailEnabled: false, emailFromAddress: '' }),
+      ),
+    ).toBeNull();
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ emailFromAddress: 'invalid-from' }),
+      ),
+    ).toContain('From Address must be a valid email address');
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ adminEmailRecipients: ['good@example.com', 'bad-email'] }),
+      ),
+    ).toContain('Invalid static admin recipient');
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({
+          adminDigest: { ...DEFAULT_ADMIN_DIGEST, debounceMinutes: 30, maxWaitMinutes: 15 },
+        }),
+      ),
+    ).toContain('max wait (15m) must be greater than or equal to the quiet window (30m)');
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({
+          userDigest: { ...DEFAULT_USER_DIGEST, dailyTime: '25:10' },
+        }),
+      ),
+    ).toContain('24-hour HH:MM');
+
+    expect(
+      validateDigestSchedule(
+        { ...DEFAULT_ADMIN_DIGEST, intervalHours: 0 },
+        'Admin digest schedule',
+      ),
+    ).toContain('1 and 24 hours');
+
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ smtpHost: 'smtp bad host' }),
+      ),
+    ).toContain('SMTP Host');
+
+    expect(
+      validateNotificationsSettingsDraft(createValidNotificationsDraft({ smtpPort: 70000 })),
+    ).toContain('SMTP Port');
+
+    const tooMany = Array.from(
+      { length: MAX_ADMIN_EMAIL_RECIPIENTS + 1 },
+      (_, idx) => `admin${idx}@example.com`,
+    );
+    expect(
+      validateNotificationsSettingsDraft(
+        createValidNotificationsDraft({ adminEmailRecipients: tooMany }),
+      ),
+    ).toContain(`At most ${MAX_ADMIN_EMAIL_RECIPIENTS}`);
+  });
+
+  it('builds write-only PUT /api/settings payload omitting blank secrets and enforcing clear* exclusivity', () => {
+    const preservedPayload = buildNotificationsSettingsUpdatePayload(
+      createValidNotificationsDraft({
+        emailFromAddress: '  noreply@example.com  ',
+        emailFromName: '   ',
+        resendApiKeyInput: '   ',
+        clearResendApiKey: false,
+        smtpPassInput: '',
+        clearSmtpPassword: false,
+        adminEmailRecipients: [' Ops@Example.com ', 'ops@example.com', 'Admin2@Example.com'],
+      }),
+    );
+
+    expect(preservedPayload).toEqual({
+      emailEnabled: true,
+      emailProvider: 'resend',
+      emailFromAddress: 'noreply@example.com',
+      emailFromName: 'bro-watch',
+      smtpHost: null,
+      smtpPort: 587,
+      smtpSecure: false,
+      smtpUser: null,
+      adminEmailRecipients: ['ops@example.com', 'admin2@example.com'],
+      adminDigest: { ...DEFAULT_ADMIN_DIGEST },
+      userDigest: { ...DEFAULT_USER_DIGEST },
+      suppressEmailIfReadInApp: true,
+      notifyAdminOnDownloadFailed: false,
+    });
+    expect('resendApiKey' in preservedPayload).toBe(false);
+    expect('clearResendApiKey' in preservedPayload).toBe(false);
+    expect('smtpPass' in preservedPayload).toBe(false);
+    expect('clearSmtpPassword' in preservedPayload).toBe(false);
+
+    const clearPayload = buildNotificationsSettingsUpdatePayload(
+      createValidNotificationsDraft({
+        resendApiKeyInput: 're_ignored_when_clearing',
+        clearResendApiKey: true,
+        smtpPassInput: 'smtp_ignored_when_clearing',
+        clearSmtpPassword: true,
+      }),
+    );
+    expect(clearPayload.clearResendApiKey).toBe(true);
+    expect('resendApiKey' in clearPayload).toBe(false);
+    expect(clearPayload.clearSmtpPassword).toBe(true);
+    expect('smtpPass' in clearPayload).toBe(false);
+
+    const setSecretsPayload = buildNotificationsSettingsUpdatePayload(
+      createValidNotificationsDraft({
+        emailProvider: 'smtp',
+        resendApiKeyInput: '  dummy-resend-key  ',
+        smtpHost: '  relay.example.test  ',
+        smtpPort: 465,
+        smtpSecure: true,
+        smtpUser: '  test-user  ',
+        smtpPassInput: '  dummy-pass-value  ',
+        notifyAdminOnDownloadFailed: true,
+        suppressEmailIfReadInApp: false,
+      }),
+    );
+    expect(setSecretsPayload.resendApiKey).toBe('dummy-resend-key');
+    expect('clearResendApiKey' in setSecretsPayload).toBe(false);
+    expect(setSecretsPayload.smtpHost).toBe('relay.example.test');
+    expect(setSecretsPayload.smtpPort).toBe(465);
+    expect(setSecretsPayload.smtpSecure).toBe(true);
+    expect(setSecretsPayload.smtpUser).toBe('test-user');
+    expect(setSecretsPayload.smtpPass).toBe('dummy-pass-value');
+    expect('clearSmtpPassword' in setSecretsPayload).toBe(false);
+    expect(setSecretsPayload.notifyAdminOnDownloadFailed).toBe(true);
+    expect(setSecretsPayload.suppressEmailIfReadInApp).toBe(false);
+  });
+
+  it('parses and normalizes admin email recipient inputs cleanly', () => {
+    expect(
+      parseAdminEmailRecipientsInput(' Alice@Example.com, bad-addr; bob@example.com\nalice@example.com '),
+    ).toEqual({
+      valid: ['alice@example.com', 'bob@example.com'],
+      invalid: ['bad-addr'],
+    });
+    expect(normalizeAdminEmailRecipients([' A@B.CO ', 'a@b.co', ''])).toEqual(['a@b.co']);
+  });
+
+  it('validates and builds POST /api/settings/test-email payloads with unsaved overrides', () => {
+    expect(
+      validateTestEmailDraft({
+        to: 'bad-to',
+        emailProvider: 'resend',
+        emailFromAddress: 'noreply@example.com',
+        emailFromName: 'bro-watch',
+        resendApiKeyInput: '',
+        clearResendApiKey: false,
+        smtpHost: '',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: '',
+        smtpPassInput: '',
+        clearSmtpPassword: false,
+      }),
+    ).toContain('valid recipient email');
+
+    expect(
+      validateTestEmailDraft({
+        to: 'test@example.com',
+        emailProvider: 'smtp',
+        emailFromAddress: 'noreply@example.com',
+        emailFromName: 'bro-watch',
+        resendApiKeyInput: '',
+        clearResendApiKey: false,
+        smtpHost: '   ',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: '',
+        smtpPassInput: '',
+        clearSmtpPassword: false,
+      }),
+    ).toContain('SMTP Host');
+
+    const resendPayload = buildTestEmailPayload({
+      to: '  test@example.test  ',
+      emailProvider: 'resend',
+      emailFromAddress: '  noreply@example.test  ',
+      emailFromName: '  Bro Watch  ',
+      resendApiKeyInput: '  dummy-test-key  ',
+      clearResendApiKey: false,
+      smtpHost: 'relay.ignored.test',
+      smtpPort: 587,
+      smtpSecure: false,
+      smtpUser: 'test-ignored',
+      smtpPassInput: 'test-ignored',
+      clearSmtpPassword: false,
+    });
+    expect(resendPayload).toEqual({
+      to: 'test@example.test',
+      emailProvider: 'resend',
+      emailFromAddress: 'noreply@example.test',
+      emailFromName: 'Bro Watch',
+      resendApiKey: 'dummy-test-key',
+    });
+    expect('smtpHost' in resendPayload).toBe(false);
+    expect('smtpPass' in resendPayload).toBe(false);
+
+    const smtpClearPayload = buildTestEmailPayload({
+      to: 'test@example.test',
+      emailProvider: 'smtp',
+      emailFromAddress: 'noreply@example.test',
+      emailFromName: '',
+      resendApiKeyInput: 'test-ignored',
+      clearResendApiKey: true,
+      smtpHost: '  relay.example.test  ',
+      smtpPort: 465,
+      smtpSecure: true,
+      smtpUser: '  test-user@example.test  ',
+      smtpPassInput: 'test-ignored',
+      clearSmtpPassword: true,
+    });
+    expect(smtpClearPayload).toEqual({
+      to: 'test@example.test',
+      emailProvider: 'smtp',
+      emailFromAddress: 'noreply@example.test',
+      emailFromName: 'bro-watch',
+      smtpHost: 'relay.example.test',
+      smtpPort: 465,
+      smtpSecure: true,
+      smtpUser: 'test-user@example.test',
+      clearSmtpPassword: true,
+    });
+    expect('smtpPass' in smtpClearPayload).toBe(false);
+    expect('resendApiKey' in smtpClearPayload).toBe(false);
+    expect('clearResendApiKey' in smtpClearPayload).toBe(false);
   });
 });

@@ -1,3 +1,4 @@
+import '@angular/compiler';
 import { describe, expect, it } from 'bun:test';
 import { ApiError } from './api.service';
 import {

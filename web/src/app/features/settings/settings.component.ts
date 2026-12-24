@@ -2,7 +2,12 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
+  lucideBell,
+  lucideBookOpen,
   lucideCheckCircle2,
+  lucideChevronDown,
+  lucideChevronUp,
+  lucideClock,
   lucideCoins,
   lucideEyeOff,
   lucideFolder,
@@ -10,10 +15,13 @@ import {
   lucideGlobe,
   lucideHardDrive,
   lucideInfo,
+  lucideMail,
   lucidePlus,
   lucideRefreshCw,
   lucideRotateCcw,
+  lucideSend,
   lucideServer,
+  lucideShieldAlert,
   lucideTag,
   lucideTrash2,
   lucideX,
@@ -35,12 +43,18 @@ import {
 } from '../../core/credits.utils';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
+  DigestMode,
+  EmailProviderId,
+  EmailTestResult,
   JellyfinLibrariesResponse,
   JellyfinLibraryDTO,
   JellyfinTestResult,
   ManifestTestResult,
   MediaRootInfo,
   MediaRootsResponse,
+  NotificationTargetDTO,
+  NotificationTargetResponse,
+  NotificationTargetsListResponse,
   OutboxJobDTO,
   OutboxListResponse,
   OutboxRetryResponse,
@@ -48,22 +62,33 @@ import type {
   SettingsResponse,
 } from '../../core/models';
 import {
+  DEFAULT_ADMIN_DIGEST,
+  DEFAULT_USER_DIGEST,
+  MAX_ADMIN_EMAIL_RECIPIENTS,
   type LibraryRootDraft,
+  type NotificationsSettingsDraft,
   type SpeedLimitUnit,
+  type TestEmailDraft,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
+  buildNotificationsSettingsUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
+  buildTestEmailPayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
   formatSpeedLimitSetting,
+  normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
+  parseAdminEmailRecipientsInput,
   parseExcludedTagInput,
   parseSpeedLimit,
   slugifyRootId,
   speedLimitToKbps,
+  validateNotificationsSettingsDraft,
+  validateTestEmailDraft,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
 
@@ -91,12 +116,20 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
   ],
   viewProviders: [
     provideIcons({
+      lucideBell,
+      lucideBookOpen,
       lucideCheckCircle2,
+      lucideChevronDown,
+      lucideChevronUp,
+      lucideClock,
       lucideAlertCircle,
       lucideCoins,
       lucideGlobe,
       lucideInfo,
+      lucideMail,
       lucidePlus,
+      lucideSend,
+      lucideShieldAlert,
       lucideTrash2,
       lucideRefreshCw,
       lucideRotateCcw,
@@ -116,7 +149,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
         <div>
           <h1 class="text-xl font-bold tracking-tight">Settings</h1>
           <p class="mt-0.5 text-sm text-muted-foreground">
-            Configure stream addon access, library storage mounts, media server refresh, downloader options, request credits, and background jobs.
+            Configure stream addon access, library storage mounts, media server refresh, downloader options, request credits, notifications &amp; email, and background jobs.
           </p>
         </div>
         <button
@@ -162,6 +195,9 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               </button>
               <button type="button" hlmTabsTrigger="credits" class="px-3 text-xs sm:text-sm">
                 Request Credits
+              </button>
+              <button type="button" hlmTabsTrigger="notifications" class="px-3 text-xs sm:text-sm">
+                Notifications &amp; Email
               </button>
               <button type="button" hlmTabsTrigger="outbox" class="px-3 text-xs sm:text-sm">
                 Background Jobs
@@ -1156,6 +1192,844 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             </div>
           </section>
 
+          <section hlmTabsContent="notifications" hlmCard class="gap-5 p-5">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <ng-icon name="lucideMail" size="17" class="accent-text" />
+                <h2 class="text-base font-semibold">Notifications &amp; Email</h2>
+                <span
+                  hlmBadge
+                  variant="secondary"
+                  class="font-mono text-[10px]"
+                  [class]="
+                    emailEnabled()
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : ''
+                  "
+                >
+                  {{ emailEnabled() ? 'EMAIL ENABLED' : 'IN-APP ONLY' }}
+                </span>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                In-app bell notifications always stream live via SSE. Enable outbound email to send batched digests via Resend or SMTP.
+              </p>
+            </div>
+
+            <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
+              <div>
+                <div class="text-sm font-semibold">Enable Outbound Email Delivery</div>
+                <p class="text-xs text-muted-foreground">
+                  Send debounced or scheduled email digests to opted-in users and admin recipients.
+                </p>
+              </div>
+              <hlm-switch
+                aria-label="Enable outbound email delivery"
+                [checked]="emailEnabled()"
+                (checkedChange)="emailEnabled.set($event); notificationsError.set(null)"
+              />
+            </div>
+
+            @if (notificationsError()) {
+              <div hlmAlert variant="destructive">
+                <ng-icon name="lucideAlertCircle" size="16" />
+                <p hlmAlertDescription class="text-xs">{{ notificationsError() }}</p>
+              </div>
+            }
+
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="text-sm font-semibold text-foreground">Email Provider &amp; Sender</h3>
+                  <p class="text-xs text-muted-foreground">
+                    Choose Resend HTTPS API (recommended for Cloudflare-managed domains) or any generic SMTP relay.
+                  </p>
+                </div>
+                <div class="inline-flex rounded-lg border border-border bg-background/70 p-1">
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="emailProvider() === 'resend' ? 'default' : 'ghost'"
+                    (click)="selectEmailProvider('resend')"
+                  >
+                    Resend API
+                  </button>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="emailProvider() === 'smtp' ? 'default' : 'ghost'"
+                    (click)="selectEmailProvider('smtp')"
+                  >
+                    Generic SMTP
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid gap-4 sm:grid-cols-2">
+                <div class="space-y-1.5">
+                  <label for="email-from-name" class="block text-xs font-medium text-foreground">
+                    From Name
+                  </label>
+                  <input
+                    hlmInput
+                    id="email-from-name"
+                    type="text"
+                    placeholder="bro-watch"
+                    class="w-full text-xs"
+                    [value]="emailFromName()"
+                    (input)="emailFromName.set(asInputValue($event)); notificationsError.set(null); testEmailResult.set(null)"
+                  />
+                </div>
+                <div class="space-y-1.5">
+                  <label for="email-from-address" class="block text-xs font-medium text-foreground">
+                    From Address {{ emailEnabled() ? '(required)' : '(optional while disabled)' }}
+                  </label>
+                  <input
+                    hlmInput
+                    id="email-from-address"
+                    type="email"
+                    autocomplete="off"
+                    placeholder="noreply@yourdomain.com"
+                    class="w-full font-mono text-xs"
+                    [value]="emailFromAddress()"
+                    (input)="emailFromAddress.set(asInputValue($event)); notificationsError.set(null); testEmailResult.set(null)"
+                  />
+                </div>
+              </div>
+
+              @if (emailProvider() === 'resend') {
+                <div class="space-y-3 border-t border-border/60 pt-3.5">
+                  <div class="space-y-2">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <label for="resend-api-key" class="text-xs font-medium text-foreground">
+                        Resend API Key
+                      </label>
+                      @if (s.hasResendApiKey) {
+                        <span
+                          hlmBadge
+                          variant="secondary"
+                          class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                        >
+                          CONFIGURED (WRITE-ONLY)
+                        </span>
+                      } @else {
+                        <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                          NOT SET
+                        </span>
+                      }
+                    </div>
+                    <input
+                      hlmInput
+                      id="resend-api-key"
+                      type="password"
+                      autocomplete="off"
+                      class="w-full font-mono text-xs"
+                      [placeholder]="
+                        s.hasResendApiKey
+                          ? 'Leave blank to keep stored Resend API key'
+                          : 're_xxxxxxxxxxxxxxxxxxxxxxxxx'
+                      "
+                      [disabled]="clearResendApiKey()"
+                      [value]="resendApiKeyInput()"
+                      (input)="onResendApiKeyInput($event)"
+                    />
+                    @if (s.hasResendApiKey) {
+                      <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
+                        <input
+                          type="checkbox"
+                          class="h-4 w-4 rounded border-border accent-cyan-500"
+                          [checked]="clearResendApiKey()"
+                          (change)="onClearResendApiKeyToggle($event)"
+                        />
+                        <span>Clear stored Resend API key on save</span>
+                      </label>
+                    }
+                  </div>
+
+                  <div class="rounded-xl border border-border bg-background/60">
+                    <button
+                      type="button"
+                      class="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-semibold text-foreground transition-colors hover:bg-muted/40"
+                      [attr.aria-expanded]="showCloudflareGuide()"
+                      (click)="showCloudflareGuide.set(!showCloudflareGuide())"
+                    >
+                      <span class="flex items-center gap-2">
+                        <ng-icon name="lucideBookOpen" size="14" class="accent-text shrink-0" />
+                        Cloudflare + Resend Domain Setup Guide (2 min)
+                      </span>
+                      <ng-icon
+                        [name]="showCloudflareGuide() ? 'lucideChevronUp' : 'lucideChevronDown'"
+                        size="14"
+                        class="text-muted-foreground"
+                      />
+                    </button>
+
+                    @if (showCloudflareGuide()) {
+                      <div class="space-y-2.5 border-t border-border/60 px-3.5 py-3 text-xs text-muted-foreground">
+                        <p>
+                          Cloudflare Email Routing only forwards inbound mail. For outbound notifications from your own domain without ISP port 25/587 blocks, pair Cloudflare DNS with Resend's HTTPS API (free tier: 3,000 emails/month, 100/day):
+                        </p>
+                        <ol class="list-decimal space-y-1.5 pl-4 text-foreground/90">
+                          <li>
+                            <strong>Add your domain in Resend:</strong> Sign in to Resend → <em>Domains</em> → <em>Add Domain</em> and enter your Cloudflare domain or a dedicated subdomain such as <code class="rounded bg-muted px-1 py-0.5 font-mono text-[11px]">mail.yourdomain.com</code>.
+                          </li>
+                          <li>
+                            <strong>Approve Cloudflare DNS records:</strong> Click <em>Sign in to Cloudflare</em> inside Resend to publish the required <code class="font-mono text-[11px]">SPF</code> (TXT), <code class="font-mono text-[11px]">DKIM</code> (TXT), and optional <code class="font-mono text-[11px]">DMARC</code> records automatically, then wait for <strong>Verified</strong> status.
+                          </li>
+                          <li>
+                            <strong>Create a sending API key:</strong> Go to Resend → <em>API Keys</em> → <em>Create API Key</em> with <strong>Sending access</strong> scoped to your verified domain and copy the <code class="font-mono text-[11px]">re_…</code> token.
+                          </li>
+                          <li>
+                            <strong>Configure &amp; test below:</strong> Paste the key above, set <strong>From Address</strong> to a matching address on that domain (for example <code class="font-mono text-[11px]">noreply&#64;mail.yourdomain.com</code>), click <strong>Send Test Email</strong>, and save.
+                          </li>
+                        </ol>
+                      </div>
+                    }
+                  </div>
+                </div>
+              } @else {
+                <div class="space-y-3 border-t border-border/60 pt-3.5">
+                  <div class="grid gap-4 sm:grid-cols-3">
+                    <div class="space-y-1.5 sm:col-span-2">
+                      <label for="smtp-host" class="block text-xs font-medium text-foreground">
+                        SMTP Host
+                      </label>
+                      <input
+                        hlmInput
+                        id="smtp-host"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="smtp.example.com"
+                        class="w-full font-mono text-xs"
+                        [value]="smtpHost()"
+                        (input)="smtpHost.set(asInputValue($event)); notificationsError.set(null); testEmailResult.set(null)"
+                      />
+                    </div>
+                    <div class="space-y-1.5">
+                      <label for="smtp-port" class="block text-xs font-medium text-foreground">
+                        SMTP Port (1–65535)
+                      </label>
+                      <input
+                        hlmInput
+                        id="smtp-port"
+                        type="number"
+                        min="1"
+                        max="65535"
+                        step="1"
+                        class="w-full font-mono text-xs"
+                        [value]="smtpPortInput()"
+                        (input)="smtpPortInput.set(asInputValue($event)); notificationsError.set(null); testEmailResult.set(null)"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-background/60 px-3.5 py-2.5">
+                    <div>
+                      <div class="text-xs font-semibold text-foreground">Use Implicit TLS / SSL (SMTPS)</div>
+                      <p class="text-[11px] text-muted-foreground">
+                        Enable for port 465 (SMTPS). Leave off for port 587 (STARTTLS) or local relays.
+                      </p>
+                    </div>
+                    <hlm-switch
+                      aria-label="Use implicit TLS for SMTP"
+                      [checked]="smtpSecure()"
+                      (checkedChange)="smtpSecure.set($event); notificationsError.set(null); testEmailResult.set(null)"
+                    />
+                  </div>
+
+                  <div class="grid gap-4 sm:grid-cols-2">
+                    <div class="space-y-1.5">
+                      <label for="smtp-user" class="block text-xs font-medium text-foreground">
+                        SMTP Username (optional)
+                      </label>
+                      <input
+                        hlmInput
+                        id="smtp-user"
+                        type="text"
+                        autocomplete="off"
+                        placeholder="Leave blank for unauthenticated relay"
+                        class="w-full font-mono text-xs"
+                        [value]="smtpUser()"
+                        (input)="smtpUser.set(asInputValue($event)); notificationsError.set(null); testEmailResult.set(null)"
+                      />
+                    </div>
+
+                    <div class="space-y-1.5">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <label for="smtp-pass" class="text-xs font-medium text-foreground">
+                          SMTP Password (optional)
+                        </label>
+                        @if (s.hasSmtpPassword) {
+                          <span
+                            hlmBadge
+                            variant="secondary"
+                            class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                          >
+                            CONFIGURED (WRITE-ONLY)
+                          </span>
+                        } @else {
+                          <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                            NOT SET
+                          </span>
+                        }
+                      </div>
+                      <input
+                        hlmInput
+                        id="smtp-pass"
+                        type="password"
+                        autocomplete="off"
+                        class="w-full font-mono text-xs"
+                        [placeholder]="
+                          s.hasSmtpPassword
+                            ? 'Leave blank to keep stored SMTP password'
+                            : 'Optional SMTP password'
+                        "
+                        [disabled]="clearSmtpPassword()"
+                        [value]="smtpPassInput()"
+                        (input)="onSmtpPassInput($event)"
+                      />
+                      @if (s.hasSmtpPassword) {
+                        <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
+                          <input
+                            type="checkbox"
+                            class="h-4 w-4 rounded border-border accent-cyan-500"
+                            [checked]="clearSmtpPassword()"
+                            (change)="onClearSmtpPasswordToggle($event)"
+                          />
+                          <span>Clear stored SMTP password on save</span>
+                        </label>
+                      }
+                    </div>
+                  </div>
+                </div>
+              }
+            </div>
+
+            <div class="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-0.5">
+                <div class="flex items-center gap-2">
+                  <ng-icon name="lucideSend" size="14" class="text-muted-foreground" />
+                  <h3 class="text-sm font-semibold text-foreground">Send Test Email</h3>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  Tests your current unsaved provider, sender, and credential fields (or stored secrets if blank) without saving.
+                </p>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  hlmInput
+                  id="test-email-to"
+                  type="email"
+                  autocomplete="off"
+                  placeholder="recipient@example.com"
+                  class="min-w-[220px] flex-1 font-mono text-xs"
+                  [value]="testEmailTo()"
+                  (input)="testEmailTo.set(asInputValue($event)); testEmailValidationError.set(null); testEmailResult.set(null)"
+                  (keydown.enter)="sendTestEmail()"
+                />
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  [disabled]="testingEmail() || testEmailTo().trim().length === 0"
+                  (click)="sendTestEmail()"
+                >
+                  <ng-icon name="lucideSend" size="13" />
+                  {{ testingEmail() ? 'Sending…' : 'Send Test Email' }}
+                </button>
+              </div>
+
+              @if (myAdminEmailTargets().length > 0) {
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span>Quick fill:</span>
+                  @for (target of myAdminEmailTargets(); track target.id) {
+                    <button
+                      type="button"
+                      class="rounded-md border border-border bg-background/70 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-muted"
+                      (click)="testEmailTo.set(target.target); testEmailValidationError.set(null); testEmailResult.set(null)"
+                    >
+                      {{ target.target }}
+                    </button>
+                  }
+                </div>
+              }
+
+              @if (testEmailValidationError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="15" />
+                  <p hlmAlertDescription class="text-xs">{{ testEmailValidationError() }}</p>
+                </div>
+              }
+
+              @if (testEmailResult(); as result) {
+                @if (result.ok) {
+                  <div hlmAlert class="border-emerald-500/40 bg-emerald-500/10">
+                    <ng-icon name="lucideCheckCircle2" size="16" class="text-emerald-500" />
+                    <h4 hlmAlertTitle>Test email sent</h4>
+                    <p hlmAlertDescription class="text-xs">
+                      Delivered via {{ result.provider === 'smtp' ? 'SMTP' : 'Resend' }} to
+                      <code class="font-mono text-foreground">{{ testEmailTo().trim() }}</code>.
+                    </p>
+                  </div>
+                } @else {
+                  <div hlmAlert variant="destructive">
+                    <ng-icon name="lucideAlertCircle" size="16" />
+                    <h4 hlmAlertTitle>Test email failed</h4>
+                    <p hlmAlertDescription class="text-xs">
+                      {{ result.error || 'Unable to send test email.' }}
+                    </p>
+                  </div>
+                }
+              }
+            </div>
+
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <ng-icon name="lucideBell" size="15" class="text-muted-foreground" />
+                  <h3 class="text-sm font-semibold text-foreground">Admin Alert Recipients</h3>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  New media request alerts (and optional download-failure alerts) are sent to admin saved email targets opted into alerts, plus any static fallback addresses below.
+                </p>
+              </div>
+
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="text-xs font-semibold text-foreground">
+                      Your Saved Email Targets ({{ optedInAdminTargetsCount() }}/{{ myAdminEmailTargets().length }} opted into admin alerts)
+                    </div>
+                    <p class="text-[11px] text-muted-foreground">
+                      Per-admin alerts are suppressed automatically when you read them in the notification bell. Add or remove addresses in the topbar <strong>Account</strong> menu; other admin accounts manage their own alert targets there too.
+                    </p>
+                  </div>
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    [disabled]="loadingAdminTargets()"
+                    (click)="loadAdminEmailTargets()"
+                  >
+                    <ng-icon
+                      name="lucideRefreshCw"
+                      size="12"
+                      [class.animate-spin]="loadingAdminTargets()"
+                    />
+                    Refresh
+                  </button>
+                </div>
+
+                @if (myAdminEmailTargets().length === 0) {
+                  <div class="rounded-lg border border-dashed border-border bg-background/50 px-3 py-3 text-xs text-muted-foreground">
+                    You have no saved email addresses yet. Open the <strong>Account</strong> menu in the top bar to save up to 5 email addresses and opt them into admin alerts.
+                  </div>
+                } @else {
+                  <div class="space-y-2">
+                    @for (target of myAdminEmailTargets(); track target.id) {
+                      <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3 py-2.5">
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <span class="truncate font-mono text-xs font-medium text-foreground">
+                              {{ target.target }}
+                            </span>
+                            @if (target.label) {
+                              <span hlmBadge variant="secondary" class="text-[10px]">
+                                {{ target.label }}
+                              </span>
+                            }
+                            @if (target.isDefault) {
+                              <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                                DEFAULT
+                              </span>
+                            }
+                          </div>
+                        </div>
+                        <div class="flex items-center gap-2">
+                          <span class="text-[11px] text-muted-foreground">Admin alerts</span>
+                          <hlm-switch
+                            [attr.aria-label]="'Toggle admin alerts for ' + target.target"
+                            [checked]="target.receiveAdminAlerts"
+                            [disabled]="updatingTargetId() === target.id"
+                            (checkedChange)="toggleMyAdminTargetAlert(target, $event)"
+                          />
+                        </div>
+                      </div>
+                    }
+                  </div>
+                }
+              </div>
+
+              <div class="space-y-2.5 border-t border-border/60 pt-3.5">
+                <div>
+                  <label for="static-admin-recipient-input" class="block text-xs font-semibold text-foreground">
+                    Static Fallback Email Recipients (optional, max {{ maxAdminRecipients }})
+                  </label>
+                  <p class="text-[11px] text-muted-foreground">
+                    Shared addresses (such as a household alias or ops inbox) deduplicated case-insensitively against admin saved targets. Suppressed if any admin reads the alert in-app or acts on the request.
+                  </p>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                  <input
+                    hlmInput
+                    id="static-admin-recipient-input"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="ops@yourdomain.com, admin@yourdomain.com"
+                    class="min-w-[220px] flex-1 font-mono text-xs"
+                    [value]="staticRecipientInput()"
+                    (input)="onStaticRecipientInput($event)"
+                    (keydown)="onStaticRecipientKeydown($event)"
+                  />
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    [disabled]="staticRecipientInput().trim().length === 0"
+                    (click)="addStaticRecipientsFromInput()"
+                  >
+                    <ng-icon name="lucidePlus" size="13" />
+                    Add
+                  </button>
+                </div>
+
+                @if (staticRecipientError()) {
+                  <p class="text-xs text-destructive">{{ staticRecipientError() }}</p>
+                }
+
+                @if (adminEmailRecipients().length === 0) {
+                  <p class="text-[11px] text-muted-foreground">
+                    No static fallback recipients configured. Press Enter or comma to add addresses.
+                  </p>
+                } @else {
+                  <div class="flex flex-wrap gap-1.5">
+                    @for (email of adminEmailRecipients(); track email) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 font-mono text-[11px]"
+                      >
+                        <ng-icon name="lucideMail" size="11" class="text-muted-foreground" />
+                        <span>{{ email }}</span>
+                        <button
+                          type="button"
+                          class="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                          [attr.aria-label]="'Remove fallback recipient ' + email"
+                          (click)="removeStaticRecipient(email)"
+                        >
+                          <ng-icon name="lucideX" size="12" />
+                        </button>
+                      </span>
+                    }
+                  </div>
+                }
+              </div>
+            </div>
+
+            <div class="grid gap-4 lg:grid-cols-2">
+              <div class="space-y-3.5 rounded-xl border border-border bg-muted/20 p-4">
+                <div class="space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <ng-icon name="lucideClock" size="14" class="accent-text" />
+                    <h3 class="text-sm font-semibold text-foreground">Admin Digest Schedule</h3>
+                  </div>
+                  <p class="text-xs text-muted-foreground">
+                    Batch incoming request and failure alerts to reduce inbox noise.
+                  </p>
+                </div>
+
+                <div class="grid grid-cols-3 gap-1.5 rounded-lg border border-border bg-background/70 p-1">
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="adminDigestMode() === 'debounce' ? 'default' : 'ghost'"
+                    (click)="adminDigestMode.set('debounce'); notificationsError.set(null)"
+                  >
+                    Smart Debounce
+                  </button>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="adminDigestMode() === 'interval' ? 'default' : 'ghost'"
+                    (click)="adminDigestMode.set('interval'); notificationsError.set(null)"
+                  >
+                    Every X Hours
+                  </button>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="adminDigestMode() === 'daily' ? 'default' : 'ghost'"
+                    (click)="adminDigestMode.set('daily'); notificationsError.set(null)"
+                  >
+                    Daily Digest
+                  </button>
+                </div>
+
+                @if (adminDigestMode() === 'debounce') {
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <div class="space-y-1">
+                      <label for="admin-debounce-min" class="block text-xs font-medium text-foreground">
+                        Quiet Window (min, 0–1440)
+                      </label>
+                      <input
+                        hlmInput
+                        id="admin-debounce-min"
+                        type="number"
+                        min="0"
+                        max="1440"
+                        step="1"
+                        class="w-full font-mono text-xs"
+                        [value]="adminDebounceMinutesInput()"
+                        (input)="adminDebounceMinutesInput.set(asInputValue($event)); notificationsError.set(null)"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="admin-maxwait-min" class="block text-xs font-medium text-foreground">
+                        Max Wait Cap (min, ≥ quiet)
+                      </label>
+                      <input
+                        hlmInput
+                        id="admin-maxwait-min"
+                        type="number"
+                        min="0"
+                        max="1440"
+                        step="1"
+                        class="w-full font-mono text-xs"
+                        [value]="adminMaxWaitMinutesInput()"
+                        (input)="adminMaxWaitMinutesInput.set(asInputValue($event)); notificationsError.set(null)"
+                      />
+                    </div>
+                  </div>
+                  <p class="text-[11px] text-muted-foreground">
+                    Waits for quiet minutes after the last alert (capped at max wait). Set quiet window to <code class="font-mono">0</code> to send immediately.
+                  </p>
+                } @else if (adminDigestMode() === 'interval') {
+                  <div class="space-y-1">
+                    <label for="admin-interval-hours" class="block text-xs font-medium text-foreground">
+                      Interval (hours, 1–24)
+                    </label>
+                    <input
+                      hlmInput
+                      id="admin-interval-hours"
+                      type="number"
+                      min="1"
+                      max="24"
+                      step="1"
+                      class="w-full font-mono text-xs"
+                      [value]="adminIntervalHoursInput()"
+                      (input)="adminIntervalHoursInput.set(asInputValue($event)); notificationsError.set(null)"
+                    />
+                    <p class="text-[11px] text-muted-foreground">
+                      Bundles unread alerts every N hours. Skips sending if 0 unsuppressed items remain.
+                    </p>
+                  </div>
+                } @else {
+                  <div class="space-y-1">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <label for="admin-daily-time" class="text-xs font-medium text-foreground">
+                        Daily Send Time (24h HH:MM)
+                      </label>
+                      <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                        TZ: {{ serverTimezone() }}
+                      </span>
+                    </div>
+                    <input
+                      hlmInput
+                      id="admin-daily-time"
+                      type="text"
+                      inputmode="numeric"
+                      placeholder="09:00"
+                      class="w-full font-mono text-xs"
+                      [value]="adminDailyTime()"
+                      (input)="adminDailyTime.set(asInputValue($event)); notificationsError.set(null)"
+                    />
+                    <p class="text-[11px] text-muted-foreground">
+                      Uses Server Timezone (configured in <em>Request Credits</em>). DST-safe and sends nothing on quiet days.
+                    </p>
+                  </div>
+                }
+              </div>
+
+              <div class="space-y-3.5 rounded-xl border border-border bg-muted/20 p-4">
+                <div class="space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <ng-icon name="lucideClock" size="14" class="accent-text" />
+                    <h3 class="text-sm font-semibold text-foreground">User Digest Schedule</h3>
+                  </div>
+                  <p class="text-xs text-muted-foreground">
+                    Batch terminal request resolution emails (available, partial, declined, failed, or cancelled).
+                  </p>
+                </div>
+
+                <div class="grid grid-cols-3 gap-1.5 rounded-lg border border-border bg-background/70 p-1">
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="userDigestMode() === 'debounce' ? 'default' : 'ghost'"
+                    (click)="userDigestMode.set('debounce'); notificationsError.set(null)"
+                  >
+                    Smart Debounce
+                  </button>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="userDigestMode() === 'interval' ? 'default' : 'ghost'"
+                    (click)="userDigestMode.set('interval'); notificationsError.set(null)"
+                  >
+                    Every X Hours
+                  </button>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    [variant]="userDigestMode() === 'daily' ? 'default' : 'ghost'"
+                    (click)="userDigestMode.set('daily'); notificationsError.set(null)"
+                  >
+                    Daily Digest
+                  </button>
+                </div>
+
+                @if (userDigestMode() === 'debounce') {
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <div class="space-y-1">
+                      <label for="user-debounce-min" class="block text-xs font-medium text-foreground">
+                        Quiet Window (min, 0–1440)
+                      </label>
+                      <input
+                        hlmInput
+                        id="user-debounce-min"
+                        type="number"
+                        min="0"
+                        max="1440"
+                        step="1"
+                        class="w-full font-mono text-xs"
+                        [value]="userDebounceMinutesInput()"
+                        (input)="userDebounceMinutesInput.set(asInputValue($event)); notificationsError.set(null)"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="user-maxwait-min" class="block text-xs font-medium text-foreground">
+                        Max Wait Cap (min, ≥ quiet)
+                      </label>
+                      <input
+                        hlmInput
+                        id="user-maxwait-min"
+                        type="number"
+                        min="0"
+                        max="1440"
+                        step="1"
+                        class="w-full font-mono text-xs"
+                        [value]="userMaxWaitMinutesInput()"
+                        (input)="userMaxWaitMinutesInput.set(asInputValue($event)); notificationsError.set(null)"
+                      />
+                    </div>
+                  </div>
+                  <p class="text-[11px] text-muted-foreground">
+                    Combines multiple resolved requests into a single email. Set quiet window to <code class="font-mono">0</code> to send immediately.
+                  </p>
+                } @else if (userDigestMode() === 'interval') {
+                  <div class="space-y-1">
+                    <label for="user-interval-hours" class="block text-xs font-medium text-foreground">
+                      Interval (hours, 1–24)
+                    </label>
+                    <input
+                      hlmInput
+                      id="user-interval-hours"
+                      type="number"
+                      min="1"
+                      max="24"
+                      step="1"
+                      class="w-full font-mono text-xs"
+                      [value]="userIntervalHoursInput()"
+                      (input)="userIntervalHoursInput.set(asInputValue($event)); notificationsError.set(null)"
+                    />
+                    <p class="text-[11px] text-muted-foreground">
+                      Sends terminal request summaries every N hours when unsuppressed updates exist.
+                    </p>
+                  </div>
+                } @else {
+                  <div class="space-y-1">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <label for="user-daily-time" class="text-xs font-medium text-foreground">
+                        Daily Send Time (24h HH:MM)
+                      </label>
+                      <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                        TZ: {{ serverTimezone() }}
+                      </span>
+                    </div>
+                    <input
+                      hlmInput
+                      id="user-daily-time"
+                      type="text"
+                      inputmode="numeric"
+                      placeholder="09:00"
+                      class="w-full font-mono text-xs"
+                      [value]="userDailyTime()"
+                      (input)="userDailyTime.set(asInputValue($event)); notificationsError.set(null)"
+                    />
+                    <p class="text-[11px] text-muted-foreground">
+                      Uses Server Timezone (configured in <em>Request Credits</em>). DST-safe and sends nothing on quiet days.
+                    </p>
+                  </div>
+                }
+              </div>
+            </div>
+
+            <div class="space-y-3">
+              <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
+                <div>
+                  <div class="text-sm font-medium">Suppress Email If Already Read In-App</div>
+                  <p class="text-xs text-muted-foreground">
+                    Skip sending pending digest items when the recipient already read the in-app bell notification before the digest fires.
+                  </p>
+                </div>
+                <hlm-switch
+                  aria-label="Suppress email if already read in-app"
+                  [checked]="suppressEmailIfReadInApp()"
+                  (checkedChange)="suppressEmailIfReadInApp.set($event)"
+                />
+              </div>
+
+              <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
+                <div class="flex items-start gap-2.5">
+                  <ng-icon name="lucideShieldAlert" size="16" class="mt-0.5 shrink-0 text-amber-500" />
+                  <div>
+                    <div class="text-sm font-medium">Notify Admin on Download Failure</div>
+                    <p class="text-xs text-muted-foreground">
+                      Emit in-app and batched admin email alerts when a download enters <code class="font-mono">failed</code> status (suppressed if retried and recovered before the digest sends).
+                    </p>
+                  </div>
+                </div>
+                <hlm-switch
+                  aria-label="Notify admin on download failure"
+                  [checked]="notifyAdminOnDownloadFailed()"
+                  (checkedChange)="notifyAdminOnDownloadFailed.set($event)"
+                />
+              </div>
+            </div>
+
+            <div class="pt-1">
+              <button
+                hlmBtn
+                type="button"
+                [disabled]="savingNotifications()"
+                (click)="saveNotificationsSettings()"
+              >
+                {{ savingNotifications() ? 'Saving…' : 'Save Notifications & Email' }}
+              </button>
+            </div>
+          </section>
+
           <section hlmTabsContent="outbox" hlmCard class="gap-4 p-5">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -1282,6 +2156,7 @@ export class SettingsComponent implements OnInit {
   protected readonly commonTimezones = COMMON_IANA_TIMEZONES;
   protected readonly minDailyCredits = MIN_DAILY_CREDITS;
   protected readonly maxDailyCredits = MAX_DAILY_CREDITS;
+  protected readonly maxAdminRecipients = MAX_ADMIN_EMAIL_RECIPIENTS;
 
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
@@ -1347,6 +2222,65 @@ export class SettingsComponent implements OnInit {
   protected readonly creditsError = signal<string | null>(null);
   protected readonly savingCredits = signal<boolean>(false);
 
+  protected readonly emailEnabled = signal<boolean>(false);
+  protected readonly emailProvider = signal<EmailProviderId>('resend');
+  protected readonly emailFromAddress = signal<string>('');
+  protected readonly emailFromName = signal<string>('bro-watch');
+  protected readonly resendApiKeyInput = signal<string>('');
+  protected readonly clearResendApiKey = signal<boolean>(false);
+  protected readonly showCloudflareGuide = signal<boolean>(false);
+  protected readonly smtpHost = signal<string>('');
+  protected readonly smtpPortInput = signal<string>('587');
+  protected readonly smtpSecure = signal<boolean>(false);
+  protected readonly smtpUser = signal<string>('');
+  protected readonly smtpPassInput = signal<string>('');
+  protected readonly clearSmtpPassword = signal<boolean>(false);
+
+  protected readonly myAdminEmailTargets = signal<NotificationTargetDTO[]>([]);
+  protected readonly loadingAdminTargets = signal<boolean>(false);
+  protected readonly updatingTargetId = signal<number | null>(null);
+  protected readonly optedInAdminTargetsCount = computed(
+    () => this.myAdminEmailTargets().filter((item) => item.receiveAdminAlerts).length,
+  );
+
+  protected readonly adminEmailRecipients = signal<string[]>([]);
+  protected readonly staticRecipientInput = signal<string>('');
+  protected readonly staticRecipientError = signal<string | null>(null);
+
+  protected readonly adminDigestMode = signal<DigestMode>(DEFAULT_ADMIN_DIGEST.mode);
+  protected readonly adminDebounceMinutesInput = signal<string>(
+    String(DEFAULT_ADMIN_DIGEST.debounceMinutes),
+  );
+  protected readonly adminMaxWaitMinutesInput = signal<string>(
+    String(DEFAULT_ADMIN_DIGEST.maxWaitMinutes),
+  );
+  protected readonly adminIntervalHoursInput = signal<string>(
+    String(DEFAULT_ADMIN_DIGEST.intervalHours),
+  );
+  protected readonly adminDailyTime = signal<string>(DEFAULT_ADMIN_DIGEST.dailyTime);
+
+  protected readonly userDigestMode = signal<DigestMode>(DEFAULT_USER_DIGEST.mode);
+  protected readonly userDebounceMinutesInput = signal<string>(
+    String(DEFAULT_USER_DIGEST.debounceMinutes),
+  );
+  protected readonly userMaxWaitMinutesInput = signal<string>(
+    String(DEFAULT_USER_DIGEST.maxWaitMinutes),
+  );
+  protected readonly userIntervalHoursInput = signal<string>(
+    String(DEFAULT_USER_DIGEST.intervalHours),
+  );
+  protected readonly userDailyTime = signal<string>(DEFAULT_USER_DIGEST.dailyTime);
+
+  protected readonly suppressEmailIfReadInApp = signal<boolean>(true);
+  protected readonly notifyAdminOnDownloadFailed = signal<boolean>(false);
+  protected readonly notificationsError = signal<string | null>(null);
+  protected readonly savingNotifications = signal<boolean>(false);
+
+  protected readonly testEmailTo = signal<string>('');
+  protected readonly testingEmail = signal<boolean>(false);
+  protected readonly testEmailValidationError = signal<string | null>(null);
+  protected readonly testEmailResult = signal<EmailTestResult | null>(null);
+
   // Outbox state
   protected readonly outboxJobs = signal<OutboxJobDTO[]>([]);
   protected readonly outboxFilter = signal<OutboxFilter>('active');
@@ -1367,13 +2301,19 @@ export class SettingsComponent implements OnInit {
     this.loadError.set(null);
 
     try {
-      const [settingsRes, rootsRes] = await Promise.all([
+      const [settingsRes, rootsRes, targetsRes] = await Promise.all([
         this.api.get<SettingsResponse>('/api/settings'),
         this.api.get<MediaRootsResponse>('/api/files/roots').catch(() => ({ roots: [] })),
+        this.api
+          .get<NotificationTargetsListResponse>('/api/me/notification-targets', {
+            channel: 'email',
+          })
+          .catch(() => ({ targets: [], maxPerChannel: 5 })),
       ]);
 
       this.hydrateFromPublicSettings(settingsRes.settings);
       this.detectedRoots.set(rootsRes.roots);
+      this.myAdminEmailTargets.set(targetsRes.targets);
       await this.loadOutbox();
     } catch (err) {
       this.loadError.set(err instanceof ApiError ? err.message : 'Unable to load settings.');
@@ -1779,6 +2719,288 @@ export class SettingsComponent implements OnInit {
     }
   }
 
+  protected selectEmailProvider(provider: EmailProviderId): void {
+    this.emailProvider.set(provider);
+    this.notificationsError.set(null);
+    this.testEmailValidationError.set(null);
+    this.testEmailResult.set(null);
+  }
+
+  protected onResendApiKeyInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.resendApiKeyInput.set(val);
+    if (val.trim().length > 0) {
+      this.clearResendApiKey.set(false);
+    }
+    this.notificationsError.set(null);
+    this.testEmailResult.set(null);
+  }
+
+  protected onClearResendApiKeyToggle(event: Event): void {
+    const checked = (event.target as HTMLInputElement).checked;
+    this.clearResendApiKey.set(checked);
+    if (checked) {
+      this.resendApiKeyInput.set('');
+    }
+    this.notificationsError.set(null);
+    this.testEmailResult.set(null);
+  }
+
+  protected onSmtpPassInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.smtpPassInput.set(val);
+    if (val.trim().length > 0) {
+      this.clearSmtpPassword.set(false);
+    }
+    this.notificationsError.set(null);
+    this.testEmailResult.set(null);
+  }
+
+  protected onClearSmtpPasswordToggle(event: Event): void {
+    const checked = (event.target as HTMLInputElement).checked;
+    this.clearSmtpPassword.set(checked);
+    if (checked) {
+      this.smtpPassInput.set('');
+    }
+    this.notificationsError.set(null);
+    this.testEmailResult.set(null);
+  }
+
+  protected async loadAdminEmailTargets(): Promise<void> {
+    this.loadingAdminTargets.set(true);
+    try {
+      const res = await this.api.get<NotificationTargetsListResponse>(
+        '/api/me/notification-targets',
+        { channel: 'email' },
+      );
+      this.myAdminEmailTargets.set(res.targets);
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Failed to refresh your saved email targets.',
+      );
+    } finally {
+      this.loadingAdminTargets.set(false);
+    }
+  }
+
+  protected async toggleMyAdminTargetAlert(
+    target: NotificationTargetDTO,
+    receiveAdminAlerts: boolean,
+  ): Promise<void> {
+    this.updatingTargetId.set(target.id);
+    try {
+      const res = await this.api.patch<NotificationTargetResponse>(
+        `/api/me/notification-targets/${target.id}`,
+        { receiveAdminAlerts },
+      );
+      this.myAdminEmailTargets.update((list) =>
+        list.map((item) => (item.id === res.target.id ? res.target : item)),
+      );
+      this.toast.success(
+        receiveAdminAlerts
+          ? `Enabled admin alerts for ${res.target.target}`
+          : `Disabled admin alerts for ${res.target.target}`,
+      );
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Failed to update admin alert preference.',
+      );
+    } finally {
+      this.updatingTargetId.set(null);
+    }
+  }
+
+  protected onStaticRecipientInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.staticRecipientError.set(null);
+    this.notificationsError.set(null);
+    if (val.includes(',') || val.includes(';')) {
+      const parts = val.split(/[,;]/);
+      const trailing = parts.pop() ?? '';
+      const parsed = parseAdminEmailRecipientsInput(parts.join(','));
+      if (parsed.valid.length > 0) {
+        const merged = normalizeAdminEmailRecipients([
+          ...this.adminEmailRecipients(),
+          ...parsed.valid,
+        ]);
+        if (merged.length > MAX_ADMIN_EMAIL_RECIPIENTS) {
+          this.staticRecipientError.set(
+            `At most ${MAX_ADMIN_EMAIL_RECIPIENTS} static fallback recipients are allowed.`,
+          );
+        } else {
+          this.adminEmailRecipients.set(merged);
+        }
+      }
+      if (parsed.invalid.length > 0) {
+        this.staticRecipientError.set(`Invalid email address: "${parsed.invalid[0]}"`);
+        this.staticRecipientInput.set(
+          [...parsed.invalid, trailing].filter((item) => item.trim().length > 0).join(', '),
+        );
+        return;
+      }
+      this.staticRecipientInput.set(trailing);
+      return;
+    }
+    this.staticRecipientInput.set(val);
+  }
+
+  protected onStaticRecipientKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+      event.preventDefault();
+      this.addStaticRecipientsFromInput();
+    }
+  }
+
+  protected addStaticRecipientsFromInput(): boolean {
+    this.staticRecipientError.set(null);
+    const raw = this.staticRecipientInput().trim();
+    if (raw.length === 0) return true;
+
+    const parsed = parseAdminEmailRecipientsInput(raw);
+    if (parsed.invalid.length > 0) {
+      this.staticRecipientError.set(`Invalid email address: "${parsed.invalid[0]}"`);
+      return false;
+    }
+    if (parsed.valid.length > 0) {
+      const merged = normalizeAdminEmailRecipients([
+        ...this.adminEmailRecipients(),
+        ...parsed.valid,
+      ]);
+      if (merged.length > MAX_ADMIN_EMAIL_RECIPIENTS) {
+        this.staticRecipientError.set(
+          `At most ${MAX_ADMIN_EMAIL_RECIPIENTS} static fallback recipients are allowed.`,
+        );
+        return false;
+      }
+      this.adminEmailRecipients.set(merged);
+    }
+    this.staticRecipientInput.set('');
+    return true;
+  }
+
+  protected removeStaticRecipient(email: string): void {
+    this.adminEmailRecipients.update((list) => list.filter((item) => item !== email));
+    this.staticRecipientError.set(null);
+    this.notificationsError.set(null);
+  }
+
+  protected async sendTestEmail(): Promise<void> {
+    this.testEmailValidationError.set(null);
+    this.testEmailResult.set(null);
+
+    const draft: TestEmailDraft = {
+      to: this.testEmailTo(),
+      emailProvider: this.emailProvider(),
+      emailFromAddress: this.emailFromAddress(),
+      emailFromName: this.emailFromName(),
+      resendApiKeyInput: this.resendApiKeyInput(),
+      clearResendApiKey: this.clearResendApiKey(),
+      smtpHost: this.smtpHost(),
+      smtpPort: this.parseStrictInt(this.smtpPortInput()),
+      smtpSecure: this.smtpSecure(),
+      smtpUser: this.smtpUser(),
+      smtpPassInput: this.smtpPassInput(),
+      clearSmtpPassword: this.clearSmtpPassword(),
+    };
+
+    const validationError = validateTestEmailDraft(draft);
+    if (validationError) {
+      this.testEmailValidationError.set(validationError);
+      return;
+    }
+
+    this.testingEmail.set(true);
+    try {
+      const payload = buildTestEmailPayload(draft);
+      const res = await this.api.post<EmailTestResult>('/api/settings/test-email', payload);
+      this.testEmailResult.set(res);
+    } catch (err) {
+      this.testEmailResult.set({
+        ok: false,
+        provider: this.emailProvider(),
+        error: err instanceof ApiError ? err.message : 'Test email request failed.',
+      });
+    } finally {
+      this.testingEmail.set(false);
+    }
+  }
+
+  protected async saveNotificationsSettings(): Promise<void> {
+    this.notificationsError.set(null);
+
+    if (this.staticRecipientInput().trim().length > 0) {
+      const addedOk = this.addStaticRecipientsFromInput();
+      if (!addedOk) {
+        this.notificationsError.set(
+          this.staticRecipientError() ?? 'Fix invalid static fallback email recipients before saving.',
+        );
+        return;
+      }
+    }
+
+    const draft: NotificationsSettingsDraft = {
+      emailEnabled: this.emailEnabled(),
+      emailProvider: this.emailProvider(),
+      emailFromAddress: this.emailFromAddress(),
+      emailFromName: this.emailFromName(),
+      resendApiKeyInput: this.resendApiKeyInput(),
+      clearResendApiKey: this.clearResendApiKey(),
+      smtpHost: this.smtpHost(),
+      smtpPort: this.parseStrictInt(this.smtpPortInput()),
+      smtpSecure: this.smtpSecure(),
+      smtpUser: this.smtpUser(),
+      smtpPassInput: this.smtpPassInput(),
+      clearSmtpPassword: this.clearSmtpPassword(),
+      adminEmailRecipients: this.adminEmailRecipients(),
+      adminDigest: {
+        mode: this.adminDigestMode(),
+        debounceMinutes: this.parseStrictInt(this.adminDebounceMinutesInput()),
+        maxWaitMinutes: this.parseStrictInt(this.adminMaxWaitMinutesInput()),
+        intervalHours: this.parseStrictInt(this.adminIntervalHoursInput()),
+        dailyTime: this.adminDailyTime(),
+      },
+      userDigest: {
+        mode: this.userDigestMode(),
+        debounceMinutes: this.parseStrictInt(this.userDebounceMinutesInput()),
+        maxWaitMinutes: this.parseStrictInt(this.userMaxWaitMinutesInput()),
+        intervalHours: this.parseStrictInt(this.userIntervalHoursInput()),
+        dailyTime: this.userDailyTime(),
+      },
+      suppressEmailIfReadInApp: this.suppressEmailIfReadInApp(),
+      notifyAdminOnDownloadFailed: this.notifyAdminOnDownloadFailed(),
+    };
+
+    const validationError = validateNotificationsSettingsDraft(draft);
+    if (validationError) {
+      this.notificationsError.set(validationError);
+      return;
+    }
+
+    this.savingNotifications.set(true);
+    try {
+      const payload = buildNotificationsSettingsUpdatePayload(draft);
+      const res = await this.api.put<SettingsResponse>('/api/settings', payload);
+      this.hydrateFromPublicSettings(res.settings);
+      this.toast.success('Notification and email settings saved');
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : 'Failed to save notification and email settings.';
+      this.notificationsError.set(msg);
+      this.toast.error(msg);
+    } finally {
+      this.savingNotifications.set(false);
+    }
+  }
+
+  private parseStrictInt(raw: string): number {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) return Number.NaN;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : Number.NaN;
+  }
+
   protected setOutboxFilter(filter: OutboxFilter): void {
     this.outboxFilter.set(filter);
     void this.loadOutbox();
@@ -1880,5 +3102,39 @@ export class SettingsComponent implements OnInit {
     this.defaultDailyCreditsInput.set(String(s.defaultDailyCredits ?? 5));
     this.serverTimezone.set(s.serverTimezone || 'UTC');
     this.creditsError.set(null);
+
+    this.emailEnabled.set(s.emailEnabled ?? false);
+    this.emailProvider.set(s.emailProvider === 'smtp' ? 'smtp' : 'resend');
+    this.emailFromAddress.set(s.emailFromAddress ?? '');
+    this.emailFromName.set(s.emailFromName || 'bro-watch');
+    this.resendApiKeyInput.set('');
+    this.clearResendApiKey.set(false);
+    this.smtpHost.set(s.smtpHost ?? '');
+    this.smtpPortInput.set(String(s.smtpPort ?? 587));
+    this.smtpSecure.set(s.smtpSecure ?? false);
+    this.smtpUser.set(s.smtpUser ?? '');
+    this.smtpPassInput.set('');
+    this.clearSmtpPassword.set(false);
+    this.adminEmailRecipients.set(normalizeAdminEmailRecipients(s.adminEmailRecipients ?? []));
+    this.staticRecipientInput.set('');
+    this.staticRecipientError.set(null);
+
+    const adminDigest = s.adminDigest ?? DEFAULT_ADMIN_DIGEST;
+    this.adminDigestMode.set(adminDigest.mode);
+    this.adminDebounceMinutesInput.set(String(adminDigest.debounceMinutes));
+    this.adminMaxWaitMinutesInput.set(String(adminDigest.maxWaitMinutes));
+    this.adminIntervalHoursInput.set(String(adminDigest.intervalHours));
+    this.adminDailyTime.set(adminDigest.dailyTime);
+
+    const userDigest = s.userDigest ?? DEFAULT_USER_DIGEST;
+    this.userDigestMode.set(userDigest.mode);
+    this.userDebounceMinutesInput.set(String(userDigest.debounceMinutes));
+    this.userMaxWaitMinutesInput.set(String(userDigest.maxWaitMinutes));
+    this.userIntervalHoursInput.set(String(userDigest.intervalHours));
+    this.userDailyTime.set(userDigest.dailyTime);
+
+    this.suppressEmailIfReadInApp.set(s.suppressEmailIfReadInApp ?? true);
+    this.notifyAdminOnDownloadFailed.set(s.notifyAdminOnDownloadFailed ?? false);
+    this.notificationsError.set(null);
   }
 }

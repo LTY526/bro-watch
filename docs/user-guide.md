@@ -4,10 +4,12 @@
 
 - [First-Run Setup & User Roles](#first-run-setup--user-roles)
 - [Search & Title Details](#search--title-details)
-- [Requesting Media & Tracking Status](#requesting-media--tracking-status)
+- [Requesting Media, Credits & Tracking Status](#requesting-media-credits--tracking-status)
+- [In-App Notifications & Saved Email Targets](#in-app-notifications--saved-email-targets)
 - [Admin Fulfillment & Batch Season Matching](#admin-fulfillment--batch-season-matching)
 - [Live Downloads Queue](#live-downloads-queue)
 - [Managing Users & Settings](#managing-users--settings)
+- [Setting up Cloudflare Domain Email with Resend](#setting-up-cloudflare-domain-email-with-resend)
 
 ## First-Run Setup & User Roles
 
@@ -34,14 +36,26 @@ Normal users never receive stream manifest URLs, direct source URLs, host filesy
   - For normal users, titles or episodes already in Jellyfin are flagged and automatically skipped during selection.
   - Admins remain unrestricted so they can download higher-quality upgrades or replacements into their library (protected by no-clobber destination checks).
 
-## Requesting Media & Tracking Status
+## Requesting Media, Credits & Tracking Status
 
 1. From any movie or series title page, select the title or desired episodes and click **Request**.
-2. Add an optional note (for example, a quality or audio preference) and submit.
-3. **Graceful deduplication:** If some selected episodes are already requested by you or already present in Jellyfin, `bro-watch` silently skips those items, submits only the net-new items, and displays a clear summary toast (for example, *Added 3 requests (1 already requested, 1 already in Jellyfin)*).
-4. Open **Requests (`/requests`)** to monitor progress in real time:
+2. Add an optional note (for example, a quality or audio preference). If outbound email is useful to you, toggle email alerts and select one or more of your saved email addresses (or click **+ Add email** inline to save a new address).
+3. **Request Credits (when enabled):**
+   - Each net-new request costs **1 credit** (whether a movie or a multi-episode TV series request). Requests where every selected item is already requested or already in Jellyfin cost **0 credits**.
+   - Normal users top up daily to the configured allowance (default **5 credits/day**) at local midnight in the configured **Server Timezone**, preserving any extra admin-granted credits above the daily allowance. Admins always have **unlimited (`∞`)** credits.
+   - Credits are automatically refunded (`+1`) once if you cancel a pending request, an admin declines the entire request, or an admin cancels a request with zero available items.
+   - Click the topbar credit pill (or open **Account → Credit History**) to inspect your append-only credit ledger. If an admin disables Request Credits in Settings, all credit limits and badges disappear cleanly across open sessions without deleting prior history.
+4. **Graceful deduplication:** If some selected episodes are already requested by you or already present in Jellyfin, `bro-watch` silently skips those items, submits only the net-new items, and displays a clear summary toast (for example, *Added 3 requests (1 already requested, 1 already in Jellyfin)*).
+5. Open **Requests (`/requests`)** to monitor progress in real time:
    - Each request shows itemized progress counts (such as `4/5 Available · 1 Rejected`), a live progress bar while transfers are running, and expandable per-episode badges with fulfillment notes or decline reasons.
    - Normal users can cancel their own `pending` requests at any time.
+
+## In-App Notifications & Saved Email Targets
+
+- **Live Notification Bell:** Both admins and normal users see a live notification bell in the top bar with an unread badge updated in real time via SSE. Clicking any notification marks it read and navigates directly to the linked request (highlighting it even if it is not on page 1) or to the Downloads view for admin download failures.
+- **Terminal-Only User Alerts:** For TV series requests, `bro-watch` waits until every episode settles (`pending === 0` and `downloading === 0`) and sends one consolidated notification (`available`, `partial`, `failed`, `declined`, or admin `cancelled`) instead of spamming per-episode updates while downloads are in progress.
+- **Saved Email Targets (No Verification Required):** Open the topbar **Account** menu to save up to **5 email addresses** with optional labels and default selections (pre-checked whenever you open the Request dialog). Admins can also toggle **Receive admin alerts** on each saved email address.
+- **Read-In-App Suppression:** When outbound email is enabled and **Suppress email if already read in-app** is on (default), reading a notification in the bell (or acting on / cancelling a request) before the digest timer fires skips the redundant email automatically.
 
 ## Admin Fulfillment & Batch Season Matching
 
@@ -75,10 +89,33 @@ Admins monitor transfers in **Downloads (`/downloads`)** or from the topbar **Qu
 
 ## Managing Users & Settings
 
-- **Users (`/users`):** Create, edit roles (`admin` / `user`), reset passwords, or delete accounts. Role changes, password resets, and deletions immediately revoke active sessions and disconnect open SSE streams for that user. The sole remaining admin cannot be deleted or demoted.
+- **Users (`/users`):** Create, edit roles (`admin` / `user`), reset passwords, or delete accounts. When Request Credits are enabled, admins can view each user's live balance, add or deduct credits with an audit note, set a per-user daily allowance override (including `0`), and inspect the user's ledger history. Role changes, password resets, and deletions immediately revoke active sessions and disconnect open SSE streams for that user. The sole remaining admin cannot be deleted or demoted.
 - **Settings (`/settings`):**
-  - **Stream Manifest & Jellyfin Credentials (Write-Only):** Stored URLs and API keys are never sent back to the browser. Leaving a secret input blank preserves the saved value; click **Clear** explicitly to remove it. Use **Test Connection** to validate either saved or unsaved candidate values before saving.
+  - **Stream Manifest & Jellyfin Credentials (Write-Only):** Stored URLs and API keys are never sent back to the browser. Leaving a secret input blank preserves the saved value; check **Clear** explicitly to remove it. Use **Test Manifest** / **Test Connection** to validate either saved or unsaved candidate values before saving.
   - **Library Roots:** Map each container mount path (e.g., `/media/movies`) to its corresponding Jellyfin path (e.g., `/data/movies`) for targeted library refreshes.
   - **Naming & Refresh Toggles:** Toggle default Jellyfin naming, automatic coalesced library refreshes, default cached-only filtering, and `aria2c` concurrency/bandwidth limits.
-  - **Outbox Dead-Letter Panel:** Inspect any background side-effect jobs (such as Jellyfin refresh calls when Jellyfin was offline) that exhausted retries and re-queue them with one click.
+  - **Request Credits & Timezone:** Toggle the Request Credits feature on or off globally, set the default daily credit allowance (`0–1000`), and choose the IANA **Server Timezone** used for daily midnight credit refills and daily digest times.
+  - **Notifications & Email:** Enable outbound email delivery via **Resend API** (with an inline Cloudflare setup checklist) or **Generic SMTP** (`nodemailer`), manage write-only API keys / SMTP passwords, click **Send Test Email** to test unsaved overrides before saving, manage your admin alert targets alongside optional static fallback recipients, configure independent **Admin** and **User** digest schedules (**Smart Debounce**, **Every X Hours**, or **Daily Digest**), and toggle read-in-app suppression and opt-in download-failure alerts.
+  - **Outbox Dead-Letter Panel:** Inspect any background side-effect jobs (such as Jellyfin refresh calls or email digests when an upstream service was offline) that exhausted retries and re-queue them with one click.
 - **Theme:** Switch between **Dark Mode** (Midnight Slate + Ocean Teal) and **Light Mode** from the sidebar or topbar at any time.
+
+## Setting up Cloudflare Domain Email with Resend
+
+Cloudflare Email Routing only forwards **inbound** mail—it does not provide an outbound SMTP/API relay. To send reliable outbound notifications from your Cloudflare-managed domain without running into residential ISP port 25/587 blocks, pair Cloudflare DNS with **Resend** (free tier: 3,000 emails/month, 100/day, sent over HTTPS):
+
+1. **Create a Resend account & add your domain:**
+   - Sign in at [resend.com](https://resend.com) and go to **Domains → Add Domain**.
+   - Enter your Cloudflare-managed domain or a dedicated sending subdomain such as `mail.yourdomain.com` (recommended to keep notification DNS records isolated from your root domain's main inbox).
+2. **Publish DNS records in Cloudflare:**
+   - Click **Sign in to Cloudflare** inside Resend to automatically create the required `SPF` (TXT), `DKIM` (TXT), and optional `DMARC` (TXT) records—or copy and paste each record manually into your Cloudflare DNS dashboard with Proxy status set to **DNS only**.
+   - Return to Resend and click **Verify DNS Records**. Verification usually completes within 1–2 minutes.
+3. **Create a scoped Sending API key:**
+   - Go to **API Keys → Create API Key**, choose **Sending access**, restrict it to your verified domain, and copy the generated `re_...` key.
+4. **Configure `bro-watch` Settings:**
+   - Open **Settings → Notifications & Email** in `bro-watch`.
+   - Select **Resend API**, set **From Name** (for example `bro-watch`), set **From Address** to an address on your verified domain (for example `noreply@mail.yourdomain.com`), and paste your `re_...` token into **Resend API Key**.
+5. **Send a test email & enable delivery:**
+   - Enter your own email in **Send Test Email** and click **Send Test Email** to verify delivery before saving.
+   - Toggle **Enable Outbound Email Delivery** on, opt at least one of your saved admin emails into **Admin alerts** (or add a static fallback recipient), adjust your Admin/User digest schedules if desired, and click **Save Notifications & Email**.
+
+*(Prefer an existing SMTP relay such as SMTP2GO, Brevo, Mailgun, Postmark, Fastmail, or a local relay? Switch the provider to **Generic SMTP**, enter your host, port `587` for STARTTLS or `465` with Implicit TLS enabled, optional credentials, and verify with **Send Test Email**.)*

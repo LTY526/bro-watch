@@ -1,4 +1,31 @@
-import type { LibraryRootSetting, UpdateSettingsPayload } from './models';
+import type {
+  DigestScheduleConfig,
+  EmailProviderId,
+  LibraryRootSetting,
+  TestEmailPayload,
+  UpdateSettingsPayload,
+} from './models';
+
+export const MAX_ADMIN_EMAIL_RECIPIENTS = 50;
+export const DAILY_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export const DEFAULT_ADMIN_DIGEST: DigestScheduleConfig = {
+  mode: 'debounce',
+  debounceMinutes: 10,
+  maxWaitMinutes: 60,
+  intervalHours: 4,
+  dailyTime: '09:00',
+};
+
+export const DEFAULT_USER_DIGEST: DigestScheduleConfig = {
+  mode: 'debounce',
+  debounceMinutes: 5,
+  maxWaitMinutes: 30,
+  intervalHours: 4,
+  dailyTime: '09:00',
+};
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export interface LibraryRootDraft {
   id: string;
@@ -112,6 +139,313 @@ export interface CreditsSettingsDraft {
   creditsEnabled: boolean;
   defaultDailyCredits: number;
   serverTimezone: string;
+}
+
+export interface NotificationsSettingsDraft {
+  emailEnabled: boolean;
+  emailProvider: EmailProviderId;
+  emailFromAddress: string;
+  emailFromName: string;
+  resendApiKeyInput: string;
+  clearResendApiKey: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPassInput: string;
+  clearSmtpPassword: boolean;
+  adminEmailRecipients: readonly string[];
+  adminDigest: DigestScheduleConfig;
+  userDigest: DigestScheduleConfig;
+  suppressEmailIfReadInApp: boolean;
+  notifyAdminOnDownloadFailed: boolean;
+}
+
+export interface TestEmailDraft {
+  to: string;
+  emailProvider: EmailProviderId;
+  emailFromAddress: string;
+  emailFromName: string;
+  resendApiKeyInput: string;
+  clearResendApiKey: boolean;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPassInput: string;
+  clearSmtpPassword: boolean;
+}
+
+export function isValidEmailAddress(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length < 3 || trimmed.length > 254) return false;
+  if (/[\r\n\s]/.test(trimmed)) return false;
+  if (!EMAIL_PATTERN.test(trimmed)) return false;
+  const parts = trimmed.split('@');
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || !domain) return false;
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
+  if (domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) return false;
+  return true;
+}
+
+export function isValidDailyTime(raw: string): boolean {
+  return DAILY_TIME_PATTERN.test(raw.trim());
+}
+
+export function normalizeAdminEmailRecipients(recipients: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawEmail of recipients) {
+    const cleaned = rawEmail.trim().toLowerCase();
+    if (cleaned.length === 0 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+  }
+  return normalized;
+}
+
+export function parseAdminEmailRecipientsInput(rawInput: string): {
+  valid: string[];
+  invalid: string[];
+} {
+  const tokens = rawInput
+    .split(/[\n,;]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (!isValidEmailAddress(token)) {
+      invalid.push(token);
+      continue;
+    }
+    const lower = token.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    valid.push(lower);
+  }
+  return { valid, invalid };
+}
+
+export function validateDigestSchedule(
+  config: DigestScheduleConfig,
+  label: string,
+): string | null {
+  if (config.mode !== 'debounce' && config.mode !== 'interval' && config.mode !== 'daily') {
+    return `${label}: select a valid digest mode.`;
+  }
+  if (
+    !Number.isInteger(config.debounceMinutes) ||
+    config.debounceMinutes < 0 ||
+    config.debounceMinutes > 1440
+  ) {
+    return `${label}: quiet window must be a whole number between 0 and 1440 minutes.`;
+  }
+  if (
+    !Number.isInteger(config.maxWaitMinutes) ||
+    config.maxWaitMinutes < 0 ||
+    config.maxWaitMinutes > 1440
+  ) {
+    return `${label}: max wait must be a whole number between 0 and 1440 minutes.`;
+  }
+  if (config.maxWaitMinutes < config.debounceMinutes) {
+    return `${label}: max wait (${config.maxWaitMinutes}m) must be greater than or equal to the quiet window (${config.debounceMinutes}m).`;
+  }
+  if (
+    !Number.isInteger(config.intervalHours) ||
+    config.intervalHours < 1 ||
+    config.intervalHours > 24
+  ) {
+    return `${label}: interval must be a whole number between 1 and 24 hours.`;
+  }
+  if (!isValidDailyTime(config.dailyTime)) {
+    return `${label}: daily send time must use 24-hour HH:MM format (for example 09:00 or 21:30).`;
+  }
+  return null;
+}
+
+export function validateNotificationsSettingsDraft(
+  draft: NotificationsSettingsDraft,
+): string | null {
+  const trimmedFromAddress = draft.emailFromAddress.trim();
+  if (draft.emailEnabled && trimmedFromAddress.length === 0) {
+    return 'From Address is required when outbound email delivery is enabled.';
+  }
+  if (trimmedFromAddress.length > 0 && !isValidEmailAddress(trimmedFromAddress)) {
+    return 'From Address must be a valid email address (for example noreply@yourdomain.com).';
+  }
+
+  const trimmedFromName = draft.emailFromName.trim();
+  if (trimmedFromName.length > 120 || /[\r\n]/.test(trimmedFromName)) {
+    return 'From Name must be at most 120 characters without line breaks.';
+  }
+
+  if (draft.resendApiKeyInput.length > 512) {
+    return 'Resend API key must be at most 512 characters.';
+  }
+
+  const trimmedHost = draft.smtpHost.trim();
+  if (trimmedHost.length > 255 || /[\r\n\s]/.test(trimmedHost)) {
+    return 'SMTP Host must be a valid hostname without spaces.';
+  }
+
+  if (!Number.isInteger(draft.smtpPort) || draft.smtpPort < 1 || draft.smtpPort > 65535) {
+    return 'SMTP Port must be a whole number between 1 and 65535.';
+  }
+
+  const trimmedUser = draft.smtpUser.trim();
+  if (trimmedUser.length > 255 || /[\r\n]/.test(trimmedUser)) {
+    return 'SMTP Username must be at most 255 characters without line breaks.';
+  }
+
+  if (draft.smtpPassInput.length > 512) {
+    return 'SMTP Password must be at most 512 characters.';
+  }
+
+  const normalizedRecipients = normalizeAdminEmailRecipients(draft.adminEmailRecipients);
+  if (normalizedRecipients.length > MAX_ADMIN_EMAIL_RECIPIENTS) {
+    return `At most ${MAX_ADMIN_EMAIL_RECIPIENTS} static admin email recipients are allowed.`;
+  }
+  const invalidRecipient = normalizedRecipients.find((email) => !isValidEmailAddress(email));
+  if (invalidRecipient) {
+    return `Invalid static admin recipient email address: "${invalidRecipient}".`;
+  }
+
+  const adminDigestError = validateDigestSchedule(draft.adminDigest, 'Admin digest schedule');
+  if (adminDigestError) return adminDigestError;
+
+  const userDigestError = validateDigestSchedule(draft.userDigest, 'User digest schedule');
+  if (userDigestError) return userDigestError;
+
+  return null;
+}
+
+export function buildNotificationsSettingsUpdatePayload(
+  draft: NotificationsSettingsDraft,
+): UpdateSettingsPayload {
+  const trimmedFromAddress = draft.emailFromAddress.trim();
+  const trimmedFromName = draft.emailFromName.trim();
+  const trimmedHost = draft.smtpHost.trim();
+  const trimmedUser = draft.smtpUser.trim();
+
+  const payload: UpdateSettingsPayload = {
+    emailEnabled: Boolean(draft.emailEnabled),
+    emailProvider: draft.emailProvider,
+    emailFromAddress: trimmedFromAddress.length > 0 ? trimmedFromAddress : null,
+    emailFromName: trimmedFromName.length > 0 ? trimmedFromName : 'bro-watch',
+    smtpHost: trimmedHost.length > 0 ? trimmedHost : null,
+    smtpPort: Math.trunc(draft.smtpPort),
+    smtpSecure: Boolean(draft.smtpSecure),
+    smtpUser: trimmedUser.length > 0 ? trimmedUser : null,
+    adminEmailRecipients: normalizeAdminEmailRecipients(draft.adminEmailRecipients),
+    adminDigest: {
+      mode: draft.adminDigest.mode,
+      debounceMinutes: Math.trunc(draft.adminDigest.debounceMinutes),
+      maxWaitMinutes: Math.trunc(draft.adminDigest.maxWaitMinutes),
+      intervalHours: Math.trunc(draft.adminDigest.intervalHours),
+      dailyTime: draft.adminDigest.dailyTime.trim(),
+    },
+    userDigest: {
+      mode: draft.userDigest.mode,
+      debounceMinutes: Math.trunc(draft.userDigest.debounceMinutes),
+      maxWaitMinutes: Math.trunc(draft.userDigest.maxWaitMinutes),
+      intervalHours: Math.trunc(draft.userDigest.intervalHours),
+      dailyTime: draft.userDigest.dailyTime.trim(),
+    },
+    suppressEmailIfReadInApp: Boolean(draft.suppressEmailIfReadInApp),
+    notifyAdminOnDownloadFailed: Boolean(draft.notifyAdminOnDownloadFailed),
+  };
+
+  const trimmedResendKey = draft.resendApiKeyInput.trim();
+  if (draft.clearResendApiKey) {
+    payload.clearResendApiKey = true;
+  } else if (trimmedResendKey.length > 0) {
+    payload.resendApiKey = trimmedResendKey;
+  }
+
+  const trimmedSmtpPass = draft.smtpPassInput.trim();
+  if (draft.clearSmtpPassword) {
+    payload.clearSmtpPassword = true;
+  } else if (trimmedSmtpPass.length > 0) {
+    payload.smtpPass = trimmedSmtpPass;
+  }
+
+  return payload;
+}
+
+export function validateTestEmailDraft(draft: TestEmailDraft): string | null {
+  const trimmedTo = draft.to.trim();
+  if (!isValidEmailAddress(trimmedTo)) {
+    return 'Enter a valid recipient email address for the test email.';
+  }
+
+  const trimmedFromAddress = draft.emailFromAddress.trim();
+  if (trimmedFromAddress.length === 0 || !isValidEmailAddress(trimmedFromAddress)) {
+    return 'Enter a valid From Address before sending a test email.';
+  }
+
+  const trimmedFromName = draft.emailFromName.trim();
+  if (trimmedFromName.length > 120 || /[\r\n]/.test(trimmedFromName)) {
+    return 'From Name must be at most 120 characters without line breaks.';
+  }
+
+  if (draft.emailProvider === 'smtp') {
+    const trimmedHost = draft.smtpHost.trim();
+    if (trimmedHost.length === 0) {
+      return 'Enter an SMTP Host before sending a test email via SMTP.';
+    }
+    if (trimmedHost.length > 255 || /[\r\n\s]/.test(trimmedHost)) {
+      return 'SMTP Host must be a valid hostname without spaces.';
+    }
+    if (!Number.isInteger(draft.smtpPort) || draft.smtpPort < 1 || draft.smtpPort > 65535) {
+      return 'SMTP Port must be a whole number between 1 and 65535.';
+    }
+    const trimmedUser = draft.smtpUser.trim();
+    if (trimmedUser.length > 255 || /[\r\n]/.test(trimmedUser)) {
+      return 'SMTP Username must be at most 255 characters without line breaks.';
+    }
+  }
+
+  return null;
+}
+
+export function buildTestEmailPayload(draft: TestEmailDraft): TestEmailPayload {
+  const trimmedFromAddress = draft.emailFromAddress.trim();
+  const trimmedFromName = draft.emailFromName.trim();
+
+  const payload: TestEmailPayload = {
+    to: draft.to.trim(),
+    emailProvider: draft.emailProvider,
+    emailFromAddress: trimmedFromAddress.length > 0 ? trimmedFromAddress : null,
+    emailFromName: trimmedFromName.length > 0 ? trimmedFromName : 'bro-watch',
+  };
+
+  if (draft.emailProvider === 'resend') {
+    const trimmedKey = draft.resendApiKeyInput.trim();
+    if (draft.clearResendApiKey) {
+      payload.clearResendApiKey = true;
+    } else if (trimmedKey.length > 0) {
+      payload.resendApiKey = trimmedKey;
+    }
+  } else {
+    const trimmedHost = draft.smtpHost.trim();
+    const trimmedUser = draft.smtpUser.trim();
+    const trimmedPass = draft.smtpPassInput.trim();
+    payload.smtpHost = trimmedHost.length > 0 ? trimmedHost : null;
+    payload.smtpPort = Math.trunc(draft.smtpPort);
+    payload.smtpSecure = Boolean(draft.smtpSecure);
+    payload.smtpUser = trimmedUser.length > 0 ? trimmedUser : null;
+    if (draft.clearSmtpPassword) {
+      payload.clearSmtpPassword = true;
+    } else if (trimmedPass.length > 0) {
+      payload.smtpPass = trimmedPass;
+    }
+  }
+
+  return payload;
 }
 
 export function buildStreamAddonUpdatePayload(draft: StreamAddonDraft): UpdateSettingsPayload {
