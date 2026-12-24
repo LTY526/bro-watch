@@ -43,6 +43,7 @@ import {
   type DownloaderAdapter,
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
+import { CreditsService } from './services/credits';
 import { DownloadError, DownloadManager } from './services/downloader';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
@@ -78,6 +79,7 @@ export interface AppRuntimeContext {
   rateLimiter: AuthRateLimiter;
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
+  creditsService: CreditsService;
   downloadManager: DownloadManager;
   requestsService: RequestsService;
   sseBroker: SseBroker;
@@ -99,6 +101,7 @@ export interface CreateAppOptions {
   fetchFn?: FetchLike;
   cinemetaService?: CinemetaService;
   aiostreamsService?: AioStreamsService;
+  creditsService?: CreditsService;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
   requestsService?: RequestsService;
@@ -253,6 +256,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     options.cinemetaService ?? new CinemetaService({ fetchFn: options.fetchFn });
   const aiostreamsService =
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
+  const creditsService =
+    options.creditsService ?? new CreditsService({ db, config, eventBus });
 
   const downloaderAdapter: DownloaderAdapter =
     options.downloaderAdapter ??
@@ -369,6 +374,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     rateLimiter,
     cinemetaService,
     aiostreamsService,
+    creditsService,
     downloadManager,
     requestsService,
     sseBroker,
@@ -453,6 +459,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
       onDownloaderSettingsChanged: () =>
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
+      onCreditsConfigChanged: (enabled) =>
+        eventBus.emit('credits.config_updated', { enabled }),
     }),
   );
   app.route(

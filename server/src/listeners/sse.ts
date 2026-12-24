@@ -51,6 +51,14 @@ const REQUEST_EVENTS: readonly AppEventName[] = [
   'request.declined',
 ];
 
+const USER_SCOPED_EVENTS: readonly AppEventName[] = [
+  'credits.updated',
+];
+
+const BROADCAST_EVENTS: readonly AppEventName[] = [
+  'credits.config_updated',
+];
+
 const textEncoder = new TextEncoder();
 
 function formatSseEvent(event: string, data: unknown): Uint8Array {
@@ -248,7 +256,12 @@ export class SseBroker {
   }
 
   private subscribeEvents(): void {
-    const subscribed = new Set<AppEventName>([...ADMIN_EVENTS, ...REQUEST_EVENTS]);
+    const subscribed = new Set<AppEventName>([
+      ...ADMIN_EVENTS,
+      ...REQUEST_EVENTS,
+      ...USER_SCOPED_EVENTS,
+      ...BROADCAST_EVENTS,
+    ]);
 
     for (const eventName of subscribed) {
       const unsub = this.eventBus.on(eventName, (payload) => {
@@ -271,6 +284,28 @@ export class SseBroker {
 
   private broadcast<K extends AppEventName>(event: K, payload: AppEventMap[K]): void {
     if (this.clients.size === 0) return;
+
+    if (BROADCAST_EVENTS.includes(event)) {
+      const frame = formatSseEvent(event, payload);
+      for (const client of Array.from(this.clients)) {
+        this.safeEnqueue(client, frame);
+      }
+      return;
+    }
+
+    if (USER_SCOPED_EVENTS.includes(event)) {
+      const targetUserId = (payload as { userId?: number }).userId;
+      if (typeof targetUserId !== 'number') return;
+      let frame: Uint8Array | null = null;
+      for (const client of Array.from(this.clients)) {
+        if (client.userId !== targetUserId) continue;
+        if (!frame) {
+          frame = formatSseEvent(event, payload);
+        }
+        this.safeEnqueue(client, frame);
+      }
+      return;
+    }
 
     const isAdminEvent = ADMIN_EVENTS.includes(event);
     const isRequestEvent = REQUEST_EVENTS.includes(event);

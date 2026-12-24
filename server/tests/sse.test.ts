@@ -284,4 +284,122 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
     const admin2AfterDemote = await readChunksUntil(admin2Reader, () => false, 1000);
     expect(admin2AfterDemote.done).toBe(true);
   });
+
+  test('routes credits.updated strictly to target user across both channels and broadcasts credits.config_updated to all clients', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app, eventBus } = runtime;
+    const { adminCookie, aliceCookie, bobCookie, aliceId, bobId } = await setupUsers(runtime);
+
+    // Create a second admin to verify admin-to-admin isolation on /api/downloads/events
+    const createAdmin2 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!', role: 'admin' }),
+    });
+    const admin2Id = ((await createAdmin2.json()) as { user: { id: number } }).user.id;
+    const admin2Login = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!' }),
+    });
+    const admin2Cookie = extractCookie(admin2Login);
+
+    const admin1Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: adminCookie },
+    });
+    const admin2Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: admin2Cookie },
+    });
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    const bobStream = await app.request('/api/requests/events', {
+      headers: { Cookie: bobCookie },
+    });
+
+    const admin1Reader = admin1Stream.body!.getReader();
+    const admin2Reader = admin2Stream.body!.getReader();
+    const aliceReader = aliceStream.body!.getReader();
+    const bobReader = bobStream.body!.getReader();
+
+    await readChunksUntil(admin1Reader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(admin2Reader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(bobReader, (s) => s.includes(': connected\n\n'));
+
+    const sampleSummary = (balance: number | null, unlimited: boolean) => ({
+      enabled: true,
+      unlimited,
+      balance,
+      dailyAllowance: unlimited ? null : 5,
+      dailyAllowanceOverride: null,
+      defaultDailyCredits: 5,
+      serverTimezone: 'UTC',
+      lastRefillDay: unlimited ? null : '2026-12-24',
+      nextRefillAt: unlimited ? null : 1798156800000,
+    });
+
+    // Emit credits.updated for Alice and for admin2
+    eventBus.emit('credits.updated', {
+      userId: aliceId,
+      creditSummary: sampleSummary(4, false),
+    });
+    eventBus.emit('credits.updated', {
+      userId: admin2Id,
+      creditSummary: sampleSummary(null, true),
+    });
+
+    // Toggle creditsEnabled via PUT /api/settings -> broadcasts credits.config_updated to ALL 4 clients
+    const toggleOff = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ creditsEnabled: false }),
+    });
+    expect(toggleOff.status).toBe(200);
+
+    const [admin1Out, admin2Out, aliceOut, bobOut] = await Promise.all([
+      readChunksUntil(admin1Reader, (s) => s.includes('event: credits.config_updated')),
+      readChunksUntil(admin2Reader, (s) => s.includes('event: credits.config_updated')),
+      readChunksUntil(aliceReader, (s) => s.includes('event: credits.config_updated')),
+      readChunksUntil(bobReader, (s) => s.includes('event: credits.config_updated')),
+    ]);
+
+    // Alice received her full un-sanitized credits.updated payload, not admin2's
+    expect(aliceOut.text).toContain('event: credits.updated');
+    expect(aliceOut.text).toContain(`"userId":${aliceId}`);
+    expect(aliceOut.text).toContain('"balance":4');
+    expect(aliceOut.text).not.toContain(`"userId":${admin2Id}`);
+
+    // Bob received neither Alice's nor admin2's credits.updated
+    expect(bobOut.text).not.toContain('event: credits.updated');
+    expect(bobOut.text).not.toContain(`"userId":${aliceId}`);
+
+    // admin2 received ONLY admin2's credits.updated (not Alice's); admin1 received NEITHER
+    expect(admin2Out.text).toContain('event: credits.updated');
+    expect(admin2Out.text).toContain(`"userId":${admin2Id}`);
+    expect(admin2Out.text).not.toContain(`"userId":${aliceId}`);
+    expect(admin1Out.text).not.toContain('event: credits.updated');
+    expect(admin1Out.text).not.toContain(`"userId":${admin2Id}`);
+
+    // All 4 clients received credits.config_updated { enabled: false }
+    for (const out of [admin1Out, admin2Out, aliceOut, bobOut]) {
+      expect(out.text).toContain('event: credits.config_updated');
+      expect(out.text).toContain('{"enabled":false}');
+    }
+
+    // Confirm bobId was distinct from aliceId
+    expect(bobId).not.toBe(aliceId);
+
+    await Promise.all([
+      admin1Reader.cancel(),
+      admin2Reader.cancel(),
+      aliceReader.cancel(),
+      bobReader.cancel(),
+    ]);
+  });
 });
