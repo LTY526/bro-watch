@@ -65,6 +65,7 @@ describe('SQLite database initialization and migrations', () => {
         'schema_migrations',
         'sessions',
         'settings',
+        'title_download_preferences',
         'users',
       ]);
 

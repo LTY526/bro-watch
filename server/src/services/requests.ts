@@ -33,6 +33,7 @@ import {
   DownloadError,
   type DownloadDTO,
   type DownloadManager,
+  type LinkedRequestUpdate,
 } from './downloader';
 import {
   evaluateJellyfinAvailability,
@@ -168,6 +169,7 @@ export interface FulfillStreamInput {
 export interface FulfillDestinationInput {
   dir: string;
   useJellyfinNaming?: boolean;
+  smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
 }
 
@@ -1035,6 +1037,7 @@ export class RequestsService {
       download: DownloadDTO;
       sourceUrl: string;
       headers: Record<string, string>;
+      linkedRequestUpdates: LinkedRequestUpdate[];
     }
 
     const txOutcome = withImmediateTx(this.db, () => {
@@ -1184,6 +1187,7 @@ export class RequestsService {
               year: reqRow.year,
               season: reqRow.media_type === 'series' ? item.season_key : null,
               episode: reqRow.media_type === 'series' ? item.episode_key : null,
+              episodeTitle: reqRow.media_type === 'series' ? item.episode_title : null,
               sourceUrl: stream.url,
               sourceHeaders: stream.headers,
               sourceFingerprint:
@@ -1193,6 +1197,7 @@ export class RequestsService {
               originalFilename: stream.originalFilename ?? stream.sourceName ?? null,
               extension: stream.extension ?? null,
               useJellyfinNaming: destination.useJellyfinNaming,
+              smartNaming: destination.smartNaming,
               collisionPolicy: destination.collisionPolicy,
               expectedBytes: stream.expectedBytes ?? null,
               createdBy: admin.id,
@@ -1355,6 +1360,7 @@ export class RequestsService {
 
     // Post-commit ONLY: dispatch prepared downloads to aria2c
     const dispatchedDownloads: DownloadDTO[] = [];
+    const overlappingUpdates: LinkedRequestUpdate[] = [];
     let dispatchChanged = false;
 
     for (const prepared of txOutcome.preparedDownloads) {
@@ -1367,6 +1373,7 @@ export class RequestsService {
           },
         );
         dispatchedDownloads.push(dispatched);
+        overlappingUpdates.push(...prepared.linkedRequestUpdates);
         dispatchChanged = true;
       } catch {
         // dispatchPreparedDownload already marked download + request item failed and recomputed rollup
@@ -1435,6 +1442,45 @@ export class RequestsService {
       status: finalRequest.status,
       counts: { ...finalRequest.counts },
     });
+
+    // Emit post-commit events for any overlapping requests auto-linked to these downloads
+    if (overlappingUpdates.length > 0) {
+      const aggregated = new Map<
+        number,
+        { rollup: LinkedRequestUpdate['rollup']; itemIds: Set<number> }
+      >();
+      for (const update of overlappingUpdates) {
+        const existing = aggregated.get(update.rollup.requestId);
+        if (existing) {
+          existing.rollup = update.rollup;
+          for (const itemId of update.itemIds) {
+            existing.itemIds.add(itemId);
+          }
+        } else {
+          aggregated.set(update.rollup.requestId, {
+            rollup: update.rollup,
+            itemIds: new Set(update.itemIds),
+          });
+        }
+      }
+      for (const entry of aggregated.values()) {
+        const itemIds = Array.from(entry.itemIds);
+        if (itemIds.length > 0) {
+          this.eventBus.emit('request.fulfilled', {
+            requestId: entry.rollup.requestId,
+            userId: entry.rollup.userId,
+            itemIds,
+            method: 'download',
+          });
+        }
+        this.eventBus.emit('request.updated', {
+          requestId: entry.rollup.requestId,
+          userId: entry.rollup.userId,
+          status: entry.rollup.status,
+          counts: { ...entry.rollup.counts },
+        });
+      }
+    }
 
     return finalResult;
   }
@@ -1692,7 +1738,7 @@ export class RequestsService {
       );
     }
 
-    // Stop all linked active downloads cleanly (cleans .incomplete, never deletes finished /media files)
+    // Stop linked active downloads cleanly (only if no other active request shares the download)
     const placeholders = ACTIVE_DOWNLOAD_STATUSES.map(() => '?').join(', ');
     const activeDownloads = this.db
       .query<Pick<DownloadRow, 'id'>, [number, number, ...DownloadStatus[]]>(
@@ -1705,6 +1751,30 @@ export class RequestsService {
       .all(requestId, requestId, ...ACTIVE_DOWNLOAD_STATUSES);
 
     for (const dl of activeDownloads) {
+      const otherPeer = this.db
+        .query<{ id: number; request_id: number }, [number, number]>(
+          `SELECT id, request_id
+           FROM request_items
+           WHERE download_id = ?
+             AND request_id != ?
+             AND status IN ('queued', 'downloading')
+           ORDER BY id ASC
+           LIMIT 1`,
+        )
+        .get(dl.id, requestId);
+
+      if (otherPeer) {
+        // Reassign primary link on the shared download so other user's fulfillment continues uninterrupted
+        withImmediateTx(this.db, () => {
+          this.db
+            .query(
+              'UPDATE downloads SET request_id = ?, request_item_id = ? WHERE id = ? AND request_id = ?',
+            )
+            .run(otherPeer.request_id, otherPeer.id, dl.id, requestId);
+        });
+        continue;
+      }
+
       try {
         await this.downloadManager.cancelDownload(dl.id, { skipRequestItemUpdate: true });
       } catch (err) {

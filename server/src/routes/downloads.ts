@@ -40,6 +40,7 @@ const enqueueItemSchema = z.object({
   year: z.union([z.string(), z.number()]).nullable().optional(),
   season: z.number().int().min(0).max(9999).nullable().optional(),
   episode: z.number().int().min(0).max(9999).nullable().optional(),
+  episodeTitle: z.string().max(512).nullable().optional(),
   sourceUrl: z.string().trim().min(1, 'sourceUrl is required').max(4096),
   sourceHeaders: z.record(z.string(), z.string()).nullable().optional(),
   sourceFingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
@@ -47,6 +48,7 @@ const enqueueItemSchema = z.object({
   originalFilename: z.string().max(1024).nullable().optional(),
   extension: z.string().max(16).nullable().optional(),
   useJellyfinNaming: z.boolean().optional(),
+  smartNaming: z.boolean().optional(),
   collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
   expectedBytes: z.number().int().positive().nullable().optional(),
 });
@@ -98,6 +100,21 @@ export function createDownloadsRouter(
   router.use('*', requireAuth, requireAdmin);
 
   router.get('/events', (c) => sseBroker.createDownloadsStream(c));
+
+  router.get('/last-destination', (c) => {
+    const mediaType = (c.req.query('mediaType') ?? '').trim().toLowerCase();
+    const imdbId = (c.req.query('imdbId') ?? '').trim();
+
+    if (mediaType !== 'movie' && mediaType !== 'series') {
+      return c.json({ error: 'mediaType must be "movie" or "series"' }, 400);
+    }
+    if (!imdbId || imdbId.length > 64) {
+      return c.json({ error: 'imdbId is required' }, 400);
+    }
+
+    const lastDestination = downloadManager.getLastDestinationForTitle(mediaType, imdbId);
+    return c.json({ lastDestination }, 200);
+  });
 
   router.get('/', (c) => {
     const rawStatus = c.req.query('status');

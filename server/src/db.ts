@@ -106,6 +106,7 @@ export interface DownloadRow {
   source_url_redacted: string | null;
   source_fingerprint_json: string | null;
   destination_root: string;
+  destination_base_dir: string | null;
   destination_path: string;
   staging_dir: string;
   collision_policy: CollisionPolicy;
@@ -120,6 +121,15 @@ export interface DownloadRow {
   created_at: number;
   updated_at: number;
   completed_at: number | null;
+}
+
+export interface TitleDownloadPreferenceRow {
+  media_type: MediaType;
+  imdb_id: string;
+  destination_base_dir: string;
+  use_jellyfin_naming: number;
+  smart_naming: number;
+  updated_at: number;
 }
 
 export interface IdempotencyKeyRow {
@@ -304,6 +314,33 @@ export const MIGRATIONS: readonly Migration[] = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_event_jobs_pending_dedupe
           ON event_jobs(dedupe_key)
           WHERE dedupe_key IS NOT NULL AND status = 'pending';
+      `);
+    },
+  },
+  {
+    version: 2,
+    name: '002_download_destination_preferences',
+    up(db) {
+      const columns = db
+        .query<{ name: string }, []>('PRAGMA table_info(downloads)')
+        .all()
+        .map((c) => c.name);
+      if (!columns.includes('destination_base_dir')) {
+        db.run('ALTER TABLE downloads ADD COLUMN destination_base_dir TEXT;');
+      }
+      db.run(`
+        CREATE INDEX IF NOT EXISTS idx_downloads_media_imdb_created
+          ON downloads(media_type, imdb_id COLLATE NOCASE, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS title_download_preferences (
+          media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'series')),
+          imdb_id TEXT NOT NULL COLLATE NOCASE,
+          destination_base_dir TEXT NOT NULL,
+          use_jellyfin_naming INTEGER NOT NULL DEFAULT 1 CHECK (use_jellyfin_naming IN (0, 1)),
+          smart_naming INTEGER NOT NULL DEFAULT 1 CHECK (smart_naming IN (0, 1)),
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (media_type, imdb_id)
+        );
       `);
     },
   },

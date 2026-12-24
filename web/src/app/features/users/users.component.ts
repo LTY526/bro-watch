@@ -119,7 +119,7 @@ const MIN_PASSWORD_LENGTH = 8;
         </section>
       } @else {
         <!-- Desktop Spartan Table -->
-        <section hlmCard class="hidden overflow-hidden md:block">
+        <section hlmCard class="hidden gap-0 overflow-hidden py-0 md:block">
           <div hlmTableContainer>
             <table hlmTable>
               <thead hlmTHead>
@@ -194,7 +194,7 @@ const MIN_PASSWORD_LENGTH = 8;
         </section>
 
         <!-- Mobile Card List -->
-        <section hlmCard class="divide-y divide-border overflow-hidden md:hidden">
+        <section hlmCard class="divide-y divide-border gap-0 overflow-hidden py-0 md:hidden">
           @for (u of users(); track u.id) {
             <div class="space-y-3 p-4">
               <div class="flex items-center gap-3">

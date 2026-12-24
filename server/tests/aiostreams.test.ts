@@ -251,6 +251,49 @@ describe('AIOStreams Structured-First Parser', () => {
       3,
     );
     expect(unknownCache.cacheStatus).toBe('unknown');
+
+    // 5. Audio channels, languages, and subtitles from structured parsedFile & text/emoji fallbacks
+    const richStructured = parseStreamMetadata(
+      {
+        name: '⚡ 2160p',
+        description: 'Movie.2024.2160p.BluRay.TrueHD.7.1.Atmos.Dual.Audio-GRP.mkv',
+        url: 'https://cdn.example.com/rich.mkv',
+        subtitles: [
+          { id: 'en', lang: 'eng', url: 'https://cdn.example.com/en.srt' },
+          { id: 'zh', lang: 'chi', url: 'https://cdn.example.com/zh.srt' },
+        ],
+        streamData: {
+          filename: 'Movie.2024.2160p.BluRay.TrueHD.7.1.Atmos.Dual.Audio-GRP.mkv',
+          service: { cached: true },
+          parsedFile: {
+            resolution: '2160p',
+            audioTags: ['TrueHD', 'Atmos'],
+            audioChannels: ['7.1'],
+            languages: ['English', 'Japanese'],
+            releaseGroup: 'GRP',
+          },
+        },
+      },
+      4,
+    );
+    expect(richStructured.audio).toEqual(['Atmos', 'TrueHD']);
+    expect(richStructured.audioChannels).toEqual(['7.1']);
+    expect(richStructured.languages).toEqual(['English', 'Japanese']);
+    expect(richStructured.subtitles).toEqual(['English', 'Chinese']);
+
+    // 6. Subtitle line languages do not bleed into audio languages
+    const textWithSubLine = parseStreamMetadata(
+      {
+        name: '⚡ 1080p',
+        description:
+          'Anime.S01E01.1080p.WEB-DL.DDP5.1.JPN-SUBS.mkv\n🗣️ 🇯🇵 Japanese\n💬 English, Chinese, Spanish',
+        url: 'https://cdn.example.com/anime.mkv',
+      },
+      5,
+    );
+    expect(textWithSubLine.audioChannels).toEqual(['5.1']);
+    expect(textWithSubLine.languages).toEqual(['Japanese']);
+    expect(textWithSubLine.subtitles).toEqual(['English', 'Chinese', 'Spanish']);
   });
 
   test('surfaces unsupported stream types, archives, invalid URLs, and error rows distinctly', () => {

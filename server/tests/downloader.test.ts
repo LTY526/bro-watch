@@ -18,7 +18,9 @@ import { createAppRuntime, type AppRuntime } from '../src/index';
 import { AioStreamsError, AioStreamsService } from '../src/services/aiostreams';
 import {
   Aria2Adapter,
+  normalizeAria2SpeedLimit,
   type AddDownloadTaskInput,
+  type DownloadTaskOptionUpdate,
   type DownloadTaskStatus,
   type DownloaderAdapter,
   type GlobalDownloaderOptions,
@@ -48,6 +50,8 @@ class MockDownloaderAdapter implements DownloaderAdapter {
   public removedGids: string[] = [];
   public pausedGids: string[] = [];
   public unpausedGids: string[] = [];
+  public globalOptionsHistory: GlobalDownloaderOptions[] = [];
+  public taskOptionsHistory: Array<{ gid: string; options: DownloadTaskOptionUpdate }> = [];
   public healthy = true;
   private nextId = 1;
 
@@ -100,8 +104,12 @@ class MockDownloaderAdapter implements DownloaderAdapter {
     return { ok: true, version: '1.37.0-mock' };
   }
 
-  async changeGlobalOption(_options: GlobalDownloaderOptions): Promise<void> {
-    // no-op
+  async changeGlobalOption(options: GlobalDownloaderOptions): Promise<void> {
+    this.globalOptionsHistory.push(options);
+  }
+
+  async changeOption(gid: string, options: DownloadTaskOptionUpdate): Promise<void> {
+    this.taskOptionsHistory.push({ gid, options });
   }
 }
 
@@ -922,5 +930,444 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       });
       expect(badRes.status).toBe(400);
     }
+  });
+
+  test('direct POST /api/downloads auto-links pending/failed requests (including multi-user overlaps) and completes them', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+        COOKIE_SECURE: 'false',
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, downloadManager, eventBus } = runtime;
+
+    const fulfilledEvents: Array<{ requestId: number; itemIds: number[] }> = [];
+    const updatedEvents: Array<{ requestId: number; status: string }> = [];
+    eventBus.on('request.fulfilled', (p) => {
+      fulfilledEvents.push({ requestId: p.requestId, itemIds: p.itemIds });
+    });
+    eventBus.on('request.updated', (p) => {
+      updatedEvents.push({ requestId: p.requestId, status: p.status });
+    });
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookie = extractCookie(setupRes);
+
+    await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'user1', password: 'UserPassword123!', role: 'user' }),
+    });
+    await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'user2', password: 'UserPassword123!', role: 'user' }),
+    });
+
+    const u1Cookie = extractCookie(
+      await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'user1', password: 'UserPassword123!' }),
+      }),
+    );
+    const u2Cookie = extractCookie(
+      await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'user2', password: 'UserPassword123!' }),
+      }),
+    );
+
+    // Both user1 and user2 request "About Time"
+    const r1 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: u1Cookie },
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt2194499',
+            title: 'About Time',
+            year: '2013',
+          }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request;
+
+    const r2 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: u2Cookie },
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt2194499',
+            title: 'About Time',
+            year: '2013',
+          }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request;
+
+    // Admin downloads "About Time" directly from Title page (POST /api/downloads without requestId)
+    const dlRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt2194499',
+        title: 'About Time',
+        year: '2013',
+        sourceUrl: 'https://cdn.example.invalid/about-time.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'about-time.mkv',
+        useJellyfinNaming: true,
+        expectedBytes: 4096,
+      }),
+    });
+    expect(dlRes.status).toBe(201);
+    const { download } = (await dlRes.json()) as {
+      download: { id: number; requestId: number | null; requestItemId: number | null; aria2Gid: string; stagingDir: string; destinationPath: string };
+    };
+    expect(download.requestId).toBe(r1.id);
+    expect(download.requestItemId).not.toBeNull();
+    expect(fulfilledEvents.map((e) => e.requestId).sort()).toEqual([r1.id, r2.id].sort());
+
+    // Both requests immediately reflect `downloading`
+    await downloadManager.pollOnce();
+    const r1During = (
+      (await (await app.request(`/api/requests/${r1.id}`, { headers: { Cookie: u1Cookie } })).json()) as {
+        request: { status: string; items: Array<{ status: string }> };
+      }
+    ).request;
+    const r2During = (
+      (await (await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })).json()) as {
+        request: { status: string; items: Array<{ status: string }> };
+      }
+    ).request;
+    expect(r1During.status).toBe('downloading');
+    expect(r1During.items[0]!.status).toBe('downloading');
+    expect(r2During.status).toBe('downloading');
+    expect(r2During.items[0]!.status).toBe('downloading');
+
+    // Admin cancelling ONLY user1's request preserves the shared download for user2
+    const cancelR1 = await app.request(`/api/requests/${r1.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    expect(cancelR1.status).toBe(200);
+    expect(downloadManager.getDownload(download.id)!.status).toBe('downloading');
+    expect(downloadManager.getDownload(download.id)!.requestId).toBe(r2.id);
+
+    // Completing the download fulfills user2's request cleanly
+    mkdirSync(download.stagingDir, { recursive: true });
+    writeFileSync(
+      path.join(download.stagingDir, path.basename(download.destinationPath)),
+      makeMkvBuffer(4096),
+    );
+    adapter.tasks.get(download.aria2Gid)!.status = 'complete';
+    await downloadManager.pollOnce();
+
+    const r2After = (
+      (await (await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })).json()) as {
+        request: { status: string; fulfillmentMode: string | null };
+      }
+    ).request;
+    expect(r2After.status).toBe('available');
+    expect(r2After.fulfillmentMode).toBe('download');
+    expect(updatedEvents.some((e) => e.requestId === r2.id && e.status === 'available')).toBe(true);
+  });
+
+  test('PUT /api/settings immediately syncs download speed & concurrency limits to ongoing downloads', async () => {
+    expect(normalizeAria2SpeedLimit('0')).toBe('0');
+    expect(normalizeAria2SpeedLimit('10m')).toBe('10M');
+    expect(normalizeAria2SpeedLimit('1G')).toBe('1024M');
+
+    const adapter = new MockDownloaderAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+        COOKIE_SECURE: 'false',
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, downloadManager } = runtime;
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookie = extractCookie(setupRes);
+
+    // Enqueue 2 active downloads
+    const dl1Res = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0001001',
+        title: 'First Ongoing',
+        year: '2020',
+        sourceUrl: 'https://cdn.example.invalid/first.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'first.mkv',
+      }),
+    });
+    const dl2Res = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0001002',
+        title: 'Second Ongoing',
+        year: '2021',
+        sourceUrl: 'https://cdn.example.invalid/second.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'second.mkv',
+      }),
+    });
+    expect(dl1Res.status).toBe(201);
+    expect(dl2Res.status).toBe(201);
+
+    // Per-task maxDownloadLimit is NOT baked into addUri so global speed limit governs all tasks
+    expect(adapter.addedInputs[0]!.input.maxDownloadLimit).toBeUndefined();
+    expect(adapter.addedInputs[1]!.input.maxDownloadLimit).toBeUndefined();
+
+    // Poll so both transition to downloading in DB
+    await downloadManager.pollOnce();
+    const dl1 = ((await dl1Res.json()) as { download: { id: number; aria2Gid: string } }).download;
+    const dl2 = ((await dl2Res.json()) as { download: { id: number; aria2Gid: string } }).download;
+
+    adapter.globalOptionsHistory.length = 0;
+    adapter.taskOptionsHistory.length = 0;
+    adapter.pausedGids.length = 0;
+    adapter.unpausedGids.length = 0;
+
+    // Update speed limit to 5M and lower maxConcurrentDownloads to 1 while both are active
+    const putRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        downloadSpeedLimit: '5M',
+        maxConcurrentDownloads: 1,
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    // Global option applied immediately to aria2
+    expect(adapter.globalOptionsHistory).toEqual([
+      { maxConcurrentDownloads: 1, maxOverallDownloadLimit: '5M' },
+    ]);
+    // Per-task caps cleared on both active GIDs
+    expect(adapter.taskOptionsHistory).toEqual([
+      { gid: dl1.aria2Gid, options: { maxDownloadLimit: '0' } },
+      { gid: dl2.aria2Gid, options: { maxDownloadLimit: '0' } },
+    ]);
+    // Excess active download (2nd) was paused & unpaused to re-enter aria2 waiting queue
+    expect(adapter.pausedGids).toEqual([dl2.aria2Gid]);
+    expect(adapter.unpausedGids).toEqual([dl2.aria2Gid]);
+    expect(downloadManager.getDownload(dl1.id)!.status).toBe('downloading');
+    expect(downloadManager.getDownload(dl2.id)!.status).toBe('queued');
+  });
+
+  test('GET /api/downloads/last-destination remembers previous save folder per title across episodes and legacy rows', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+        COOKIE_SECURE: 'false',
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, db } = runtime;
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookie = extractCookie(setupRes);
+
+    // 1) Before any downloads -> null
+    const emptyRes = await app.request(
+      '/api/downloads/last-destination?mediaType=series&imdbId=tt0903747',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ lastDestination: null });
+
+    // 2) Validation errors return 400
+    expect(
+      (
+        await app.request('/api/downloads/last-destination?mediaType=anime&imdbId=tt0903747', {
+          headers: { Cookie: adminCookie },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await app.request('/api/downloads/last-destination?mediaType=series', {
+          headers: { Cookie: adminCookie },
+        })
+      ).status,
+    ).toBe(400);
+
+    // 3) Download Ep 1 into a custom nested folder /tv/custom-folder/sub
+    const customDir = path.join(tvRoot, 'custom-folder', 'sub');
+    mkdirSync(customDir, { recursive: true });
+    const ep1Res = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Breaking Bad',
+        year: '2008',
+        season: 1,
+        episode: 1,
+        sourceUrl: 'https://cdn.example.invalid/bb-s01e01.mkv',
+        destinationBaseDir: customDir,
+        originalFilename: 'bb-s01e01.mkv',
+        useJellyfinNaming: true,
+      }),
+    });
+    expect(ep1Res.status).toBe(201);
+
+    // Querying for Ep 2 immediately remembers customDir + useJellyfinNaming
+    const rememberedRes = await app.request(
+      '/api/downloads/last-destination?mediaType=series&imdbId=tt0903747',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(rememberedRes.status).toBe(200);
+    const rememberedBody = (await rememberedRes.json()) as {
+      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; updatedAt: number } | null;
+    };
+    expect(rememberedBody.lastDestination?.destinationBaseDir).toBe(customDir);
+    expect(rememberedBody.lastDestination?.useJellyfinNaming).toBe(true);
+
+    // 4) Cancelled newer download is ignored so the prior saved folder remains remembered
+    const cancelledDir = path.join(tvRoot, 'cancelled-folder');
+    mkdirSync(cancelledDir, { recursive: true });
+    const ep2Res = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903747',
+        title: 'Breaking Bad',
+        year: '2008',
+        season: 1,
+        episode: 2,
+        sourceUrl: 'https://cdn.example.invalid/bb-s01e02.mkv',
+        destinationBaseDir: cancelledDir,
+        originalFilename: 'bb-s01e02.mkv',
+        useJellyfinNaming: false,
+      }),
+    });
+    const ep2 = ((await ep2Res.json()) as { download: { id: number } }).download;
+    await app.request(`/api/downloads/${ep2.id}/cancel`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+
+    const afterCancelBody = (await (
+      await app.request('/api/downloads/last-destination?mediaType=series&imdbId=tt0903747', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as {
+      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; smartNaming: boolean } | null;
+    };
+    expect(afterCancelBody.lastDestination?.destinationBaseDir).toBe(customDir);
+    expect(afterCancelBody.lastDestination?.useJellyfinNaming).toBe(true);
+
+    // 5) Show-level preferences persist in DB even after download history is deleted, and save smartNaming toggle
+    const showDir = path.join(tvRoot, 'bb');
+    const season1Dir = path.join(showDir, 'Season 01');
+    mkdirSync(season1Dir, { recursive: true });
+    writeFileSync(path.join(season1Dir, 'bb.S01e01.mkv'), 'v');
+
+    const bbRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt0903748',
+        title: 'Breaking Bad Alt',
+        year: '2008',
+        season: 1,
+        episode: 2,
+        sourceUrl: 'https://cdn.example.invalid/bb-s01e02.mkv',
+        destinationBaseDir: season1Dir,
+        originalFilename: 'bb-s01e02.mkv',
+        useJellyfinNaming: false,
+        smartNaming: true,
+      }),
+    });
+    expect(bbRes.status).toBe(201);
+    const bbDl = ((await bbRes.json()) as { download: { id: number; destinationPath: string } }).download;
+    expect(bbDl.destinationPath).toBe(path.join(season1Dir, 'bb.S01e02.mkv'));
+
+    // Mark completed and delete from download history -> show-level preference MUST survive!
+    db.query("UPDATE downloads SET status = 'completed' WHERE id = ?").run(bbDl.id);
+    const delRes = await app.request(`/api/downloads/${bbDl.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    expect(delRes.status).toBe(200);
+
+    const survivedPref = (await (
+      await app.request('/api/downloads/last-destination?mediaType=series&imdbId=tt0903748', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as {
+      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; smartNaming: boolean } | null;
+    };
+    // Climbed from Season 01 to save the show folder ".../bb" and survived history deletion
+    expect(survivedPref.lastDestination?.destinationBaseDir).toBe(showDir);
+    expect(survivedPref.lastDestination?.useJellyfinNaming).toBe(false);
+    expect(survivedPref.lastDestination?.smartNaming).toBe(true);
+
+    // 6) Legacy DB row with destination_base_dir IS NULL derives baseDir cleanly without double-nesting
+    const legacyBase = path.join(tvRoot, 'legacy-anime');
+    mkdirSync(legacyBase, { recursive: true });
+    const now = Date.now();
+    db.query(
+      `INSERT INTO downloads (
+        media_type, imdb_id, title, season_key, episode_key, status,
+        destination_root, destination_base_dir, destination_path, staging_dir,
+        collision_policy, jellyfin_naming, created_at, updated_at
+      ) VALUES ('series', 'tt9998888', 'Legacy Show', 1, 1, 'completed', ?, NULL, ?, ?, 'error', 1, ?, ?)`,
+    ).run(
+      tvRoot,
+      path.join(legacyBase, 'Legacy Show (2023)', 'Season 01', 'Legacy Show - S01E01.mkv'),
+      path.join(tvRoot, '.incomplete', '999'),
+      now,
+      now,
+    );
+
+    const legacyBody = (await (
+      await app.request('/api/downloads/last-destination?mediaType=series&imdbId=tt9998888', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean } | null };
+    expect(legacyBody.lastDestination?.destinationBaseDir).toBe(legacyBase);
+    expect(legacyBody.lastDestination?.useJellyfinNaming).toBe(true);
   });
 });

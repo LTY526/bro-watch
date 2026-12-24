@@ -167,6 +167,9 @@ export interface ParsedStreamDTO {
   codec: string | null;
   hdr: string[];
   audio: string[];
+  audioChannels: string[];
+  languages: string[];
+  subtitles: string[];
   releaseGroup: string | null;
   bingeGroup: string | null;
   cacheStatus: CacheStatus;
@@ -254,12 +257,18 @@ interface RawStreamData {
     encode?: unknown;
     visualTags?: unknown;
     audioTags?: unknown;
+    audioChannels?: unknown;
+    languages?: unknown;
+    subtitles?: unknown;
+    subbed?: unknown;
+    dubbed?: unknown;
     releaseGroup?: unknown;
     season?: unknown;
     seasons?: unknown;
     episode?: unknown;
     episodes?: unknown;
   };
+  subtitles?: unknown;
 }
 
 interface RawStreamObject {
@@ -271,6 +280,7 @@ interface RawStreamObject {
   nzbUrl?: unknown;
   ytId?: unknown;
   externalUrl?: unknown;
+  subtitles?: unknown;
   behaviorHints?: {
     filename?: unknown;
     videoSize?: unknown;
@@ -494,6 +504,345 @@ function extractAudioTags(input: string | string[]): string[] {
 
   const order = ['Atmos', 'TrueHD', 'DTS-HD MA', 'DTS-X', 'DTS', 'DD+', 'DD', 'FLAC', 'Opus', 'AAC', 'PCM'];
   return order.filter((tag) => found.has(tag));
+}
+
+function extractAudioChannels(input: string | string[]): string[] {
+  const joined = Array.isArray(input) ? input.join(' ') : input;
+  const found = new Set<string>();
+
+  const matches = joined.matchAll(/(?:^|[^0-9.])([1-9]\.[01])(?:ch)?(?=$|[^0-9.])/gi);
+  for (const m of matches) {
+    const ch = m[1];
+    if (ch === '7.1' || ch === '6.1' || ch === '5.1' || ch === '2.1' || ch === '2.0' || ch === '1.0') {
+      found.add(ch);
+    }
+  }
+  // Compact audio+channel tokens like DDP5.1, DD5.1, AAC2.0, AC3.5.1, EAC3.5.1, DTS5.1, TrueHD7.1
+  const compactMatches = joined.matchAll(
+    /\b(?:ddp|dd\+?|e-?ac-?3|ac-?3|aac|dts(?:-?hd)?|truehd|flac|opus|lpcm|pcm)[._\s-]*([1-9]\.[01])\b/gi,
+  );
+  for (const m of compactMatches) {
+    const ch = m[1];
+    if (ch === '7.1' || ch === '6.1' || ch === '5.1' || ch === '2.1' || ch === '2.0' || ch === '1.0') {
+      found.add(ch);
+    }
+  }
+  // Explicit channel labels like 6ch / 8ch / 2ch
+  if (/\b8ch\b/i.test(joined)) found.add('7.1');
+  if (/\b6ch\b/i.test(joined)) found.add('5.1');
+  if (/\b2ch\b/i.test(joined)) found.add('2.0');
+  if (/\bmono\b/i.test(joined)) found.add('1.0');
+
+  const order = ['7.1', '6.1', '5.1', '2.1', '2.0', '1.0'];
+  return order.filter((ch) => found.has(ch));
+}
+
+const FLAG_TO_LANGUAGE: ReadonlyArray<[string, string]> = [
+  ['🇺🇸', 'English'],
+  ['🇬🇧', 'English'],
+  ['🇦🇺', 'English'],
+  ['🇨🇦', 'English'],
+  ['🇯🇵', 'Japanese'],
+  ['🇰🇷', 'Korean'],
+  ['🇨🇳', 'Chinese'],
+  ['🇹🇼', 'Chinese'],
+  ['🇭🇰', 'Cantonese'],
+  ['🇫🇷', 'French'],
+  ['🇪🇸', 'Spanish'],
+  ['🇲🇽', 'Spanish'],
+  ['🇩🇪', 'German'],
+  ['🇮🇹', 'Italian'],
+  ['🇵🇹', 'Portuguese'],
+  ['🇧🇷', 'Portuguese'],
+  ['🇷🇺', 'Russian'],
+  ['🇮🇳', 'Hindi'],
+  ['🇹🇭', 'Thai'],
+  ['🇻🇳', 'Vietnamese'],
+  ['🇮🇩', 'Indonesian'],
+  ['🇵🇱', 'Polish'],
+  ['🇳🇱', 'Dutch'],
+  ['🇸🇪', 'Swedish'],
+  ['🇳🇴', 'Norwegian'],
+  ['🇩🇰', 'Danish'],
+  ['🇫🇮', 'Finnish'],
+  ['🇹🇷', 'Turkish'],
+  ['🇸🇦', 'Arabic'],
+  ['🇺🇦', 'Ukrainian'],
+  ['🇨🇿', 'Czech'],
+  ['🇭🇺', 'Hungarian'],
+  ['🇬🇷', 'Greek'],
+  ['🇮🇱', 'Hebrew'],
+  ['🇷🇴', 'Romanian'],
+  ['🇲🇾', 'Malay'],
+];
+
+const LANGUAGE_NAME_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/\bdual[\s._-]*audio\b/i, 'Dual Audio'],
+  [/\bmulti(?:[\s._-]*audio)?\b/i, 'Multi'],
+  [/\benglish\b/i, 'English'],
+  [/\bjapanese\b/i, 'Japanese'],
+  [/\bkorean\b/i, 'Korean'],
+  [/\bcantonese\b/i, 'Cantonese'],
+  [/\bmandarin\b/i, 'Mandarin'],
+  [/\bchinese\b/i, 'Chinese'],
+  [/\bfrench\b/i, 'French'],
+  [/\bspanish\b|\blatino\b|\bcastellano\b/i, 'Spanish'],
+  [/\bgerman\b/i, 'German'],
+  [/\bitalian\b/i, 'Italian'],
+  [/\bportuguese\b/i, 'Portuguese'],
+  [/\brussian\b/i, 'Russian'],
+  [/\bhindi\b/i, 'Hindi'],
+  [/\bthai\b/i, 'Thai'],
+  [/\bvietnamese\b/i, 'Vietnamese'],
+  [/\bindonesian\b/i, 'Indonesian'],
+  [/\bpolish\b/i, 'Polish'],
+  [/\bdutch\b/i, 'Dutch'],
+  [/\bswedish\b/i, 'Swedish'],
+  [/\bnorwegian\b/i, 'Norwegian'],
+  [/\bdanish\b/i, 'Danish'],
+  [/\bfinnish\b/i, 'Finnish'],
+  [/\bturkish\b/i, 'Turkish'],
+  [/\barabic\b/i, 'Arabic'],
+  [/\bukrainian\b/i, 'Ukrainian'],
+  [/\bczech\b/i, 'Czech'],
+  [/\bhungarian\b/i, 'Hungarian'],
+  [/\bgreek\b/i, 'Greek'],
+  [/\bhebrew\b/i, 'Hebrew'],
+  [/\bromanian\b/i, 'Romanian'],
+  [/\bmalay\b/i, 'Malay'],
+];
+
+const LANGUAGE_CODE_MAP: Record<string, string> = {
+  en: 'English',
+  eng: 'English',
+  ja: 'Japanese',
+  jpn: 'Japanese',
+  jap: 'Japanese',
+  ko: 'Korean',
+  kor: 'Korean',
+  zh: 'Chinese',
+  chi: 'Chinese',
+  zho: 'Chinese',
+  chs: 'Chinese',
+  cht: 'Chinese',
+  yue: 'Cantonese',
+  cmn: 'Mandarin',
+  fr: 'French',
+  fre: 'French',
+  fra: 'French',
+  vff: 'French',
+  vfq: 'French',
+  truefrench: 'French',
+  es: 'Spanish',
+  spa: 'Spanish',
+  esp: 'Spanish',
+  lat: 'Spanish',
+  de: 'German',
+  ger: 'German',
+  deu: 'German',
+  it: 'Italian',
+  ita: 'Italian',
+  pt: 'Portuguese',
+  por: 'Portuguese',
+  ru: 'Russian',
+  rus: 'Russian',
+  hi: 'Hindi',
+  hin: 'Hindi',
+  th: 'Thai',
+  tha: 'Thai',
+  vi: 'Vietnamese',
+  vie: 'Vietnamese',
+  id: 'Indonesian',
+  ind: 'Indonesian',
+  pl: 'Polish',
+  pol: 'Polish',
+  nl: 'Dutch',
+  dut: 'Dutch',
+  nld: 'Dutch',
+  sv: 'Swedish',
+  swe: 'Swedish',
+  no: 'Norwegian',
+  nor: 'Norwegian',
+  da: 'Danish',
+  dan: 'Danish',
+  fi: 'Finnish',
+  fin: 'Finnish',
+  tr: 'Turkish',
+  tur: 'Turkish',
+  ar: 'Arabic',
+  ara: 'Arabic',
+  uk: 'Ukrainian',
+  ukr: 'Ukrainian',
+  cs: 'Czech',
+  cze: 'Czech',
+  hu: 'Hungarian',
+  hun: 'Hungarian',
+  el: 'Greek',
+  gre: 'Greek',
+  he: 'Hebrew',
+  heb: 'Hebrew',
+  ro: 'Romanian',
+  rum: 'Romanian',
+  ms: 'Malay',
+  may: 'Malay',
+  multi: 'Multi',
+  dual: 'Dual Audio',
+};
+
+function normalizeLanguageLabel(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  for (const [flag, lang] of FLAG_TO_LANGUAGE) {
+    if (trimmed.includes(flag)) return lang;
+  }
+  const lower = trimmed.toLowerCase();
+  if (LANGUAGE_CODE_MAP[lower]) {
+    return LANGUAGE_CODE_MAP[lower]!;
+  }
+  for (const [pattern, label] of LANGUAGE_NAME_PATTERNS) {
+    if (pattern.test(trimmed)) return label;
+  }
+  if (/^[A-Za-z][A-Za-z\s-]{1,20}$/.test(trimmed)) {
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  }
+  return null;
+}
+
+function extractLanguagesFromText(text: string): string[] {
+  const found = new Set<string>();
+  if (!text) return [];
+
+  for (const [flag, lang] of FLAG_TO_LANGUAGE) {
+    if (text.includes(flag)) {
+      found.add(lang);
+    }
+  }
+  if (text.includes('🌐')) {
+    found.add('Multi');
+  }
+
+  for (const [pattern, label] of LANGUAGE_NAME_PATTERNS) {
+    if (pattern.test(text)) {
+      found.add(label);
+    }
+  }
+
+  // Common release-tag language codes (e.g. .ENG., .JPN., .KOR., .CHI., .FRE., .GER., .ITA., .SPA., .RUS., .HIN.)
+  const codePattern =
+    /(?:^|[.\s_\-\[\(])(ENG|JPN|JAP|KOR|CHI|CHS|CHT|FRE|FRA|VFF|VFQ|TRUEFRENCH|SPA|ESP|GER|ITA|POR|RUS|HIN|THA|VIE|POL|DUT|SWE|NOR|DAN|FIN|TUR|ARA|UKR|CZE|HUN|GRE|HEB|RUM|YUE|CMN)(?=$|[.\s_\-\]\)])/g;
+  for (const match of text.matchAll(codePattern)) {
+    const code = match[1]?.toLowerCase();
+    if (code && LANGUAGE_CODE_MAP[code]) {
+      found.add(LANGUAGE_CODE_MAP[code]!);
+    }
+  }
+
+  return Array.from(found);
+}
+
+function extractStructuredLanguages(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const found = new Set<string>();
+  for (const item of values) {
+    if (typeof item !== 'string') continue;
+    const label = normalizeLanguageLabel(item);
+    if (label) found.add(label);
+  }
+  return Array.from(found);
+}
+
+function extractSubtitles(
+  raw: RawStreamObject,
+  streamData: RawStreamData | undefined,
+  text: string,
+): string[] {
+  const found = new Set<string>();
+
+  // 1. Structured Stremio / AIOStreams subtitle arrays
+  const subtitleSources: unknown[] = [
+    raw.subtitles,
+    streamData?.subtitles,
+    streamData?.parsedFile?.subtitles,
+  ];
+  for (const src of subtitleSources) {
+    if (!Array.isArray(src)) continue;
+    for (const entry of src) {
+      if (typeof entry === 'string') {
+        const label = normalizeLanguageLabel(entry) ?? entry.trim();
+        if (label) found.add(label);
+      } else if (entry && typeof entry === 'object') {
+        const obj = entry as { lang?: unknown; language?: unknown; name?: unknown };
+        const rawLang =
+          typeof obj.lang === 'string'
+            ? obj.lang
+            : typeof obj.language === 'string'
+              ? obj.language
+              : typeof obj.name === 'string'
+                ? obj.name
+                : null;
+        if (rawLang) {
+          const label = normalizeLanguageLabel(rawLang) ?? rawLang.trim();
+          if (label) found.add(label);
+        }
+      }
+    }
+  }
+
+  // 2. Explicit subtitle lines in rawDescription (e.g. "💬 English, Chinese", "Subtitles: EN, ZH", "Subs: ...")
+  for (const rawLine of text.split(/\r?\n/)) {
+    const subLineMatch = rawLine.match(
+      /(?:💬|📝|\bsubtitles?\b|\bsubs\b)\s*[:\-–]?\s*(.+)$/iu,
+    );
+    if (subLineMatch?.[1]) {
+      const rest = subLineMatch[1].trim();
+      for (const [flag, lang] of FLAG_TO_LANGUAGE) {
+        if (rest.includes(flag)) found.add(lang);
+      }
+      const tokens = rest
+        .split(/[,/|•·+]+/)
+        .map((t) => t.replace(/[()\[\]]/g, '').trim())
+        .filter((t) => t.length > 0 && t.length <= 24);
+      for (const token of tokens) {
+        const lower = token.toLowerCase();
+        if (LANGUAGE_CODE_MAP[lower]) {
+          found.add(LANGUAGE_CODE_MAP[lower]!);
+          continue;
+        }
+        for (const [pattern, label] of LANGUAGE_NAME_PATTERNS) {
+          if (pattern.test(token)) {
+            found.add(label);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Common filename / tag indicators
+  if (/\bmulti[\s._-]*subs?\b|\bmsubs?\b/i.test(text)) {
+    found.add('Multi-Sub');
+  }
+  if (/\b(?:eng[\s._-]*subs?|esubs?)\b/i.test(text)) {
+    found.add('English');
+  }
+  if (/\b(?:chs|cht|chinese[\s._-]*subs?)\b/i.test(text)) {
+    found.add('Chinese');
+  }
+  if (/\bhard[\s._-]*subs?\b/i.test(text)) {
+    found.add('Hardsub');
+  } else if (/\bsoft[\s._-]*subs?\b/i.test(text)) {
+    found.add('Softsub');
+  }
+  if (/\bsdh\b/i.test(text)) {
+    found.add('SDH');
+  }
+  if (streamData?.parsedFile?.subbed === true || /\bsubbed\b/i.test(text)) {
+    if (found.size === 0) found.add('Subbed');
+  } else if (/(?:^|[.\s_\-\[\(+])subs?(?=$|[.\s_\-\]\)])/i.test(text) && found.size === 0) {
+    found.add('Subs');
+  }
+
+  return Array.from(found);
 }
 
 function extractSizeBytesFromText(text: string): number | null {
@@ -770,6 +1119,9 @@ export function parseStreamMetadata(rawInput: unknown, index = 0): ParsedStreamD
       codec: null,
       hdr: [],
       audio: [],
+      audioChannels: [],
+      languages: [],
+      subtitles: [],
       releaseGroup: null,
       bingeGroup: null,
       cacheStatus: 'unknown',
@@ -847,6 +1199,32 @@ export function parseStreamMetadata(rawInput: unknown, index = 0): ParsedStreamD
     structuredAudioTags.length > 0
       ? extractAudioTags(structuredAudioTags)
       : extractAudioTags(metadataFallbackSource);
+
+  const structuredAudioChannels = Array.isArray(pf?.audioChannels)
+    ? pf.audioChannels.filter((v): v is string => typeof v === 'string')
+    : [];
+  const audioChannels =
+    structuredAudioChannels.length > 0
+      ? extractAudioChannels(structuredAudioChannels)
+      : extractAudioChannels(metadataFallbackSource);
+
+  const textWithoutSubLines = metadataFallbackSource
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*(?:💬|📝|\bsubtitles?\b|\bsubs\b)\s*[:\-–]?/iu.test(line))
+    .join('\n');
+  const structuredLanguages = extractStructuredLanguages(pf?.languages);
+  const textLanguages = extractLanguagesFromText(textWithoutSubLines);
+  const languageSet = new Set<string>(
+    structuredLanguages.length > 0 ? structuredLanguages : textLanguages,
+  );
+  if (pf?.dubbed === true && !languageSet.has('Dubbed')) {
+    languageSet.add('Dubbed');
+  } else if (/\bdubbed\b/i.test(metadataFallbackSource) && !languageSet.has('Dubbed')) {
+    languageSet.add('Dubbed');
+  }
+  const languages = Array.from(languageSet);
+
+  const subtitles = extractSubtitles(raw, streamData, metadataFallbackSource);
 
   const releaseGroup =
     normalizeOptionalNonEmpty(pf?.releaseGroup) ??
@@ -929,6 +1307,9 @@ export function parseStreamMetadata(rawInput: unknown, index = 0): ParsedStreamD
     codec,
     hdr,
     audio,
+    audioChannels,
+    languages,
+    subtitles,
     releaseGroup,
     bingeGroup,
     cacheStatus,

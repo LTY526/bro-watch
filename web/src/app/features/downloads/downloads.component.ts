@@ -144,7 +144,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
       <div class="space-y-3">
         @for (dl of currentDownloads(); track dl.id) {
           @let pct = progressPercent(dl);
-          <section hlmCard class="space-y-3 p-4">
+          <section hlmCard class="gap-3 p-4">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="min-w-[200px] flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-1.5">

@@ -155,7 +155,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </div>
 
           <!-- TAB 1: Stream Addon (Manifest) -->
-          <section hlmTabsContent="addon" hlmCard class="space-y-5 p-5">
+          <section hlmTabsContent="addon" hlmCard class="gap-5 p-5">
             <div class="space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <h2 class="text-base font-semibold">Stream Addon (Manifest)</h2>
@@ -289,7 +289,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </section>
 
           <!-- TAB 2: Storage & Naming -->
-          <section hlmTabsContent="storage" hlmCard class="space-y-5 p-5">
+          <section hlmTabsContent="storage" hlmCard class="gap-5 p-5">
             <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
               <div>
                 <div class="text-sm font-semibold">Global Jellyfin Naming</div>
@@ -476,7 +476,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </section>
 
           <!-- TAB 3: Jellyfin -->
-          <section hlmTabsContent="jellyfin" hlmCard class="space-y-5 p-5">
+          <section hlmTabsContent="jellyfin" hlmCard class="gap-5 p-5">
             <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
               <div>
                 <div class="text-sm font-semibold">Auto Library Refresh</div>
@@ -796,7 +796,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </section>
 
           <!-- TAB 4: Downloader -->
-          <section hlmTabsContent="downloader" hlmCard class="space-y-5 p-5">
+          <section hlmTabsContent="downloader" hlmCard class="gap-5 p-5">
             <div>
               <h2 class="text-base font-semibold">Downloader Engine</h2>
               <p class="text-xs text-muted-foreground">
@@ -876,7 +876,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </section>
 
           <!-- TAB 5: Background Jobs (Outbox) -->
-          <section hlmTabsContent="outbox" hlmCard class="space-y-4 p-5">
+          <section hlmTabsContent="outbox" hlmCard class="gap-4 p-5">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 class="text-base font-semibold">Background Jobs (Outbox)</h2>

@@ -451,6 +451,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     createSettingsRouter({
       db,
       onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
+      onDownloaderSettingsChanged: () =>
+        downloadManager.syncEngineSettings({ enforceConcurrency: true }),
     }),
   );
   app.route(

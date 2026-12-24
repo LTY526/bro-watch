@@ -15,6 +15,12 @@ import {
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type { CollisionPolicy, MediaType } from '../db';
+import {
+  detectSeriesNamingInDirectory,
+  formatDetectedSeriesPath,
+  toDetectedNamingSummary,
+  type DetectedSeriesNamingSummary,
+} from './naming-detector';
 
 export const INCOMPLETE_DIR_NAME = '.incomplete';
 export const MAX_COMPONENT_UTF8_BYTES = 255;
@@ -63,9 +69,11 @@ export interface BuildDestinationPathInput {
   year?: string | number | null;
   season?: number | null;
   episode?: number | null;
+  episodeTitle?: string | null;
   originalFilename?: string | null;
   extension?: string | null;
   useJellyfinNaming: boolean;
+  smartNaming?: boolean;
 }
 
 export interface BuiltDestinationPath {
@@ -75,6 +83,7 @@ export interface BuiltDestinationPath {
   filename: string;
   fullPath: string;
   relativePath: string;
+  detectedNaming?: DetectedSeriesNamingSummary | null;
 }
 
 export interface CollisionCheckResult {
@@ -472,8 +481,31 @@ export function buildDestinationPath(input: BuildDestinationPathInput): BuiltDes
 
   let directoryPath: string;
   let filename: string;
+  let detectedNaming: DetectedSeriesNamingSummary | null = null;
 
-  if (input.useJellyfinNaming) {
+  const detected =
+    input.mediaType === 'series' && input.smartNaming === true
+      ? detectSeriesNamingInDirectory({
+          baseDir: resolvedBase.resolvedPath,
+          mediaRoots: input.mediaRoots,
+          title: input.title,
+          year: input.year,
+        })
+      : null;
+
+  if (detected) {
+    const formatted = formatDetectedSeriesPath(detected, {
+      season: input.season ?? 1,
+      episode: input.episode ?? 1,
+      episodeTitle: input.episodeTitle,
+      originalFilename: input.originalFilename,
+      ext,
+      fallbackTitle: sanitizePathSegment(input.title, 'Untitled'),
+    });
+    directoryPath = formatted.directoryPath;
+    filename = formatted.filename;
+    detectedNaming = toDetectedNamingSummary(detected);
+  } else if (input.useJellyfinNaming) {
     const safeTitle = sanitizePathSegment(input.title, 'Untitled');
     const cleanYear = normalizeYear(input.year);
     const titleFolder = cleanYear
@@ -521,6 +553,7 @@ export function buildDestinationPath(input: BuildDestinationPathInput): BuiltDes
     filename: path.basename(verified.resolvedPath),
     fullPath: verified.resolvedPath,
     relativePath: verified.relativePath,
+    ...(detectedNaming ? { detectedNaming } : {}),
   };
 }
 

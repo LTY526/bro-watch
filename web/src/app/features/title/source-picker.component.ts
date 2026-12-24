@@ -15,8 +15,11 @@ import {
   lucideCheck,
   lucideDownload,
   lucideFolder,
+  lucideLanguages,
   lucideRefreshCw,
   lucideSearch,
+  lucideSubtitles,
+  lucideVolume2,
   lucideX,
 } from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
@@ -31,9 +34,11 @@ import type {
   BatchMatchResponse,
   CatalogMediaType,
   CollisionPolicy,
+  DownloadDTO,
   DownloadResponse,
   FulfillAction,
   FulfillRequestResponse,
+  LastDestinationResponse,
   LibraryRootSetting,
   MediaRootInfo,
   MediaRootsResponse,
@@ -57,6 +62,8 @@ import {
   createBatchReviewRows,
   extractFileExtension,
   filterAndSortStreams,
+  formatStreamAudioSummary,
+  formatStreamMetadataSummary,
   formatUnsupportedReason,
   groupSelectionsBySeason,
   nextStreamBatchLimit,
@@ -98,8 +105,11 @@ export interface SourcePickerContext {
       lucideCheck,
       lucideDownload,
       lucideFolder,
+      lucideLanguages,
       lucideRefreshCw,
       lucideSearch,
+      lucideSubtitles,
+      lucideVolume2,
       lucideX,
     }),
   ],
@@ -219,7 +229,7 @@ export interface SourcePickerContext {
                   <input
                     hlmInput
                     class="h-8 w-full pl-8 text-xs"
-                    placeholder="Filter release, group, codec..."
+                    placeholder="Filter release, group, language, audio, subs..."
                     [value]="streamQuery()"
                     (input)="onStreamQueryChange($any($event.target).value)"
                   />
@@ -437,6 +447,48 @@ export interface SourcePickerContext {
                         {{ stream.filename || stream.rawName || 'Unnamed stream' }}
                       </div>
 
+                      @let audioLabel = formatAudioSummary(stream);
+                      @let langList = stream.languages ?? [];
+                      @let subList = stream.subtitles ?? [];
+                      @if (audioLabel || langList.length > 0 || subList.length > 0 || stream.addonName) {
+                        <div class="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          @if (audioLabel) {
+                            <span
+                              class="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 font-mono text-[10.5px] text-foreground/90"
+                              title="Audio codec & channels"
+                            >
+                              <ng-icon name="lucideVolume2" size="11" class="shrink-0 text-sky-500" />
+                              <span>{{ audioLabel }}</span>
+                            </span>
+                          }
+                          @if (langList.length > 0) {
+                            <span
+                              class="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 text-[10.5px] text-foreground/90"
+                              title="Audio languages"
+                            >
+                              <ng-icon name="lucideLanguages" size="11" class="shrink-0 text-indigo-500" />
+                              <span>{{ langList.join(', ') }}</span>
+                            </span>
+                          }
+                          @if (subList.length > 0) {
+                            <span
+                              class="inline-flex items-center gap-1 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 text-[10.5px] text-foreground/90"
+                              title="Subtitles"
+                            >
+                              <ng-icon name="lucideSubtitles" size="11" class="shrink-0 text-emerald-500" />
+                              <span>{{ subList.join(', ') }}</span>
+                            </span>
+                          }
+                          @if (stream.addonName) {
+                            <span
+                              class="inline-flex items-center rounded-md border border-border/60 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                            >
+                              {{ stream.addonName }}
+                            </span>
+                          }
+                        </div>
+                      }
+
                       @if (!stream.playable) {
                         <div class="mt-1 text-xs text-destructive">
                           {{ formatUnsupported(stream.unsupportedReason) }}
@@ -553,6 +605,12 @@ export interface SourcePickerContext {
                               {{ sel.filename || sel.rawName }}
                               @if (sel.sizeBytes) { · {{ formatFileSize(sel.sizeBytes) }} }
                             </div>
+                            @let metaSummary = formatMetadataSummary(sel);
+                            @if (metaSummary) {
+                              <div class="mt-1 text-[11px] text-muted-foreground">
+                                {{ metaSummary }}
+                              </div>
+                            }
                           } @else if (row.error) {
                             <div class="mt-1 text-xs text-destructive">{{ row.error }}</div>
                           }
@@ -662,14 +720,49 @@ export interface SourcePickerContext {
             <!-- Destination Mount, Folder Browser, Naming & Live Path Preview -->
             <div class="space-y-3 border-t border-border pt-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-sm font-semibold text-foreground">Destination &amp; Naming</span>
-                <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
-                  <hlm-switch
-                    [checked]="useJellyfinNaming()"
-                    (checkedChange)="onNamingToggle($event)"
-                  />
-                  Jellyfin naming
-                </label>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-sm font-semibold text-foreground">Destination &amp; Naming</span>
+                  @if (rememberedDestinationDir() && destinationDir() === rememberedDestinationDir()) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="bg-cyan-500/15 font-mono text-[10px] text-cyan-600 dark:text-cyan-400"
+                    >
+                      REMEMBERED PATH
+                    </span>
+                  }
+                  @if (pathPreview()?.detectedNaming; as detected) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      [title]="detected.summary"
+                    >
+                      MATCHED FORMAT
+                    </span>
+                  }
+                </div>
+                <div class="flex flex-wrap items-center gap-3">
+                  @if (ctx.mediaType === 'series') {
+                    <label
+                      class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                      title="Detect show folder, season folder, and episode filename pattern from existing episodes"
+                    >
+                      <hlm-switch
+                        [checked]="smartNaming()"
+                        (checkedChange)="onSmartNamingToggle($event)"
+                      />
+                      Match existing
+                    </label>
+                  }
+                  <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <hlm-switch
+                      [checked]="useJellyfinNaming()"
+                      (checkedChange)="onNamingToggle($event)"
+                    />
+                    Jellyfin naming
+                  </label>
+                </div>
               </div>
 
               <div class="flex flex-wrap items-center gap-1.5">
@@ -708,6 +801,11 @@ export interface SourcePickerContext {
                       <span class="accent-text">→</span> {{ destinationDir() }}
                     }
                   </div>
+                  @if (pathPreview()?.detectedNaming; as detected) {
+                    <div class="text-[11px] text-emerald-600 dark:text-emerald-400">
+                      Matched existing naming from {{ detected.sampleCount }} file{{ detected.sampleCount === 1 ? '' : 's' }} ({{ detected.sampleFilename }})
+                    </div>
+                  }
                   @if (collisionPolicy() !== 'error') {
                     <div class="flex items-center justify-between text-[11px] text-muted-foreground">
                       <span>
@@ -944,7 +1042,9 @@ export class SourcePickerComponent {
   protected readonly allowUncached = signal<boolean>(false);
 
   protected readonly destinationDir = signal<string>('');
+  protected readonly rememberedDestinationDir = signal<string | null>(null);
   protected readonly useJellyfinNaming = signal<boolean>(true);
+  protected readonly smartNaming = signal<boolean>(true);
   protected readonly collisionPolicy = signal<CollisionPolicy>('error');
   protected readonly pathPreview = signal<PreviewPathResponse | null>(null);
   protected readonly previewLoading = signal<boolean>(false);
@@ -1146,6 +1246,14 @@ export class SourcePickerComponent {
     return formatUnsupportedReason(reason);
   }
 
+  protected formatAudioSummary(stream: ParsedStreamDTO): string | null {
+    return formatStreamAudioSummary(stream);
+  }
+
+  protected formatMetadataSummary(stream: ParsedStreamDTO): string | null {
+    return formatStreamMetadataSummary(stream);
+  }
+
   protected matchedCountForSeason(season: number): number {
     const rows = this.batchRowsBySeason()[season];
     if (!rows) return 0;
@@ -1235,6 +1343,12 @@ export class SourcePickerComponent {
 
   protected onNamingToggle(enabled: boolean): void {
     this.useJellyfinNaming.set(enabled);
+    this.collisionPolicy.set('error');
+    void this.refreshPathPreview();
+  }
+
+  protected onSmartNamingToggle(enabled: boolean): void {
+    this.smartNaming.set(enabled);
     this.collisionPolicy.set('error');
     void this.refreshPathPreview();
   }
@@ -1439,6 +1553,7 @@ export class SourcePickerComponent {
             expectedVersion: ctx.expectedVersion ?? undefined,
             destinationDir: this.destinationDir(),
             useJellyfinNaming: this.useJellyfinNaming(),
+            smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
             collisionPolicy: this.collisionPolicy(),
           },
         );
@@ -1459,6 +1574,7 @@ export class SourcePickerComponent {
           year: ctx.year,
           season: ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : null,
           episode: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episode ?? 1) : null,
+          episodeTitle: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episodeTitle ?? null) : null,
           sourceUrl: stream.url,
           sourceHeaders: stream.proxyHeaders ?? null,
           sourceFingerprint: stream.sourceFingerprint as unknown as Record<string, unknown>,
@@ -1466,11 +1582,17 @@ export class SourcePickerComponent {
           originalFilename: stream.filename ?? null,
           extension: extractFileExtension(stream.filename),
           useJellyfinNaming: this.useJellyfinNaming(),
+          smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
           expectedBytes: stream.sizeBytes ?? null,
         });
         this.store.upsertDownload(res.download);
-        this.toast.success(`Queued ${ctx.title} for download`);
+        if (res.download.requestId != null) {
+          void this.store.refreshRequests();
+          this.toast.success(`Queued ${ctx.title} for download`, 'Linked to pending request');
+        } else {
+          this.toast.success(`Queued ${ctx.title} for download`);
+        }
       }
 
       this.completed.emit();
@@ -1498,6 +1620,7 @@ export class SourcePickerComponent {
           expectedVersion: ctx.expectedVersion ?? undefined,
           destinationDir: this.destinationDir(),
           useJellyfinNaming: this.useJellyfinNaming(),
+          smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
           triggerJellyfinRefresh: this.batchExternalCount() > 0 ? this.triggerJellyfinRefresh() : undefined,
         });
@@ -1521,6 +1644,7 @@ export class SourcePickerComponent {
           year: ctx.year,
           destinationDir: this.destinationDir(),
           useJellyfinNaming: this.useJellyfinNaming(),
+          smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
         });
 
@@ -1529,9 +1653,18 @@ export class SourcePickerComponent {
           return;
         }
 
-        await this.api.post('/api/downloads', { items });
+        const batchRes = await this.api.post<{ downloads?: DownloadDTO[] }>('/api/downloads', { items });
         void this.store.refreshDownloads();
-        this.toast.success(`Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`);
+        const linkedCount = (batchRes.downloads ?? []).filter((d) => d.requestId != null).length;
+        if (linkedCount > 0) {
+          void this.store.refreshRequests();
+          this.toast.success(
+            `Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`,
+            `Linked ${linkedCount} to pending request${linkedCount === 1 ? '' : 's'}`,
+          );
+        } else {
+          this.toast.success(`Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`);
+        }
       }
 
       this.completed.emit();
@@ -1660,6 +1793,8 @@ export class SourcePickerComponent {
     this.fallbackReason.set('');
     this.batchRowsBySeason.set({});
     this.pathPreview.set(null);
+    this.rememberedDestinationDir.set(null);
+    this.smartNaming.set(ctx.mediaType === 'series');
 
     const groups = groupSelectionsBySeason(ctx.episodes);
     const seasons = [...groups.keys()];
@@ -1672,15 +1807,21 @@ export class SourcePickerComponent {
       this.anchorEpisodeBySeason.set(anchors);
     }
 
-    await this.loadSettingsAndRoots(ctx.mediaType);
+    await this.loadSettingsAndRoots(ctx);
     await this.loadAnchorStreams();
   }
 
-  private async loadSettingsAndRoots(mediaType: CatalogMediaType): Promise<void> {
+  private async loadSettingsAndRoots(ctx: SourcePickerContext): Promise<void> {
     try {
-      const [settingsRes, rootsRes] = await Promise.all([
+      const [settingsRes, rootsRes, lastDestRes] = await Promise.all([
         this.api.get<SettingsResponse>('/api/settings').catch(() => null),
         this.api.get<MediaRootsResponse>('/api/files/roots').catch(() => ({ roots: [] })),
+        this.api
+          .get<LastDestinationResponse>('/api/downloads/last-destination', {
+            mediaType: ctx.mediaType,
+            imdbId: ctx.imdbId,
+          })
+          .catch(() => null),
       ]);
 
       if (settingsRes?.settings) {
@@ -1695,9 +1836,20 @@ export class SourcePickerComponent {
 
       this.detectedRoots.set(rootsRes.roots);
 
+      const remembered = lastDestRes?.lastDestination;
+      if (remembered?.destinationBaseDir) {
+        this.destinationDir.set(remembered.destinationBaseDir);
+        this.rememberedDestinationDir.set(remembered.destinationBaseDir);
+        this.useJellyfinNaming.set(remembered.useJellyfinNaming);
+        if (ctx.mediaType === 'series' && typeof remembered.smartNaming === 'boolean') {
+          this.smartNaming.set(remembered.smartNaming);
+        }
+        return;
+      }
+
       const presets = settingsRes?.settings?.libraryRoots ?? [];
       if (presets.length > 0) {
-        const hint = mediaType === 'movie' ? /movie|film/i : /tv|show|series|anime/i;
+        const hint = ctx.mediaType === 'movie' ? /movie|film/i : /tv|show|series|anime/i;
         const matched =
           presets.find((r) => hint.test(r.label) || hint.test(r.containerPath)) ?? presets[0];
         this.destinationDir.set(matched.containerPath);
@@ -1721,6 +1873,10 @@ export class SourcePickerComponent {
     const seq = ++this.previewReqSeq;
     const stream = this.selectedStream();
     const ep = this.currentAnchorEpisode();
+    const anchorSelection =
+      ctx.mediaType === 'series' && ep !== null
+        ? this.currentSeasonEpisodes().find((item) => item.episode === ep) ?? ctx.episodes[0]
+        : null;
 
     this.previewLoading.set(true);
     try {
@@ -1731,9 +1887,11 @@ export class SourcePickerComponent {
         year: ctx.year,
         season: ctx.mediaType === 'series' ? this.activeSeason() : null,
         episode: ctx.mediaType === 'series' ? (ep ?? 1) : null,
+        episodeTitle: ctx.mediaType === 'series' ? (anchorSelection?.episodeTitle ?? null) : null,
         originalFilename: stream?.filename ?? null,
         extension: extractFileExtension(stream?.filename),
         useJellyfinNaming: this.useJellyfinNaming(),
+        smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : false,
         collisionPolicy: this.collisionPolicy(),
       });
       if (seq !== this.previewReqSeq) return;

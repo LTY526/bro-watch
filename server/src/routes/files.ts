@@ -33,9 +33,11 @@ const previewPathSchema = z.object({
   year: z.union([z.string(), z.number()]).nullable().optional(),
   season: z.number().int().min(0).max(9999).nullable().optional(),
   episode: z.number().int().min(0).max(9999).nullable().optional(),
+  episodeTitle: z.string().max(512).nullable().optional(),
   originalFilename: z.string().max(1024).nullable().optional(),
   extension: z.string().max(16).nullable().optional(),
   useJellyfinNaming: z.boolean().default(true),
+  smartNaming: z.boolean().optional(),
   collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).default('error'),
 });
 
@@ -129,9 +131,11 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
         year: parsed.data.year,
         season: parsed.data.season,
         episode: parsed.data.episode,
+        episodeTitle: parsed.data.episodeTitle,
         originalFilename: parsed.data.originalFilename,
         extension: parsed.data.extension,
         useJellyfinNaming: parsed.data.useJellyfinNaming,
+        smartNaming: parsed.data.smartNaming,
       });
 
       let exists = false;

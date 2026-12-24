@@ -122,6 +122,9 @@ export function filterAndSortStreams(
         stream.codec,
         ...stream.hdr,
         ...stream.audio,
+        ...(stream.audioChannels ?? []),
+        ...(stream.languages ?? []),
+        ...(stream.subtitles ?? []),
       ]
         .filter((part): part is string => typeof part === 'string' && part.length > 0)
         .join(' ')
@@ -155,6 +158,35 @@ export function filterAndSortStreams(
 
 export function requiresUncachedConfirmation(stream: ParsedStreamDTO | null | undefined): boolean {
   return Boolean(stream && stream.playable && stream.cacheStatus === 'uncached');
+}
+
+export function formatStreamAudioSummary(
+  stream: Pick<ParsedStreamDTO, 'audio' | 'audioChannels'>,
+): string | null {
+  const parts: string[] = [];
+  if (stream.audio.length > 0) {
+    parts.push(stream.audio.join(' / '));
+  }
+  const channels = stream.audioChannels ?? [];
+  if (channels.length > 0) {
+    parts.push(channels.join(' / '));
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+export function formatStreamMetadataSummary(
+  stream: Pick<ParsedStreamDTO, 'audio' | 'audioChannels' | 'languages' | 'subtitles'>,
+): string | null {
+  const parts: string[] = [];
+  const audio = formatStreamAudioSummary(stream);
+  if (audio) parts.push(audio);
+  if ((stream.languages?.length ?? 0) > 0) {
+    parts.push(stream.languages!.join(', '));
+  }
+  if ((stream.subtitles?.length ?? 0) > 0) {
+    parts.push(`Sub: ${stream.subtitles!.join(', ')}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 export function formatUnsupportedReason(reason: UnsupportedReason): string {
@@ -300,6 +332,7 @@ export function buildFulfillRequestPayload(
     expectedVersion?: number;
     destinationDir: string;
     useJellyfinNaming: boolean;
+    smartNaming?: boolean;
     collisionPolicy: CollisionPolicy;
     triggerJellyfinRefresh?: boolean;
   },
@@ -331,6 +364,7 @@ export function buildFulfillRequestPayload(
         destination: {
           dir: options.destinationDir,
           useJellyfinNaming: options.useJellyfinNaming,
+          ...(options.smartNaming !== undefined ? { smartNaming: options.smartNaming } : {}),
           collisionPolicy: options.collisionPolicy,
         },
       });
@@ -376,6 +410,7 @@ export function buildDirectDownloadPayloads(
     year?: string | null;
     destinationDir: string;
     useJellyfinNaming: boolean;
+    smartNaming?: boolean;
     collisionPolicy: CollisionPolicy;
   },
 ): EnqueueDownloadPayload[] {
@@ -390,6 +425,7 @@ export function buildDirectDownloadPayloads(
       year: options.year ?? null,
       season: options.mediaType === 'series' ? row.season : null,
       episode: options.mediaType === 'series' ? row.episode : null,
+      episodeTitle: options.mediaType === 'series' ? row.episodeTitle : null,
       sourceUrl: stream.url!,
       sourceHeaders: stream.proxyHeaders ?? null,
       sourceFingerprint: stream.sourceFingerprint as unknown as Record<string, unknown>,
@@ -397,6 +433,7 @@ export function buildDirectDownloadPayloads(
       originalFilename: stream.filename ?? null,
       extension: extractFileExtension(stream.filename),
       useJellyfinNaming: options.useJellyfinNaming,
+      ...(options.smartNaming !== undefined ? { smartNaming: options.smartNaming } : {}),
       collisionPolicy: options.collisionPolicy,
       expectedBytes: stream.sizeBytes ?? null,
     });

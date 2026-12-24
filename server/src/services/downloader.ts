@@ -9,7 +9,9 @@ import {
   type DownloadStatus,
   type MediaType,
   type RequestItemRow,
+  type TitleDownloadPreferenceRow,
 } from '../db';
+import { isSeasonFolderName } from './naming-detector';
 import {
   recomputeRequestSummary,
   type RequestRollup,
@@ -92,6 +94,7 @@ export interface DownloadDTO {
   sourceUrlRedacted: string | null;
   sourceFingerprint: Record<string, unknown> | null;
   destinationRoot: string;
+  destinationBaseDir: string | null;
   destinationPath: string;
   stagingDir: string;
   collisionPolicy: CollisionPolicy;
@@ -117,6 +120,7 @@ export interface EnqueueDownloadInput {
   year?: string | number | null;
   season?: number | null;
   episode?: number | null;
+  episodeTitle?: string | null;
   sourceUrl: string;
   sourceHeaders?: Record<string, string> | null;
   sourceFingerprint?: Record<string, unknown> | null;
@@ -124,6 +128,7 @@ export interface EnqueueDownloadInput {
   originalFilename?: string | null;
   extension?: string | null;
   useJellyfinNaming?: boolean;
+  smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
   expectedBytes?: number | null;
   createdBy?: number | null;
@@ -172,6 +177,18 @@ export interface DownloadManagerOptions {
 
 export type LinkedRequestRollup = RequestRollup;
 
+export interface LinkedRequestUpdate {
+  rollup: LinkedRequestRollup;
+  itemIds: number[];
+}
+
+export interface LastDestinationInfo {
+  destinationBaseDir: string;
+  useJellyfinNaming: boolean;
+  smartNaming: boolean;
+  updatedAt: number;
+}
+
 export interface PaginatedDownloadsResult {
   downloads: DownloadDTO[];
   pagination: PaginationMeta;
@@ -204,6 +221,7 @@ export function toDownloadDTO(row: DownloadRow): DownloadDTO {
     sourceUrlRedacted: row.source_url_redacted,
     sourceFingerprint: fingerprint,
     destinationRoot: row.destination_root,
+    destinationBaseDir: row.destination_base_dir ?? null,
     destinationPath: row.destination_path,
     stagingDir: row.staging_dir,
     collisionPolicy: row.collision_policy,
@@ -259,6 +277,7 @@ export class DownloadManager {
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  private engineSettingsSynced = false;
   private readonly finalizingIds = new Set<number>();
   private readonly lastSseBroadcastAt = new Map<number, number>();
   private readonly lastDbPersistAt = new Map<number, number>();
@@ -280,6 +299,205 @@ export class DownloadManager {
 
   getAdapter(): DownloaderAdapter {
     return this.adapter;
+  }
+
+  /**
+   * Synchronizes persisted downloader settings (`maxConcurrentDownloads`, `downloadSpeedLimit`)
+   * to the live download engine so changes affect ongoing downloads immediately.
+   */
+  async syncEngineSettings(options?: { enforceConcurrency?: boolean }): Promise<void> {
+    const rawSettings = getRawSettings(this.db);
+    try {
+      await this.adapter.changeGlobalOption({
+        maxConcurrentDownloads: rawSettings.maxConcurrentDownloads,
+        maxOverallDownloadLimit: rawSettings.downloadSpeedLimit,
+      });
+
+      const activeRows = this.db
+        .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'status'>, []>(
+          "SELECT id, aria2_gid, status FROM downloads WHERE status IN ('queued', 'downloading', 'paused') AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
+        )
+        .all();
+
+      if (typeof this.adapter.changeOption === 'function') {
+        for (const row of activeRows) {
+          if (!row.aria2_gid) continue;
+          try {
+            // Clear any legacy per-task speed cap so global max-overall-download-limit governs all tasks
+            await this.adapter.changeOption(row.aria2_gid, { maxDownloadLimit: '0' });
+          } catch {
+            // Best-effort per-task sync
+          }
+        }
+      }
+
+      if (options?.enforceConcurrency) {
+        const runningRows: Array<{ id: number; gid: string }> = [];
+        for (const row of activeRows) {
+          if (!row.aria2_gid || row.status === 'paused') continue;
+          try {
+            const task = await this.adapter.tellStatus(row.aria2_gid);
+            if (task?.status === 'active') {
+              runningRows.push({ id: row.id, gid: row.aria2_gid });
+            }
+          } catch {
+            // Best-effort status check
+          }
+        }
+
+        if (runningRows.length > rawSettings.maxConcurrentDownloads) {
+          const excess = runningRows.slice(rawSettings.maxConcurrentDownloads);
+          const now = this.now();
+          for (const item of excess) {
+            try {
+              await this.adapter.pause(item.gid);
+              await this.adapter.unpause(item.gid);
+              withImmediateTx(this.db, () => {
+                this.db
+                  .query(
+                    "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ? AND status = 'downloading'",
+                  )
+                  .run(now, item.id);
+              });
+            } catch {
+              // Best-effort requeue
+            }
+          }
+        }
+      }
+
+      this.engineSettingsSynced = true;
+    } catch (err) {
+      this.engineSettingsSynced = false;
+      const safeError = sanitizeErrorMessage(err, this.collectSecrets());
+      console.error(`[downloader] Failed to sync engine settings: ${safeError}`);
+    }
+  }
+
+  private findMatchingActionableRequestItemsInTx(
+    mediaType: MediaType,
+    imdbId: string,
+    seasonKey: number,
+    episodeKey: number,
+    excludeRequestId?: number | null,
+  ): Array<{ id: number; request_id: number }> {
+    if (excludeRequestId != null) {
+      return this.db
+        .query<{ id: number; request_id: number }, [string, MediaType, number, number, number]>(
+          `SELECT ri.id, ri.request_id
+           FROM request_items ri
+           INNER JOIN requests r ON r.id = ri.request_id
+           WHERE LOWER(r.imdb_id) = LOWER(?)
+             AND r.media_type = ?
+             AND ri.season_key = ?
+             AND ri.episode_key = ?
+             AND ri.status IN ('pending', 'failed')
+             AND r.status != 'cancelled'
+             AND ri.request_id != ?
+           ORDER BY r.created_at ASC, r.id ASC, ri.id ASC`,
+        )
+        .all(imdbId, mediaType, seasonKey, episodeKey, excludeRequestId);
+    }
+
+    return this.db
+      .query<{ id: number; request_id: number }, [string, MediaType, number, number]>(
+        `SELECT ri.id, ri.request_id
+         FROM request_items ri
+         INNER JOIN requests r ON r.id = ri.request_id
+         WHERE LOWER(r.imdb_id) = LOWER(?)
+           AND r.media_type = ?
+           AND ri.season_key = ?
+           AND ri.episode_key = ?
+           AND ri.status IN ('pending', 'failed')
+           AND r.status != 'cancelled'
+         ORDER BY r.created_at ASC, r.id ASC, ri.id ASC`,
+      )
+      .all(imdbId, mediaType, seasonKey, episodeKey);
+  }
+
+  private getLinkedRequestItemsInTx(
+    downloadId: number,
+    primaryRequestItemId: number | null,
+  ): RequestItemRow[] {
+    if (primaryRequestItemId != null) {
+      return this.db
+        .query<RequestItemRow, [number, number]>(
+          'SELECT * FROM request_items WHERE download_id = ? OR id = ? ORDER BY id ASC',
+        )
+        .all(downloadId, primaryRequestItemId);
+    }
+    return this.db
+      .query<RequestItemRow, [number]>(
+        'SELECT * FROM request_items WHERE download_id = ? ORDER BY id ASC',
+      )
+      .all(downloadId);
+  }
+
+  private recomputeRequestIdsInTx(
+    requestIds: Iterable<number>,
+    now: number,
+  ): LinkedRequestRollup[] {
+    const uniqueIds = Array.from(new Set(requestIds));
+    const rollups: LinkedRequestRollup[] = [];
+    for (const reqId of uniqueIds) {
+      const rollup = recomputeLinkedRequestInTx(this.db, reqId, now);
+      if (rollup) {
+        rollups.push(rollup);
+      }
+    }
+    return rollups;
+  }
+
+  private emitRequestRollups(rollups: readonly LinkedRequestRollup[]): void {
+    for (const rollup of rollups) {
+      this.eventBus.emit('request.updated', {
+        requestId: rollup.requestId,
+        userId: rollup.userId,
+        status: rollup.status,
+        counts: rollup.counts,
+      });
+    }
+  }
+
+  private emitLinkedRequestUpdates(updates: readonly LinkedRequestUpdate[]): void {
+    if (updates.length === 0) return;
+
+    const aggregated = new Map<
+      number,
+      { rollup: LinkedRequestRollup; itemIds: Set<number> }
+    >();
+    for (const update of updates) {
+      const existing = aggregated.get(update.rollup.requestId);
+      if (existing) {
+        existing.rollup = update.rollup;
+        for (const itemId of update.itemIds) {
+          existing.itemIds.add(itemId);
+        }
+      } else {
+        aggregated.set(update.rollup.requestId, {
+          rollup: update.rollup,
+          itemIds: new Set(update.itemIds),
+        });
+      }
+    }
+
+    for (const entry of aggregated.values()) {
+      const itemIds = Array.from(entry.itemIds);
+      if (itemIds.length > 0) {
+        this.eventBus.emit('request.fulfilled', {
+          requestId: entry.rollup.requestId,
+          userId: entry.rollup.userId,
+          itemIds,
+          method: 'download',
+        });
+      }
+      this.eventBus.emit('request.updated', {
+        requestId: entry.rollup.requestId,
+        userId: entry.rollup.userId,
+        status: entry.rollup.status,
+        counts: entry.rollup.counts,
+      });
+    }
   }
 
   private collectSecrets(extra?: string[]): string[] {
@@ -315,6 +533,7 @@ export class DownloadManager {
     download: DownloadDTO;
     sourceUrl: string;
     headers: Record<string, string>;
+    linkedRequestUpdates: LinkedRequestUpdate[];
   } {
     const sourceUrl = validateHttpUrl(input.sourceUrl);
     let headers: Record<string, string>;
@@ -342,9 +561,11 @@ export class DownloadManager {
         year: input.year,
         season: input.season,
         episode: input.episode,
+        episodeTitle: input.episodeTitle,
         originalFilename: input.originalFilename,
         extension: input.extension,
         useJellyfinNaming,
+        smartNaming: input.smartNaming,
       });
     } catch (err) {
       if (err instanceof FilesystemError) {
@@ -360,7 +581,7 @@ export class DownloadManager {
     const sourceUrlRedacted = redactSecrets(sourceUrl, this.collectSecrets());
     const fingerprintJson = input.sourceFingerprint ? JSON.stringify(input.sourceFingerprint) : null;
 
-    const inserted = withImmediateTx(this.db, () => {
+    const txResult = withImmediateTx(this.db, () => {
       const reservedPaths = this.getActiveReservedDestinationPaths();
       let finalDestPath: string;
       try {
@@ -373,19 +594,44 @@ export class DownloadManager {
         throw err;
       }
 
+      let effectiveRequestId = input.requestId ?? null;
+      let effectiveRequestItemId = input.requestItemId ?? null;
+
+      // Auto-link direct downloads (or overlapping requests from other users) to pending/failed request items
+      const autoMatchedItems =
+        effectiveRequestItemId == null
+          ? this.findMatchingActionableRequestItemsInTx(
+              input.mediaType,
+              input.imdbId,
+              seasonKey,
+              episodeKey,
+            )
+          : this.findMatchingActionableRequestItemsInTx(
+              input.mediaType,
+              input.imdbId,
+              seasonKey,
+              episodeKey,
+              effectiveRequestId,
+            );
+
+      if (effectiveRequestItemId == null && autoMatchedItems.length > 0) {
+        effectiveRequestId = autoMatchedItems[0]!.request_id;
+        effectiveRequestItemId = autoMatchedItems[0]!.id;
+      }
+
       const result = this.db
         .query(
           `INSERT INTO downloads (
             request_id, request_item_id, media_type, imdb_id, title, season_key, episode_key,
             status, aria2_gid, source_url_redacted, source_fingerprint_json,
-            destination_root, destination_path, staging_dir, collision_policy, jellyfin_naming,
+            destination_root, destination_base_dir, destination_path, staging_dir, collision_policy, jellyfin_naming,
             expected_bytes, downloaded_bytes, total_bytes, speed_bytes, eta_seconds,
             error_message, created_by, created_at, updated_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, ?, ?, ?, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, ?, ?, ?, NULL)`,
         )
         .run(
-          input.requestId ?? null,
-          input.requestItemId ?? null,
+          effectiveRequestId,
+          effectiveRequestItemId,
           input.mediaType,
           input.imdbId,
           input.title,
@@ -394,6 +640,7 @@ export class DownloadManager {
           sourceUrlRedacted,
           fingerprintJson,
           built.mountRoot,
+          built.baseDir,
           finalDestPath,
           '',
           collisionPolicy,
@@ -412,28 +659,83 @@ export class DownloadManager {
         .query('UPDATE downloads SET staging_dir = ? WHERE id = ?')
         .run(stagingDir, downloadId);
 
+      // Persist per-title (show/movie) destination & naming preference durably in SQLite.
+      // If the user selected a season subfolder (e.g. ".../Show/Season 01") and smart naming
+      // climbed to the show folder, save the show folder so future seasons don't stay pinned to Season 01.
+      const preferredBaseDir =
+        built.detectedNaming && isSeasonFolderName(path.basename(built.baseDir))
+          ? built.detectedNaming.showDir
+          : built.baseDir;
+      const smartNamingPref =
+        input.mediaType === 'series' ? (input.smartNaming ?? true) : false;
+
+      this.db
+        .query(
+          `INSERT INTO title_download_preferences (
+             media_type, imdb_id, destination_base_dir, use_jellyfin_naming, smart_naming, updated_at
+           ) VALUES (?, LOWER(?), ?, ?, ?, ?)
+           ON CONFLICT(media_type, imdb_id) DO UPDATE SET
+             destination_base_dir = excluded.destination_base_dir,
+             use_jellyfin_naming = excluded.use_jellyfin_naming,
+             smart_naming = excluded.smart_naming,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.mediaType,
+          input.imdbId.trim(),
+          preferredBaseDir,
+          useJellyfinNaming ? 1 : 0,
+          smartNamingPref ? 1 : 0,
+          now,
+        );
+
+      const linkedItemIdsByRequest = new Map<number, number[]>();
+      const linkItemStmt = this.db.query(
+        `UPDATE request_items
+         SET status = 'queued',
+             download_id = ?,
+             fulfillment_method = 'download',
+             fulfillment_note = NULL,
+             decline_reason = NULL,
+             resolved_by = COALESCE(?, resolved_by),
+             resolved_at = NULL,
+             updated_at = ?
+         WHERE id = ?`,
+      );
+
       if (input.requestItemId != null && !input.skipRequestRollup) {
-        this.db
-          .query(
-            `UPDATE request_items
-             SET status = 'queued', download_id = ?, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(downloadId, now, input.requestItemId);
+        linkItemStmt.run(downloadId, input.createdBy ?? null, now, input.requestItemId);
         if (input.requestId != null) {
-          recomputeLinkedRequestInTx(this.db, input.requestId, now);
+          linkedItemIdsByRequest.set(input.requestId, [input.requestItemId]);
         }
       }
 
-      return this.db
+      for (const matched of autoMatchedItems) {
+        linkItemStmt.run(downloadId, input.createdBy ?? null, now, matched.id);
+        const list = linkedItemIdsByRequest.get(matched.request_id) ?? [];
+        list.push(matched.id);
+        linkedItemIdsByRequest.set(matched.request_id, list);
+      }
+
+      const linkedRequestUpdates: LinkedRequestUpdate[] = [];
+      for (const [reqId, itemIds] of linkedItemIdsByRequest.entries()) {
+        const rollup = recomputeLinkedRequestInTx(this.db, reqId, now);
+        if (rollup) {
+          linkedRequestUpdates.push({ rollup, itemIds });
+        }
+      }
+
+      const inserted = this.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId)!;
+      return { inserted, linkedRequestUpdates };
     });
 
     return {
-      download: toDownloadDTO(inserted),
+      download: toDownloadDTO(txResult.inserted),
       sourceUrl,
       headers,
+      linkedRequestUpdates: txResult.linkedRequestUpdates,
     };
   }
 
@@ -449,6 +751,9 @@ export class DownloadManager {
     }
 
     mkdirSync(row.staging_dir, { recursive: true });
+    if (!this.engineSettingsSynced) {
+      await this.syncEngineSettings();
+    }
     const rawSettings = getRawSettings(this.db);
 
     try {
@@ -459,7 +764,6 @@ export class DownloadManager {
         headers: payload.headers,
         split: rawSettings.downloadSplit,
         maxConnectionPerServer: rawSettings.downloadSplit,
-        maxDownloadLimit: rawSettings.downloadSpeedLimit,
       });
 
       const now = this.now();
@@ -493,10 +797,12 @@ export class DownloadManager {
 
   async enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadDTO> {
     const prepared = this.createDownloadRecordInTx(input);
-    return this.dispatchPreparedDownload(prepared.download.id, {
+    const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
       url: prepared.sourceUrl,
       headers: prepared.headers,
     });
+    this.emitLinkedRequestUpdates(prepared.linkedRequestUpdates);
+    return dispatched;
   }
 
   async enqueueBatch(inputs: EnqueueDownloadInput[]): Promise<DownloadDTO[]> {
@@ -505,14 +811,20 @@ export class DownloadManager {
     );
 
     const results: DownloadDTO[] = [];
-    for (const prepared of preparedList) {
-      const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
-        url: prepared.sourceUrl,
-        headers: prepared.headers,
-      });
-      results.push(dispatched);
+    const succeededUpdates: LinkedRequestUpdate[] = [];
+    try {
+      for (const prepared of preparedList) {
+        const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
+          url: prepared.sourceUrl,
+          headers: prepared.headers,
+        });
+        results.push(dispatched);
+        succeededUpdates.push(...prepared.linkedRequestUpdates);
+      }
+      return results;
+    } finally {
+      this.emitLinkedRequestUpdates(succeededUpdates);
     }
-    return results;
   }
 
   listDownloads(options?: { status?: DownloadStatus[]; limit?: number; offset?: number }): DownloadDTO[] {
@@ -586,6 +898,89 @@ export class DownloadManager {
       .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
       .get(downloadId);
     return row ? toDownloadDTO(row) : null;
+  }
+
+  /**
+   * Returns the saved show/title-level destination & naming preferences (persisted in
+   * `title_download_preferences`, falling back to legacy `downloads` history rows).
+   */
+  getLastDestinationForTitle(mediaType: MediaType, imdbId: string): LastDestinationInfo | null {
+    const trimmedImdb = imdbId.trim();
+    if (!trimmedImdb) return null;
+
+    // 1. Authoritative per-title preference row (survives clearing download history)
+    const pref = this.db
+      .query<TitleDownloadPreferenceRow, [MediaType, string]>(
+        `SELECT * FROM title_download_preferences
+         WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)`,
+      )
+      .get(mediaType, trimmedImdb);
+
+    if (pref?.destination_base_dir) {
+      try {
+        const verified = resolveSafeMediaPath(pref.destination_base_dir, this.config.mediaRoots);
+        return {
+          destinationBaseDir: verified.resolvedPath,
+          useJellyfinNaming: pref.use_jellyfin_naming === 1,
+          smartNaming: mediaType === 'series' ? pref.smart_naming === 1 : false,
+          updatedAt: pref.updated_at,
+        };
+      } catch {
+        // Configured mount root may have changed; fall through to download history
+      }
+    }
+
+    // 2. Fallback to historical downloads rows (for shows downloaded before preferences table existed)
+    const rows = this.db
+      .query<
+        Pick<
+          DownloadRow,
+          'destination_base_dir' | 'destination_path' | 'jellyfin_naming' | 'media_type' | 'updated_at'
+        >,
+        [MediaType, string]
+      >(
+        `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, updated_at
+         FROM downloads
+         WHERE media_type = ?
+           AND LOWER(imdb_id) = LOWER(?)
+           AND status != 'cancelled'
+         ORDER BY created_at DESC, id DESC
+         LIMIT 10`,
+      )
+      .all(mediaType, trimmedImdb);
+
+    for (const row of rows) {
+      const useJellyfinNaming = row.jellyfin_naming === 1;
+      let candidateBaseDir = row.destination_base_dir?.trim() || null;
+
+      if (!candidateBaseDir && row.destination_path) {
+        if (useJellyfinNaming) {
+          // Series: <baseDir>/<Title (Year)>/Season XX/<file>; Movie: <baseDir>/<Title (Year)>/<file>
+          const parent1 = path.dirname(row.destination_path);
+          const parent2 = path.dirname(parent1);
+          candidateBaseDir = row.media_type === 'series' ? path.dirname(parent2) : parent2;
+        } else {
+          candidateBaseDir = path.dirname(row.destination_path);
+        }
+      }
+
+      if (!candidateBaseDir) continue;
+
+      try {
+        const verified = resolveSafeMediaPath(candidateBaseDir, this.config.mediaRoots);
+        return {
+          destinationBaseDir: verified.resolvedPath,
+          useJellyfinNaming,
+          smartNaming: mediaType === 'series',
+          updatedAt: row.updated_at,
+        };
+      } catch {
+        // Previous mount root may no longer be configured; check older rows or fall back to defaults
+        continue;
+      }
+    }
+
+    return null;
   }
 
   async pauseDownload(downloadId: number): Promise<DownloadDTO> {
@@ -694,27 +1089,76 @@ export class DownloadManager {
         )
         .run(now, downloadId);
 
-      let requestRollup: LinkedRequestRollup | null = null;
-      if (row.request_item_id != null && !options?.skipRequestItemUpdate) {
-        const item = this.db
-          .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE id = ?')
-          .get(row.request_item_id);
-        if (item && (item.status === 'queued' || item.status === 'downloading')) {
+      // If this cancelled download wrote the current show preference (e.g. accidental wrong folder),
+      // revert the preference to the prior non-cancelled download (or clear if none exist).
+      const currentPref = this.db
+        .query<TitleDownloadPreferenceRow, [MediaType, string]>(
+          'SELECT * FROM title_download_preferences WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)',
+        )
+        .get(row.media_type, row.imdb_id);
+      if (currentPref && currentPref.updated_at <= row.created_at) {
+        const prior = this.db
+          .query<
+            Pick<DownloadRow, 'destination_base_dir' | 'destination_path' | 'jellyfin_naming' | 'media_type' | 'created_at'>,
+            [MediaType, string, number]
+          >(
+            `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, created_at
+             FROM downloads
+             WHERE media_type = ?
+               AND LOWER(imdb_id) = LOWER(?)
+               AND id != ?
+               AND status != 'cancelled'
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1`,
+          )
+          .get(row.media_type, row.imdb_id, downloadId);
+
+        if (prior?.destination_base_dir) {
           this.db
             .query(
-              `UPDATE request_items
-               SET status = 'pending', download_id = NULL, updated_at = ?
-               WHERE id = ?`,
+              `UPDATE title_download_preferences
+               SET destination_base_dir = ?, use_jellyfin_naming = ?, updated_at = ?
+               WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)`,
             )
-            .run(now, item.id);
-          requestRollup = recomputeLinkedRequestInTx(this.db, item.request_id, now);
+            .run(
+              prior.destination_base_dir,
+              prior.jellyfin_naming,
+              prior.created_at,
+              row.media_type,
+              row.imdb_id,
+            );
+        } else if (!prior) {
+          this.db
+            .query(
+              'DELETE FROM title_download_preferences WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)',
+            )
+            .run(row.media_type, row.imdb_id);
         }
+      }
+
+      let requestRollups: LinkedRequestRollup[] = [];
+      if (!options?.skipRequestItemUpdate) {
+        const linkedItems = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id);
+        const affectedRequestIds = new Set<number>();
+        for (const item of linkedItems) {
+          if (item.status === 'queued' || item.status === 'downloading') {
+            this.db
+              .query(
+                `UPDATE request_items
+                 SET status = 'pending', download_id = NULL, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(now, item.id);
+            affectedRequestIds.add(item.request_id);
+          }
+        }
+        requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, now);
       }
 
       const updated = this.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId)!;
-      return { updated, requestRollup };
+      return { updated, requestRollups };
     });
 
     this.eventBus.emit('download.cancelled', {
@@ -723,14 +1167,7 @@ export class DownloadManager {
       requestItemId: outcome.updated.request_item_id,
     });
 
-    if (outcome.requestRollup) {
-      this.eventBus.emit('request.updated', {
-        requestId: outcome.requestRollup.requestId,
-        userId: outcome.requestRollup.userId,
-        status: outcome.requestRollup.status,
-        counts: outcome.requestRollup.counts,
-      });
-    }
+    this.emitRequestRollups(outcome.requestRollups);
 
     return toDownloadDTO(outcome.updated);
   }
@@ -817,17 +1254,46 @@ export class DownloadManager {
           : null
         : row.source_fingerprint_json;
 
-    withImmediateTx(this.db, () => {
+    const retryLinkedRollups = withImmediateTx(this.db, () => {
+      const existingLinked = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id).filter(
+        (item) => item.status === 'pending' || item.status === 'failed',
+      );
+      const matchingItems = this.findMatchingActionableRequestItemsInTx(
+        row.media_type,
+        row.imdb_id,
+        row.season_key,
+        row.episode_key,
+      );
+
+      const itemsToLink = new Map<number, number>();
+      for (const item of existingLinked) {
+        itemsToLink.set(item.id, item.request_id);
+      }
+      for (const item of matchingItems) {
+        itemsToLink.set(item.id, item.request_id);
+      }
+
+      let nextRequestId = row.request_id;
+      let nextRequestItemId = row.request_item_id;
+      if (nextRequestItemId == null && itemsToLink.size > 0) {
+        const first = itemsToLink.entries().next().value as [number, number];
+        nextRequestItemId = first[0];
+        nextRequestId = first[1];
+      }
+
       this.db
         .query(
           `UPDATE downloads
-           SET status = 'queued', aria2_gid = NULL, source_url_redacted = ?, source_fingerprint_json = ?,
+           SET request_id = ?, request_item_id = ?,
+               status = 'queued', aria2_gid = NULL, source_url_redacted = ?, source_fingerprint_json = ?,
                destination_path = ?, collision_policy = ?, expected_bytes = ?,
                downloaded_bytes = 0, total_bytes = ?, speed_bytes = 0, eta_seconds = NULL,
                error_message = NULL, completed_at = NULL, updated_at = ?
            WHERE id = ?`,
         )
         .run(
+          nextRequestId,
+          nextRequestItemId,
           redactedUrl,
           fingerprintJson,
           nextDestPath,
@@ -838,24 +1304,31 @@ export class DownloadManager {
           downloadId,
         );
 
-      if (row.request_item_id != null) {
+      const affectedRequestIds = new Set<number>();
+      for (const [itemId, reqId] of itemsToLink.entries()) {
         this.db
           .query(
             `UPDATE request_items
-             SET status = 'queued', download_id = ?, updated_at = ?
+             SET status = 'queued',
+                 download_id = ?,
+                 fulfillment_method = 'download',
+                 resolved_at = NULL,
+                 updated_at = ?
              WHERE id = ?`,
           )
-          .run(downloadId, now, row.request_item_id);
-        if (row.request_id != null) {
-          recomputeLinkedRequestInTx(this.db, row.request_id, now);
-        }
+          .run(downloadId, now, itemId);
+        affectedRequestIds.add(reqId);
       }
+
+      return this.recomputeRequestIdsInTx(affectedRequestIds, now);
     });
 
-    return this.dispatchPreparedDownload(downloadId, {
+    const dispatched = await this.dispatchPreparedDownload(downloadId, {
       url: freshUrl,
       headers: freshHeaders,
     });
+    this.emitRequestRollups(retryLinkedRollups);
+    return dispatched;
   }
 
   deleteDownloadHistory(downloadId: number): boolean {
@@ -885,6 +1358,10 @@ export class DownloadManager {
         "SELECT * FROM downloads WHERE status IN ('queued', 'downloading', 'paused') ORDER BY id ASC",
       )
       .all();
+
+    if (!this.engineSettingsSynced && activeRows.length > 0) {
+      await this.syncEngineSettings();
+    }
 
     for (const row of activeRows) {
       if (this.finalizingIds.has(row.id)) continue;
@@ -932,18 +1409,33 @@ export class DownloadManager {
 
       if (taskStatus.status === 'removed') {
         this.cleanupStagingDir(row.staging_dir);
-        withImmediateTx(this.db, () => {
+        const removedRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
               "UPDATE downloads SET status = 'cancelled', aria2_gid = NULL, speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ?",
             )
             .run(now, row.id);
+
+          const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+          const affectedRequestIds = new Set<number>();
+          for (const item of linkedItems) {
+            if (item.status === 'queued' || item.status === 'downloading') {
+              this.db
+                .query(
+                  "UPDATE request_items SET status = 'pending', download_id = NULL, updated_at = ? WHERE id = ?",
+                )
+                .run(now, item.id);
+              affectedRequestIds.add(item.request_id);
+            }
+          }
+          return this.recomputeRequestIdsInTx(affectedRequestIds, now);
         });
         this.eventBus.emit('download.cancelled', {
           downloadId: row.id,
           requestId: row.request_id,
           requestItemId: row.request_item_id,
         });
+        this.emitRequestRollups(removedRollups);
         continue;
       }
 
@@ -966,7 +1458,7 @@ export class DownloadManager {
       const lastPersisted = this.lastDbPersistAt.get(row.id) ?? 0;
 
       if (statusChanged || now - lastPersisted >= this.dbCheckpointMs) {
-        const requestRollup = withImmediateTx(this.db, () => {
+        const requestRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
               `UPDATE downloads
@@ -975,30 +1467,25 @@ export class DownloadManager {
             )
             .run(nextStatus, downloadedBytes, totalBytes, speedBytes, etaSeconds, now, row.id);
 
-          let rollup: LinkedRequestRollup | null = null;
-          if (nextStatus === 'downloading' && row.request_item_id != null) {
-            const item = this.db
-              .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE id = ?')
-              .get(row.request_item_id);
-            if (item && item.status === 'queued') {
+          if (nextStatus !== 'downloading') {
+            return [] as LinkedRequestRollup[];
+          }
+
+          const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+          const affectedRequestIds = new Set<number>();
+          for (const item of linkedItems) {
+            if (item.status === 'queued') {
               this.db
                 .query("UPDATE request_items SET status = 'downloading', updated_at = ? WHERE id = ?")
                 .run(now, item.id);
-              rollup = recomputeLinkedRequestInTx(this.db, item.request_id, now);
+              affectedRequestIds.add(item.request_id);
             }
           }
-          return rollup;
+          return this.recomputeRequestIdsInTx(affectedRequestIds, now);
         });
         this.lastDbPersistAt.set(row.id, now);
 
-        if (requestRollup) {
-          this.eventBus.emit('request.updated', {
-            requestId: requestRollup.requestId,
-            userId: requestRollup.userId,
-            status: requestRollup.status,
-            counts: requestRollup.counts,
-          });
-        }
+        this.emitRequestRollups(requestRollups);
       }
 
       const lastBroadcast = this.lastSseBroadcastAt.get(row.id) ?? 0;
@@ -1152,6 +1639,8 @@ export class DownloadManager {
       }
     }
 
+    await this.syncEngineSettings();
+
     return summary;
   }
 
@@ -1239,19 +1728,21 @@ export class DownloadManager {
             row.id,
           );
 
-        let requestRollup: LinkedRequestRollup | null = null;
-        if (row.request_item_id != null) {
-          this.db
-            .query(
-              `UPDATE request_items
-               SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(completedAt, completedAt, row.request_item_id);
-          if (row.request_id != null) {
-            requestRollup = recomputeLinkedRequestInTx(this.db, row.request_id, completedAt);
+        const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+        const affectedRequestIds = new Set<number>();
+        for (const item of linkedItems) {
+          if (item.status !== 'available' && item.status !== 'cancelled') {
+            this.db
+              .query(
+                `UPDATE request_items
+                 SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(completedAt, completedAt, item.id);
+            affectedRequestIds.add(item.request_id);
           }
         }
+        const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, completedAt);
 
         const settings = getRawSettings(this.db);
         if (settings.jellyfinEnabled) {
@@ -1263,7 +1754,7 @@ export class DownloadManager {
           });
         }
 
-        return { requestRollup };
+        return { requestRollups };
       });
 
       this.lastSseBroadcastAt.delete(row.id);
@@ -1276,14 +1767,7 @@ export class DownloadManager {
         destinationPath: moved.finalPath,
       });
 
-      if (outcome.requestRollup) {
-        this.eventBus.emit('request.updated', {
-          requestId: outcome.requestRollup.requestId,
-          userId: outcome.requestRollup.userId,
-          status: outcome.requestRollup.status,
-          counts: outcome.requestRollup.counts,
-        });
-      }
+      this.emitRequestRollups(outcome.requestRollups);
 
       return true;
     } finally {
@@ -1303,19 +1787,21 @@ export class DownloadManager {
         )
         .run(completedAt, completedAt, row.id);
 
-      let requestRollup: LinkedRequestRollup | null = null;
-      if (row.request_item_id != null) {
-        this.db
-          .query(
-            `UPDATE request_items
-             SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(completedAt, completedAt, row.request_item_id);
-        if (row.request_id != null) {
-          requestRollup = recomputeLinkedRequestInTx(this.db, row.request_id, completedAt);
+      const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+      const affectedRequestIds = new Set<number>();
+      for (const item of linkedItems) {
+        if (item.status !== 'available' && item.status !== 'cancelled') {
+          this.db
+            .query(
+              `UPDATE request_items
+               SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(completedAt, completedAt, item.id);
+          affectedRequestIds.add(item.request_id);
         }
       }
+      const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, completedAt);
 
       const settings = getRawSettings(this.db);
       if (settings.jellyfinEnabled) {
@@ -1327,7 +1813,7 @@ export class DownloadManager {
         });
       }
 
-      return { requestRollup };
+      return { requestRollups };
     });
 
     this.eventBus.emit('download.completed', {
@@ -1337,14 +1823,7 @@ export class DownloadManager {
       destinationPath: row.destination_path,
     });
 
-    if (outcome.requestRollup) {
-      this.eventBus.emit('request.updated', {
-        requestId: outcome.requestRollup.requestId,
-        userId: outcome.requestRollup.userId,
-        status: outcome.requestRollup.status,
-        counts: outcome.requestRollup.counts,
-      });
-    }
+    this.emitRequestRollups(outcome.requestRollups);
   }
 
   private markDownloadFailed(row: DownloadRow, redactedError: string): void {
@@ -1359,20 +1838,19 @@ export class DownloadManager {
         )
         .run(redactedError, now, row.id);
 
-      let requestRollup: LinkedRequestRollup | null = null;
-      if (row.request_item_id != null) {
-        const item = this.db
-          .query<RequestItemRow, [number]>('SELECT * FROM request_items WHERE id = ?')
-          .get(row.request_item_id);
-        if (item && (item.status === 'queued' || item.status === 'downloading')) {
+      const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+      const affectedRequestIds = new Set<number>();
+      for (const item of linkedItems) {
+        if (item.status === 'queued' || item.status === 'downloading') {
           this.db
             .query("UPDATE request_items SET status = 'failed', updated_at = ? WHERE id = ?")
             .run(now, item.id);
-          requestRollup = recomputeLinkedRequestInTx(this.db, item.request_id, now);
+          affectedRequestIds.add(item.request_id);
         }
       }
+      const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, now);
 
-      return { requestRollup };
+      return { requestRollups };
     });
 
     this.lastSseBroadcastAt.delete(row.id);
@@ -1385,14 +1863,7 @@ export class DownloadManager {
       error: redactedError,
     });
 
-    if (outcome.requestRollup) {
-      this.eventBus.emit('request.updated', {
-        requestId: outcome.requestRollup.requestId,
-        userId: outcome.requestRollup.userId,
-        status: outcome.requestRollup.status,
-        counts: outcome.requestRollup.counts,
-      });
-    }
+    this.emitRequestRollups(outcome.requestRollups);
   }
 
   private cleanupStagingDir(stagingDir: string): void {

@@ -101,6 +101,7 @@ const destinationInputSchema = z
   .object({
     dir: z.string().trim().min(1, 'destination.dir is required').max(1024),
     useJellyfinNaming: z.boolean().optional(),
+    smartNaming: z.boolean().optional(),
     collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
   })
   .strict();

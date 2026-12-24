@@ -51,6 +51,7 @@ export interface PublicSettings {
 export interface SettingsRouterDeps {
   db: Database;
   onJellyfinSettingsChanged?: () => void;
+  onDownloaderSettingsChanged?: () => void | Promise<void>;
 }
 
 export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
@@ -323,7 +324,7 @@ function upsertSetting(db: Database, key: string, value: unknown, now: number): 
 export function createSettingsRouter(
   deps: SettingsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, onJellyfinSettingsChanged } = deps;
+  const { db, onJellyfinSettingsChanged, onDownloaderSettingsChanged } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -419,6 +420,15 @@ export function createSettingsRouter(
 
     if (touchedJellyfinSettings) {
       onJellyfinSettingsChanged?.();
+    }
+
+    const touchedDownloaderSettings =
+      input.maxConcurrentDownloads !== undefined ||
+      input.downloadSplit !== undefined ||
+      input.downloadSpeedLimit !== undefined;
+
+    if (touchedDownloaderSettings) {
+      await onDownloaderSettingsChanged?.();
     }
 
     return c.json({ settings: toPublicSettings(updatedRaw) }, 200);

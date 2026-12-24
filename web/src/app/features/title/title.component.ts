@@ -17,6 +17,7 @@ import {
   lucideCheck,
   lucideClock,
   lucideDownload,
+  lucideExternalLink,
   lucideFilm,
   lucideGlobe,
   lucidePlus,
@@ -73,6 +74,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
       lucideCheck,
       lucideClock,
       lucideDownload,
+      lucideExternalLink,
       lucideFilm,
       lucideGlobe,
       lucidePlus,
@@ -168,7 +170,28 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                       <span class="truncate">{{ title.country }}</span>
                     </span>
                   }
-                  <span hlmBadge variant="outline" class="font-mono text-[10.5px]">{{ title.imdbId }}</span>
+                  @if (imdbUrl(title.imdbId); as href) {
+                    <a
+                      [href]="href"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      hlmBadge
+                      variant="outline"
+                      class="gap-1.5 pl-1 pr-2 font-mono text-[10.5px] transition hover:border-amber-400/70 hover:bg-amber-400/10"
+                      [attr.aria-label]="'Open ' + title.title + ' on IMDb in a new tab'"
+                    >
+                      <span
+                        aria-hidden="true"
+                        class="inline-flex items-center rounded-[3px] bg-[#F5C518] px-1 py-[1px] font-sans text-[9px] font-black leading-none tracking-tight text-black"
+                      >
+                        IMDb
+                      </span>
+                      <span>{{ title.imdbId }}</span>
+                      <ng-icon name="lucideExternalLink" size="10" class="opacity-65" />
+                    </a>
+                  } @else {
+                    <span hlmBadge variant="outline" class="font-mono text-[10.5px]">{{ title.imdbId }}</span>
+                  }
 
                   @if (title.mediaType === 'movie' && isMovieInLibrary()) {
                     <span
@@ -327,7 +350,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
 
         <!-- Cast & Crew -->
         @if (hasCredits()) {
-          <section hlmCard class="overflow-hidden">
+          <section hlmCard class="gap-0 overflow-hidden py-0">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 py-3">
               <div class="flex items-center gap-2">
                 <ng-icon name="lucideUsers" size="16" class="text-muted-foreground" />
@@ -415,7 +438,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
 
         <!-- Series Seasons & Episodes -->
         @if (title.mediaType === 'series') {
-          <section hlmCard class="overflow-hidden">
+          <section hlmCard class="gap-0 overflow-hidden py-0">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 py-3">
               <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
                 @for (seasonObj of seasons(); track seasonObj.season) {
@@ -677,6 +700,12 @@ export class TitleComponent {
     void this.router.navigate(['/search'], {
       queryParams: buildPersonSearchQueryParams(trimmed),
     });
+  }
+
+  protected imdbUrl(imdbId: string): string | null {
+    const trimmed = imdbId.trim();
+    if (!/^tt\d+$/i.test(trimmed)) return null;
+    return `https://www.imdb.com/title/${encodeURIComponent(trimmed)}/`;
   }
 
   protected episodeKey(season: number, episode: number): string {

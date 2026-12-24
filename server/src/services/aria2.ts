@@ -35,6 +35,28 @@ export interface GlobalDownloaderOptions {
   maxOverallDownloadLimit?: string;
 }
 
+export interface DownloadTaskOptionUpdate {
+  maxDownloadLimit?: string;
+}
+
+export function normalizeAria2SpeedLimit(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0') {
+    return '0';
+  }
+  const match = /^([1-9]\d*)([KMG])?$/i.exec(trimmed);
+  if (!match) {
+    return trimmed;
+  }
+  const amount = Number(match[1]);
+  const unit = (match[2] ?? '').toUpperCase();
+  if (unit === 'G') {
+    // aria2c only accepts plain bytes, K, or M for speed limits
+    return `${amount * 1024}M`;
+  }
+  return `${amount}${unit}`;
+}
+
 export interface DownloaderAdapter {
   addUri(input: AddDownloadTaskInput): Promise<string>;
   tellStatus(gid: string): Promise<DownloadTaskStatus | null>;
@@ -43,6 +65,7 @@ export interface DownloaderAdapter {
   forceRemove(gid: string): Promise<void>;
   ping(): Promise<{ ok: boolean; version?: string; detail?: string }>;
   changeGlobalOption(options: GlobalDownloaderOptions): Promise<void>;
+  changeOption?(gid: string, options: DownloadTaskOptionUpdate): Promise<void>;
 }
 
 export interface Aria2AdapterOptions {
@@ -224,8 +247,11 @@ export class Aria2Adapter implements DownloaderAdapter {
       Math.max(1, Math.min(16, Math.floor(input.maxConnectionPerServer ?? split))),
     );
 
-    if (input.maxDownloadLimit && input.maxDownloadLimit !== '0') {
-      aria2Options['max-download-limit'] = input.maxDownloadLimit;
+    if (input.maxDownloadLimit) {
+      const normalized = normalizeAria2SpeedLimit(input.maxDownloadLimit);
+      if (normalized !== '0') {
+        aria2Options['max-download-limit'] = normalized;
+      }
     }
 
     const headerLines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
@@ -322,10 +348,29 @@ export class Aria2Adapter implements DownloaderAdapter {
       );
     }
     if (options.maxOverallDownloadLimit !== undefined) {
-      payload['max-overall-download-limit'] = options.maxOverallDownloadLimit;
+      payload['max-overall-download-limit'] = normalizeAria2SpeedLimit(
+        options.maxOverallDownloadLimit,
+      );
     }
     if (Object.keys(payload).length === 0) return;
     await this.rpcCall<string>('aria2.changeGlobalOption', [payload]);
+  }
+
+  async changeOption(gid: string, options: DownloadTaskOptionUpdate): Promise<void> {
+    const payload: Record<string, string> = {};
+    if (options.maxDownloadLimit !== undefined) {
+      payload['max-download-limit'] = normalizeAria2SpeedLimit(options.maxDownloadLimit);
+    }
+    if (Object.keys(payload).length === 0) return;
+    try {
+      await this.rpcCall<string>('aria2.changeOption', [gid, payload]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (msg.includes('is not found') || msg.includes('cannot be changed')) {
+        return;
+      }
+      throw err;
+    }
   }
 }
 
@@ -355,6 +400,10 @@ export class UnconfiguredDownloaderAdapter implements DownloaderAdapter {
   }
 
   async changeGlobalOption(): Promise<void> {
+    // No-op
+  }
+
+  async changeOption(): Promise<void> {
     // No-op
   }
 }

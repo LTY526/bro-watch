@@ -291,6 +291,9 @@ export interface ParsedStreamDTO {
   codec: string | null;
   hdr: string[];
   audio: string[];
+  audioChannels?: string[];
+  languages?: string[];
+  subtitles?: string[];
   releaseGroup: string | null;
   bingeGroup: string | null;
   cacheStatus: CacheStatus;
@@ -353,6 +356,14 @@ export interface CreatedMediaDirResult {
   name: string;
 }
 
+export interface DetectedSeriesNamingSummary {
+  style: 'sxe_token' | 'x_token' | 'ep_only' | 'raw';
+  seasonFolderPattern: 'season_pad2' | 'season_unpadded' | 's_pad2' | 's_unpadded' | 'flat';
+  sampleFilename: string;
+  sampleCount: number;
+  summary: string;
+}
+
 export interface PreviewPathPayload {
   baseDir: string;
   mediaType: CatalogMediaType;
@@ -360,9 +371,11 @@ export interface PreviewPathPayload {
   year?: string | number | null;
   season?: number | null;
   episode?: number | null;
+  episodeTitle?: string | null;
   originalFilename?: string | null;
   extension?: string | null;
   useJellyfinNaming: boolean;
+  smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
 }
 
@@ -376,6 +389,7 @@ export interface PreviewPathResponse {
   exists: boolean;
   collision: boolean;
   resolvedPath: string;
+  detectedNaming?: DetectedSeriesNamingSummary | null;
 }
 
 /* ---------- Downloads (server/src/routes/downloads.ts) ---------- */
@@ -445,6 +459,17 @@ export interface DownloadResponse {
   download: DownloadDTO;
 }
 
+export interface LastDestinationInfo {
+  destinationBaseDir: string;
+  useJellyfinNaming: boolean;
+  smartNaming?: boolean;
+  updatedAt: number;
+}
+
+export interface LastDestinationResponse {
+  lastDestination: LastDestinationInfo | null;
+}
+
 export interface EnqueueDownloadPayload {
   requestId?: number | null;
   requestItemId?: number | null;
@@ -454,6 +479,7 @@ export interface EnqueueDownloadPayload {
   year?: string | number | null;
   season?: number | null;
   episode?: number | null;
+  episodeTitle?: string | null;
   sourceUrl: string;
   sourceHeaders?: Record<string, string> | null;
   sourceFingerprint?: Record<string, unknown> | null;
@@ -461,6 +487,7 @@ export interface EnqueueDownloadPayload {
   originalFilename?: string | null;
   extension?: string | null;
   useJellyfinNaming?: boolean;
+  smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
   expectedBytes?: number | null;
 }
@@ -608,6 +635,7 @@ export interface FulfillStreamPayload {
 export interface FulfillDestinationPayload {
   dir: string;
   useJellyfinNaming?: boolean;
+  smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
 }
 

@@ -6,6 +6,8 @@ import {
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
+  formatStreamAudioSummary,
+  formatStreamMetadataSummary,
   groupSelectionsBySeason,
   nextStreamBatchLimit,
   requiresUncachedConfirmation,
@@ -279,5 +281,52 @@ describe('source-picker.utils', () => {
     expect(resetSlice.visibleCount).toBe(25);
     expect(resetSlice.remainingCount).toBe(5);
     expect(resetSlice.hasMore).toBe(true);
+  });
+
+  it('formats audio/channels/language/subtitle summaries and filters streams by those metadata fields', () => {
+    const jpStream = makeStream({
+      id: 'jp-1',
+      audio: ['TrueHD', 'Atmos'],
+      audioChannels: ['7.1'],
+      languages: ['Japanese', 'English'],
+      subtitles: ['English', 'Chinese'],
+    });
+    const frStream = makeStream({
+      id: 'fr-1',
+      audio: ['AAC'],
+      audioChannels: ['2.0'],
+      languages: ['French'],
+      subtitles: [],
+    });
+
+    expect(formatStreamAudioSummary(jpStream)).toBe('TrueHD / Atmos · 7.1');
+    expect(formatStreamMetadataSummary(jpStream)).toBe(
+      'TrueHD / Atmos · 7.1 · Japanese, English · Sub: English, Chinese',
+    );
+    expect(formatStreamMetadataSummary(frStream)).toBe('AAC · 2.0 · French');
+
+    const byChannel = filterAndSortStreams([jpStream, frStream], {
+      resolution: 'all',
+      cachedOnly: false,
+      query: '7.1',
+      sort: 'addon',
+    });
+    expect(byChannel.map((s) => s.id)).toEqual(['jp-1']);
+
+    const bySub = filterAndSortStreams([jpStream, frStream], {
+      resolution: 'all',
+      cachedOnly: false,
+      query: 'chinese',
+      sort: 'addon',
+    });
+    expect(bySub.map((s) => s.id)).toEqual(['jp-1']);
+
+    const byLang = filterAndSortStreams([jpStream, frStream], {
+      resolution: 'all',
+      cachedOnly: false,
+      query: 'french',
+      sort: 'addon',
+    });
+    expect(byLang.map((s) => s.id)).toEqual(['fr-1']);
   });
 });

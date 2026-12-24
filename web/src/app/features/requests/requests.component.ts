@@ -166,7 +166,7 @@ import {
           @let isOpen = expandable && expandedIds().has(req.id);
           @let timeline = requestTimeline(req);
           @let movieDetails = movieInlineDetails(req);
-          <section hlmCard class="overflow-hidden">
+          <section hlmCard class="gap-0 overflow-hidden py-0">
             <div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
               <div class="flex min-w-0 flex-1 items-start gap-3.5">
                 <a
