@@ -312,4 +312,65 @@ describe('SearchStateService & route helpers', () => {
     expect(clampVisibleCount(40, 50)).toBe(40);
     expect(clampVisibleCount(80, 50)).toBe(50);
   });
+
+  it('caches discover preferences, browse pages, scrollY, and clears them on logout clear()', () => {
+    const service = new SearchStateService();
+    service.setDiscoverPreferences({
+      shelves: [
+        {
+          id: 'default-movie-top',
+          mediaType: 'movie',
+          catalogId: 'top',
+          genre: null,
+          label: null,
+          enabled: true,
+        },
+      ],
+      isDefault: true,
+      updatedAt: null,
+    });
+
+    const prefs = service.getDiscoverPreferences();
+    expect(prefs?.shelves.length).toBe(1);
+    expect(prefs?.shelves[0]?.id).toBe('default-movie-top');
+
+    const now = 1_700_000_000_000;
+    service.setDiscoverBrowseCache('movie::top::', {
+      items: [makeCard({ imdbId: 'tt0000101', title: 'Popular One' })],
+      nextSkip: 49,
+      hasMore: true,
+      resolvedGenre: null,
+      scrollY: 0,
+      fetchedAt: now,
+    });
+    service.updateDiscoverBrowseScrollY('movie::top::', 740);
+    service.setDiscoverScrollY(420);
+    service.setDiscoverTypeFilter('movie');
+
+    const cached = service.getDiscoverBrowseCache('movie::top::', now + 5_000);
+    expect(cached?.items.length).toBe(1);
+    expect(cached?.nextSkip).toBe(49);
+    expect(cached?.hasMore).toBe(true);
+    expect(cached?.scrollY).toBe(740);
+    expect(service.getDiscoverScrollY()).toBe(420);
+    expect(service.getDiscoverTypeFilter()).toBe('movie');
+
+    // Expired entry returns null
+    expect(service.getDiscoverBrowseCache('movie::top::', now + 15 * 60 * 1000)).toBeNull();
+
+    // Full clear (logout) wipes discover cache and state cleanly
+    service.setDiscoverBrowseCache('movie::top::', {
+      items: [makeCard({ imdbId: 'tt0000102', title: 'Popular Two' })],
+      nextSkip: 49,
+      hasMore: true,
+      resolvedGenre: null,
+      scrollY: 120,
+      fetchedAt: now,
+    });
+    service.clear();
+    expect(service.getDiscoverPreferences()).toBeNull();
+    expect(service.getDiscoverBrowseCache('movie::top::', now + 1_000)).toBeNull();
+    expect(service.getDiscoverScrollY()).toBe(0);
+    expect(service.getDiscoverTypeFilter()).toBe('all');
+  });
 });
