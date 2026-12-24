@@ -26,6 +26,7 @@ import { createAuthRouter } from './routes/auth';
 import { createCatalogRouter } from './routes/catalog';
 import { createCreditsRouter } from './routes/credits';
 import { createDownloadsRouter } from './routes/downloads';
+import { createEmailTestRouter } from './routes/email-test';
 import { createFilesRouter } from './routes/files';
 import {
   createJellyfinAdminRouter,
@@ -53,6 +54,10 @@ import {
   NotificationsService,
   type OnDeliveriesQueuedCallback,
 } from './services/notifications';
+import { NotificationDigestService } from './services/notification-digest';
+import { EmailNotifier } from './services/notifiers/email';
+import type { EmailProviderFactory, SmtpTransportFactory } from './services/notifiers/email-providers';
+import { NotifierRegistry } from './services/notifiers/registry';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
 export interface ReadinessCheckResult {
@@ -87,6 +92,9 @@ export interface AppRuntimeContext {
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
   creditsService: CreditsService;
+  notifierRegistry: NotifierRegistry;
+  emailNotifier: EmailNotifier;
+  notificationDigestService: NotificationDigestService;
   notificationsService: NotificationsService;
   downloadManager: DownloadManager;
   requestsService: RequestsService;
@@ -110,6 +118,13 @@ export interface CreateAppOptions {
   cinemetaService?: CinemetaService;
   aiostreamsService?: AioStreamsService;
   creditsService?: CreditsService;
+  notifierRegistry?: NotifierRegistry;
+  emailNotifier?: EmailNotifier;
+  emailProviderFactory?: EmailProviderFactory;
+  emailFetchFn?: typeof fetch;
+  createSmtpTransport?: SmtpTransportFactory;
+  notificationDigestService?: NotificationDigestService;
+  digestNow?: () => number;
   notificationsService?: NotificationsService;
   isNotificationChannelEnabled?: (channel: string) => boolean;
   getStaticAdminNotificationTargets?: (channel: string) => readonly string[];
@@ -262,7 +277,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
 
   const getSecrets = () => getKnownSecrets(db, config);
   const eventBus = options.eventBus ?? new DomainEventBus({ getSecrets });
-  const outboxWorker = options.outboxWorker ?? new OutboxWorker({ db, getSecrets });
+  const outboxWorker =
+    options.outboxWorker ?? new OutboxWorker({ db, getSecrets, now: options.digestNow });
   const rateLimiter = options.rateLimiter ?? new AuthRateLimiter();
   const cinemetaService =
     options.cinemetaService ?? new CinemetaService({ fetchFn: options.fetchFn });
@@ -270,15 +286,45 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
   const creditsService =
     options.creditsService ?? new CreditsService({ db, config, eventBus });
+  const emailNotifier =
+    options.emailNotifier ??
+    new EmailNotifier({
+      db,
+      config,
+      providerFactory: options.emailProviderFactory,
+      fetchFn: options.emailFetchFn,
+      createSmtpTransport: options.createSmtpTransport,
+    });
+  const notifierRegistry = options.notifierRegistry ?? new NotifierRegistry();
+  if (!notifierRegistry.get(emailNotifier.channel)) {
+    notifierRegistry.register(emailNotifier);
+  }
+  const notificationDigestService =
+    options.notificationDigestService ??
+    new NotificationDigestService({
+      db,
+      registry: notifierRegistry,
+      outboxWorker,
+      now: options.digestNow,
+    });
   const notificationsService =
     options.notificationsService ??
     new NotificationsService({
       db,
       config,
       eventBus,
-      isChannelEnabled: options.isNotificationChannelEnabled,
-      getStaticAdminTargets: options.getStaticAdminNotificationTargets,
-      onDeliveriesQueued: options.onNotificationDeliveriesQueued,
+      isChannelEnabled:
+        options.isNotificationChannelEnabled ??
+        ((channel) => notifierRegistry.isChannelEnabled(channel, getRawSettings(db))),
+      getStaticAdminTargets:
+        options.getStaticAdminNotificationTargets ??
+        ((channel) => (channel === 'email' ? getRawSettings(db).adminEmailRecipients : [])),
+      onDeliveriesQueued:
+        options.onNotificationDeliveriesQueued ??
+        ((channel, bucketKey, audience) => {
+          notificationDigestService.scheduleBucket(channel, bucketKey, audience);
+        }),
+      now: options.digestNow,
     });
 
   const downloaderAdapter: DownloaderAdapter =
@@ -398,6 +444,9 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     cinemetaService,
     aiostreamsService,
     creditsService,
+    notifierRegistry,
+    emailNotifier,
+    notificationDigestService,
     notificationsService,
     downloadManager,
     requestsService,
@@ -483,6 +532,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
   );
   app.route(
+    '/api/settings/test-email',
+    createEmailTestRouter({ db, config, emailNotifier }),
+  );
+  app.route(
     '/api/settings',
     createSettingsRouter({
       db,
@@ -491,6 +544,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
       onCreditsConfigChanged: (enabled) =>
         eventBus.emit('credits.config_updated', { enabled }),
+      onDigestSettingsChanged: (changed) =>
+        notificationDigestService.recalculatePendingJobs(changed),
     }),
   );
   app.route(

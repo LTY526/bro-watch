@@ -9,7 +9,18 @@ import {
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SettingRow } from '../db';
 import { maskManifestHost } from '../security/redact';
-import { isValidIanaTimeZone } from '../services/timezone';
+import { DAILY_TIME_PATTERN, isValidIanaTimeZone } from '../services/timezone';
+
+export type EmailProviderId = 'resend' | 'smtp';
+export type DigestMode = 'debounce' | 'interval' | 'daily';
+
+export interface DigestScheduleConfig {
+  mode: DigestMode;
+  debounceMinutes: number;
+  maxWaitMinutes: number;
+  intervalHours: number;
+  dailyTime: string;
+}
 
 export interface LibraryRootSetting {
   id: string;
@@ -35,6 +46,21 @@ export interface RawSettings {
   creditsEnabled: boolean;
   defaultDailyCredits: number;
   serverTimezone: string;
+  emailEnabled: boolean;
+  emailProvider: EmailProviderId;
+  emailFromAddress: string | null;
+  emailFromName: string;
+  resendApiKey: string | null;
+  smtpHost: string | null;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string | null;
+  smtpPass: string | null;
+  adminEmailRecipients: string[];
+  adminDigest: DigestScheduleConfig;
+  userDigest: DigestScheduleConfig;
+  suppressEmailIfReadInApp: boolean;
+  notifyAdminOnDownloadFailed: boolean;
 }
 
 export interface PublicSettings {
@@ -55,6 +81,27 @@ export interface PublicSettings {
   creditsEnabled: boolean;
   defaultDailyCredits: number;
   serverTimezone: string;
+  emailEnabled: boolean;
+  emailProvider: EmailProviderId;
+  emailFromAddress: string | null;
+  emailFromName: string;
+  hasResendApiKey: boolean;
+  smtpHost: string | null;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string | null;
+  hasSmtpPassword: boolean;
+  adminEmailRecipients: string[];
+  adminDigest: DigestScheduleConfig;
+  userDigest: DigestScheduleConfig;
+  suppressEmailIfReadInApp: boolean;
+  notifyAdminOnDownloadFailed: boolean;
+}
+
+export interface DigestSettingsChangeSet {
+  admin: boolean;
+  user: boolean;
+  timezone: boolean;
 }
 
 export interface SettingsRouterDeps {
@@ -62,6 +109,7 @@ export interface SettingsRouterDeps {
   onJellyfinSettingsChanged?: () => void;
   onDownloaderSettingsChanged?: () => void | Promise<void>;
   onCreditsConfigChanged?: (enabled: boolean) => void;
+  onDigestSettingsChanged?: (changed: DigestSettingsChangeSet) => void;
 }
 
 export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
@@ -88,6 +136,34 @@ export function normalizeExcludedTags(tags: readonly string[]): string[] {
   return normalized;
 }
 
+export function normalizeAdminEmailRecipients(recipients: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const rawEmail of recipients) {
+    const cleaned = rawEmail.trim().toLowerCase();
+    if (cleaned.length === 0 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+  }
+  return normalized;
+}
+
+export const DEFAULT_ADMIN_DIGEST: DigestScheduleConfig = {
+  mode: 'debounce',
+  debounceMinutes: 10,
+  maxWaitMinutes: 60,
+  intervalHours: 4,
+  dailyTime: '09:00',
+};
+
+export const DEFAULT_USER_DIGEST: DigestScheduleConfig = {
+  mode: 'debounce',
+  debounceMinutes: 5,
+  maxWaitMinutes: 30,
+  intervalHours: 4,
+  dailyTime: '09:00',
+};
+
 const DEFAULT_RAW_SETTINGS: RawSettings = {
   aiostreamsManifestUrl: null,
   jellyfinEnabled: false,
@@ -105,7 +181,56 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   creditsEnabled: true,
   defaultDailyCredits: 5,
   serverTimezone: 'UTC',
+  emailEnabled: false,
+  emailProvider: 'resend',
+  emailFromAddress: null,
+  emailFromName: 'bro-watch',
+  resendApiKey: null,
+  smtpHost: null,
+  smtpPort: 587,
+  smtpSecure: false,
+  smtpUser: null,
+  smtpPass: null,
+  adminEmailRecipients: [],
+  adminDigest: { ...DEFAULT_ADMIN_DIGEST },
+  userDigest: { ...DEFAULT_USER_DIGEST },
+  suppressEmailIfReadInApp: true,
+  notifyAdminOnDownloadFailed: false,
 };
+
+const emailAddressSchema = z
+  .string()
+  .trim()
+  .min(3, 'Must be a valid email address')
+  .max(254, 'Email address is too long')
+  .email('Must be a valid email address')
+  .refine((value) => !/[\r\n]/.test(value), 'Invalid email address');
+
+const digestSchedulePatchSchema = z
+  .object({
+    mode: z.enum(['debounce', 'interval', 'daily']).optional(),
+    debounceMinutes: z.number().int().min(0).max(1440).optional(),
+    maxWaitMinutes: z.number().int().min(0).max(1440).optional(),
+    intervalHours: z.number().int().min(1).max(24).optional(),
+    dailyTime: z
+      .string()
+      .trim()
+      .regex(DAILY_TIME_PATTERN, 'dailyTime must be in HH:MM 24-hour format')
+      .optional(),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (
+      data.debounceMinutes !== undefined &&
+      data.maxWaitMinutes !== undefined &&
+      data.maxWaitMinutes < data.debounceMinutes
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'maxWaitMinutes must be greater than or equal to debounceMinutes',
+      });
+    }
+  });
 
 const httpUrlSchema = z
   .string()
@@ -194,6 +319,52 @@ const putSettingsSchema = z
         message: 'serverTimezone must be a valid IANA timezone',
       })
       .optional(),
+    emailEnabled: z.boolean().optional(),
+    emailProvider: z.enum(['resend', 'smtp']).optional(),
+    emailFromAddress: z
+      .union([z.literal(''), emailAddressSchema])
+      .nullable()
+      .optional(),
+    emailFromName: z
+      .string()
+      .trim()
+      .max(120, 'emailFromName must be at most 120 characters')
+      .refine((value) => !/[\r\n]/.test(value), 'Invalid emailFromName')
+      .optional(),
+    resendApiKey: z.string().max(512).optional(),
+    clearResendApiKey: z.boolean().optional(),
+    smtpHost: z
+      .union([
+        z.literal(''),
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(255)
+          .refine((value) => !/[\r\n\s]/.test(value), 'Invalid smtpHost'),
+      ])
+      .nullable()
+      .optional(),
+    smtpPort: z.number().int().min(1).max(65535).optional(),
+    smtpSecure: z.boolean().optional(),
+    smtpUser: z
+      .string()
+      .trim()
+      .max(255)
+      .refine((value) => !/[\r\n]/.test(value), 'Invalid smtpUser')
+      .nullable()
+      .optional(),
+    smtpPass: z.string().max(512).optional(),
+    clearSmtpPassword: z.boolean().optional(),
+    adminEmailRecipients: z
+      .array(emailAddressSchema)
+      .max(50, 'At most 50 admin email recipients are allowed')
+      .transform((recipients) => normalizeAdminEmailRecipients(recipients))
+      .optional(),
+    adminDigest: digestSchedulePatchSchema.optional(),
+    userDigest: digestSchedulePatchSchema.optional(),
+    suppressEmailIfReadInApp: z.boolean().optional(),
+    notifyAdminOnDownloadFailed: z.boolean().optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -217,7 +388,85 @@ const putSettingsSchema = z
         message: 'Cannot set jellyfinApiKey and clearJellyfinApiKey at the same time',
       });
     }
+    if (
+      data.clearResendApiKey &&
+      typeof data.resendApiKey === 'string' &&
+      data.resendApiKey.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set resendApiKey and clearResendApiKey at the same time',
+      });
+    }
+    if (
+      data.clearSmtpPassword &&
+      typeof data.smtpPass === 'string' &&
+      data.smtpPass.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set smtpPass and clearSmtpPassword at the same time',
+      });
+    }
   });
+
+function parseStoredDigestConfig(
+  rawValue: unknown,
+  fallback: DigestScheduleConfig,
+): DigestScheduleConfig {
+  if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
+    return { ...fallback };
+  }
+  const obj = rawValue as Record<string, unknown>;
+  const mode: DigestMode =
+    obj.mode === 'debounce' || obj.mode === 'interval' || obj.mode === 'daily'
+      ? obj.mode
+      : fallback.mode;
+  const debounceMinutes =
+    typeof obj.debounceMinutes === 'number' &&
+    Number.isInteger(obj.debounceMinutes) &&
+    obj.debounceMinutes >= 0 &&
+    obj.debounceMinutes <= 1440
+      ? obj.debounceMinutes
+      : fallback.debounceMinutes;
+  const rawMaxWait =
+    typeof obj.maxWaitMinutes === 'number' &&
+    Number.isInteger(obj.maxWaitMinutes) &&
+    obj.maxWaitMinutes >= 0 &&
+    obj.maxWaitMinutes <= 1440
+      ? obj.maxWaitMinutes
+      : fallback.maxWaitMinutes;
+  const maxWaitMinutes = Math.max(debounceMinutes, rawMaxWait);
+  const intervalHours =
+    typeof obj.intervalHours === 'number' &&
+    Number.isInteger(obj.intervalHours) &&
+    obj.intervalHours >= 1 &&
+    obj.intervalHours <= 24
+      ? obj.intervalHours
+      : fallback.intervalHours;
+  const dailyTime =
+    typeof obj.dailyTime === 'string' && DAILY_TIME_PATTERN.test(obj.dailyTime.trim())
+      ? obj.dailyTime.trim()
+      : fallback.dailyTime;
+
+  return {
+    mode,
+    debounceMinutes,
+    maxWaitMinutes,
+    intervalHours,
+    dailyTime,
+  };
+}
+
+function digestConfigsEqual(a: DigestScheduleConfig, b: DigestScheduleConfig): boolean {
+  return (
+    a.mode === b.mode &&
+    a.debounceMinutes === b.debounceMinutes &&
+    a.maxWaitMinutes === b.maxWaitMinutes &&
+    a.intervalHours === b.intervalHours &&
+    a.dailyTime === b.dailyTime
+  );
+}
 
 function readStoredMap(db: Database): Map<string, unknown> {
   const rows = db.query<SettingRow, []>('SELECT key, value_json, updated_at FROM settings').all();
@@ -323,6 +572,87 @@ export function getRawSettings(db: Database): RawSettings {
       ? storedServerTimezone.trim()
       : DEFAULT_RAW_SETTINGS.serverTimezone;
 
+  const emailEnabled =
+    typeof stored.get('emailEnabled') === 'boolean'
+      ? (stored.get('emailEnabled') as boolean)
+      : DEFAULT_RAW_SETTINGS.emailEnabled;
+
+  const storedEmailProvider = stored.get('emailProvider');
+  const emailProvider: EmailProviderId =
+    storedEmailProvider === 'resend' || storedEmailProvider === 'smtp'
+      ? storedEmailProvider
+      : DEFAULT_RAW_SETTINGS.emailProvider;
+
+  const storedEmailFromAddress = stored.get('emailFromAddress');
+  const emailFromAddress =
+    typeof storedEmailFromAddress === 'string' && storedEmailFromAddress.trim().length > 0
+      ? storedEmailFromAddress.trim()
+      : DEFAULT_RAW_SETTINGS.emailFromAddress;
+
+  const storedEmailFromName = stored.get('emailFromName');
+  const emailFromName =
+    typeof storedEmailFromName === 'string' && storedEmailFromName.trim().length > 0
+      ? storedEmailFromName.trim()
+      : DEFAULT_RAW_SETTINGS.emailFromName;
+
+  const storedResendApiKey = stored.get('resendApiKey');
+  const resendApiKey =
+    typeof storedResendApiKey === 'string' && storedResendApiKey.trim().length > 0
+      ? storedResendApiKey.trim()
+      : DEFAULT_RAW_SETTINGS.resendApiKey;
+
+  const storedSmtpHost = stored.get('smtpHost');
+  const smtpHost =
+    typeof storedSmtpHost === 'string' && storedSmtpHost.trim().length > 0
+      ? storedSmtpHost.trim()
+      : DEFAULT_RAW_SETTINGS.smtpHost;
+
+  const storedSmtpPort = stored.get('smtpPort');
+  const smtpPort =
+    typeof storedSmtpPort === 'number' &&
+    Number.isInteger(storedSmtpPort) &&
+    storedSmtpPort >= 1 &&
+    storedSmtpPort <= 65535
+      ? storedSmtpPort
+      : DEFAULT_RAW_SETTINGS.smtpPort;
+
+  const smtpSecure =
+    typeof stored.get('smtpSecure') === 'boolean'
+      ? (stored.get('smtpSecure') as boolean)
+      : DEFAULT_RAW_SETTINGS.smtpSecure;
+
+  const storedSmtpUser = stored.get('smtpUser');
+  const smtpUser =
+    typeof storedSmtpUser === 'string' && storedSmtpUser.trim().length > 0
+      ? storedSmtpUser.trim()
+      : DEFAULT_RAW_SETTINGS.smtpUser;
+
+  const storedSmtpPass = stored.get('smtpPass');
+  const smtpPass =
+    typeof storedSmtpPass === 'string' && storedSmtpPass.trim().length > 0
+      ? storedSmtpPass.trim()
+      : DEFAULT_RAW_SETTINGS.smtpPass;
+
+  const rawAdminEmailRecipients = stored.get('adminEmailRecipients');
+  const adminEmailRecipients = Array.isArray(rawAdminEmailRecipients)
+    ? normalizeAdminEmailRecipients(
+        rawAdminEmailRecipients.filter((item): item is string => typeof item === 'string'),
+      )
+    : DEFAULT_RAW_SETTINGS.adminEmailRecipients;
+
+  const adminDigest = parseStoredDigestConfig(stored.get('adminDigest'), DEFAULT_ADMIN_DIGEST);
+  const userDigest = parseStoredDigestConfig(stored.get('userDigest'), DEFAULT_USER_DIGEST);
+
+  const suppressEmailIfReadInApp =
+    typeof stored.get('suppressEmailIfReadInApp') === 'boolean'
+      ? (stored.get('suppressEmailIfReadInApp') as boolean)
+      : DEFAULT_RAW_SETTINGS.suppressEmailIfReadInApp;
+
+  const notifyAdminOnDownloadFailed =
+    typeof stored.get('notifyAdminOnDownloadFailed') === 'boolean'
+      ? (stored.get('notifyAdminOnDownloadFailed') as boolean)
+      : DEFAULT_RAW_SETTINGS.notifyAdminOnDownloadFailed;
+
   return {
     aiostreamsManifestUrl,
     jellyfinEnabled,
@@ -340,6 +670,21 @@ export function getRawSettings(db: Database): RawSettings {
     creditsEnabled,
     defaultDailyCredits,
     serverTimezone,
+    emailEnabled,
+    emailProvider,
+    emailFromAddress,
+    emailFromName,
+    resendApiKey,
+    smtpHost,
+    smtpPort,
+    smtpSecure,
+    smtpUser,
+    smtpPass,
+    adminEmailRecipients,
+    adminDigest,
+    userDigest,
+    suppressEmailIfReadInApp,
+    notifyAdminOnDownloadFailed,
   };
 }
 
@@ -362,6 +707,21 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     creditsEnabled: raw.creditsEnabled,
     defaultDailyCredits: raw.defaultDailyCredits,
     serverTimezone: raw.serverTimezone,
+    emailEnabled: raw.emailEnabled,
+    emailProvider: raw.emailProvider,
+    emailFromAddress: raw.emailFromAddress,
+    emailFromName: raw.emailFromName,
+    hasResendApiKey: Boolean(raw.resendApiKey),
+    smtpHost: raw.smtpHost,
+    smtpPort: raw.smtpPort,
+    smtpSecure: raw.smtpSecure,
+    smtpUser: raw.smtpUser,
+    hasSmtpPassword: Boolean(raw.smtpPass),
+    adminEmailRecipients: raw.adminEmailRecipients,
+    adminDigest: raw.adminDigest,
+    userDigest: raw.userDigest,
+    suppressEmailIfReadInApp: raw.suppressEmailIfReadInApp,
+    notifyAdminOnDownloadFailed: raw.notifyAdminOnDownloadFailed,
   };
 }
 
@@ -371,6 +731,8 @@ export function getKnownSecrets(db: Database, config?: AppConfig): string[] {
     const raw = getRawSettings(db);
     if (raw.aiostreamsManifestUrl) secrets.push(raw.aiostreamsManifestUrl);
     if (raw.jellyfinApiKey) secrets.push(raw.jellyfinApiKey);
+    if (raw.resendApiKey) secrets.push(raw.resendApiKey);
+    if (raw.smtpPass) secrets.push(raw.smtpPass);
   } catch {
     // Database may be closed during shutdown
   }
@@ -395,6 +757,7 @@ export function createSettingsRouter(
     onJellyfinSettingsChanged,
     onDownloaderSettingsChanged,
     onCreditsConfigChanged,
+    onDigestSettingsChanged,
   } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
@@ -426,7 +789,7 @@ export function createSettingsRouter(
     const input = parsed.data;
     const now = Date.now();
 
-    const { updatedRaw, creditsEnabledChanged } = withImmediateTx(db, () => {
+    const outcome = withImmediateTx(db, () => {
       const current = getRawSettings(db);
 
       let nextManifestUrl = current.aiostreamsManifestUrl;
@@ -458,6 +821,88 @@ export function createSettingsRouter(
         }
       }
 
+      let nextResendApiKey = current.resendApiKey;
+      if (input.clearResendApiKey) {
+        nextResendApiKey = null;
+      } else if (
+        typeof input.resendApiKey === 'string' &&
+        input.resendApiKey.trim().length > 0
+      ) {
+        nextResendApiKey = input.resendApiKey.trim();
+      }
+
+      let nextSmtpPass = current.smtpPass;
+      if (input.clearSmtpPassword) {
+        nextSmtpPass = null;
+      } else if (
+        typeof input.smtpPass === 'string' &&
+        input.smtpPass.trim().length > 0
+      ) {
+        nextSmtpPass = input.smtpPass.trim();
+      }
+
+      let nextEmailFromAddress = current.emailFromAddress;
+      if (input.emailFromAddress !== undefined) {
+        if (input.emailFromAddress === null || input.emailFromAddress.trim() === '') {
+          nextEmailFromAddress = null;
+        } else {
+          nextEmailFromAddress = input.emailFromAddress.trim();
+        }
+      }
+
+      let nextEmailFromName = current.emailFromName;
+      if (input.emailFromName !== undefined) {
+        const trimmed = input.emailFromName.trim();
+        nextEmailFromName = trimmed.length > 0 ? trimmed : DEFAULT_RAW_SETTINGS.emailFromName;
+      }
+
+      let nextSmtpHost = current.smtpHost;
+      if (input.smtpHost !== undefined) {
+        if (input.smtpHost === null || input.smtpHost.trim() === '') {
+          nextSmtpHost = null;
+        } else {
+          nextSmtpHost = input.smtpHost.trim();
+        }
+      }
+
+      let nextSmtpUser = current.smtpUser;
+      if (input.smtpUser !== undefined) {
+        if (input.smtpUser === null || input.smtpUser.trim() === '') {
+          nextSmtpUser = null;
+        } else {
+          nextSmtpUser = input.smtpUser.trim();
+        }
+      }
+
+      const nextAdminDigest: DigestScheduleConfig = {
+        ...current.adminDigest,
+        ...(input.adminDigest ?? {}),
+      };
+      const nextUserDigest: DigestScheduleConfig = {
+        ...current.userDigest,
+        ...(input.userDigest ?? {}),
+      };
+
+      const nextEmailEnabled = input.emailEnabled ?? current.emailEnabled;
+      if (nextEmailEnabled && !nextEmailFromAddress) {
+        return {
+          validationError:
+            'emailFromAddress must be a valid email address when emailEnabled is true',
+        } as const;
+      }
+      if (nextAdminDigest.maxWaitMinutes < nextAdminDigest.debounceMinutes) {
+        return {
+          validationError:
+            'adminDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
+        } as const;
+      }
+      if (nextUserDigest.maxWaitMinutes < nextUserDigest.debounceMinutes) {
+        return {
+          validationError:
+            'userDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
+        } as const;
+      }
+
       const next: RawSettings = {
         aiostreamsManifestUrl: nextManifestUrl,
         jellyfinEnabled: input.jellyfinEnabled ?? current.jellyfinEnabled,
@@ -477,6 +922,23 @@ export function createSettingsRouter(
         creditsEnabled: input.creditsEnabled ?? current.creditsEnabled,
         defaultDailyCredits: input.defaultDailyCredits ?? current.defaultDailyCredits,
         serverTimezone: input.serverTimezone ?? current.serverTimezone,
+        emailEnabled: nextEmailEnabled,
+        emailProvider: input.emailProvider ?? current.emailProvider,
+        emailFromAddress: nextEmailFromAddress,
+        emailFromName: nextEmailFromName,
+        resendApiKey: nextResendApiKey,
+        smtpHost: nextSmtpHost,
+        smtpPort: input.smtpPort ?? current.smtpPort,
+        smtpSecure: input.smtpSecure ?? current.smtpSecure,
+        smtpUser: nextSmtpUser,
+        smtpPass: nextSmtpPass,
+        adminEmailRecipients: input.adminEmailRecipients ?? current.adminEmailRecipients,
+        adminDigest: nextAdminDigest,
+        userDigest: nextUserDigest,
+        suppressEmailIfReadInApp:
+          input.suppressEmailIfReadInApp ?? current.suppressEmailIfReadInApp,
+        notifyAdminOnDownloadFailed:
+          input.notifyAdminOnDownloadFailed ?? current.notifyAdminOnDownloadFailed,
       };
 
       for (const [key, value] of Object.entries(next)) {
@@ -484,13 +946,29 @@ export function createSettingsRouter(
       }
 
       return {
+        validationError: null,
         updatedRaw: next,
         creditsEnabledChanged: next.creditsEnabled !== current.creditsEnabled,
-      };
+        digestChangeSet: {
+          admin: !digestConfigsEqual(current.adminDigest, next.adminDigest),
+          user: !digestConfigsEqual(current.userDigest, next.userDigest),
+          timezone: current.serverTimezone !== next.serverTimezone,
+        },
+      } as const;
     });
+
+    if (outcome.validationError) {
+      return c.json({ error: outcome.validationError }, 400);
+    }
+
+    const { updatedRaw, creditsEnabledChanged, digestChangeSet } = outcome;
 
     if (creditsEnabledChanged) {
       onCreditsConfigChanged?.(updatedRaw.creditsEnabled);
+    }
+
+    if (digestChangeSet.admin || digestChangeSet.user || digestChangeSet.timezone) {
+      onDigestSettingsChanged?.(digestChangeSet);
     }
 
     const touchedJellyfinSettings =

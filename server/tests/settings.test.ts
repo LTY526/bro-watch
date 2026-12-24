@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { loadConfig } from '../src/config';
 import { SESSION_COOKIE_NAME } from '../src/auth';
 import { createAppRuntime, type AppRuntime } from '../src/index';
-import { getRawSettings } from '../src/routes/settings';
+import { getKnownSecrets, getRawSettings } from '../src/routes/settings';
 
 const runtimes: AppRuntime[] = [];
 
@@ -388,6 +388,166 @@ describe('Admin Write-Only Settings API', () => {
         body: JSON.stringify(badPayload),
       });
       expect(badRes.status).toBe(400);
+    }
+  });
+
+  test('persists, redacts, and validates notification/email settings, write-only keys, and digest schedules', async () => {
+    const { app, db } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    const initRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    expect(initRes.status).toBe(200);
+    const initSettings = ((await initRes.json()) as { settings: Record<string, unknown> }).settings;
+    expect(initSettings.emailEnabled).toBe(false);
+    expect(initSettings.emailProvider).toBe('resend');
+    expect(initSettings.emailFromAddress).toBeNull();
+    expect(initSettings.emailFromName).toBe('bro-watch');
+    expect(initSettings.hasResendApiKey).toBe(false);
+    expect(initSettings.smtpHost).toBeNull();
+    expect(initSettings.smtpPort).toBe(587);
+    expect(initSettings.smtpSecure).toBe(false);
+    expect(initSettings.smtpUser).toBeNull();
+    expect(initSettings.hasSmtpPassword).toBe(false);
+    expect(initSettings.adminEmailRecipients).toEqual([]);
+    expect(initSettings.adminDigest).toEqual({
+      mode: 'debounce',
+      debounceMinutes: 10,
+      maxWaitMinutes: 60,
+      intervalHours: 4,
+      dailyTime: '09:00',
+    });
+    expect(initSettings.userDigest).toEqual({
+      mode: 'debounce',
+      debounceMinutes: 5,
+      maxWaitMinutes: 30,
+      intervalHours: 4,
+      dailyTime: '09:00',
+    });
+    expect(initSettings.suppressEmailIfReadInApp).toBe(true);
+    expect(initSettings.notifyAdminOnDownloadFailed).toBe(false);
+
+    const noFromRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ emailEnabled: true }),
+    });
+    expect(noFromRes.status).toBe(400);
+
+    const resendSecret = 're_live_super_secret_token_999';
+    const smtpSecret = 'smtp_ultra_secret_password_888';
+
+    const saveRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailProvider: 'smtp',
+        emailFromAddress: 'noreply@example.com',
+        emailFromName: 'Bro Watch Alerts',
+        resendApiKey: resendSecret,
+        smtpHost: 'smtp.example.com',
+        smtpPort: 465,
+        smtpSecure: true,
+        smtpUser: 'mailer@example.com',
+        smtpPass: smtpSecret,
+        adminEmailRecipients: ['Admin@Example.com', 'ops@example.com', 'admin@example.com'],
+        adminDigest: {
+          mode: 'daily',
+          debounceMinutes: 15,
+          maxWaitMinutes: 45,
+          intervalHours: 6,
+          dailyTime: '08:30',
+        },
+        userDigest: {
+          mode: 'interval',
+          debounceMinutes: 0,
+          maxWaitMinutes: 15,
+          intervalHours: 2,
+          dailyTime: '19:45',
+        },
+        suppressEmailIfReadInApp: false,
+        notifyAdminOnDownloadFailed: true,
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain(resendSecret);
+    expect(saveText).not.toContain(smtpSecret);
+
+    const getRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    expect(getRes.status).toBe(200);
+    const getText = await getRes.text();
+    expect(getText).not.toContain(resendSecret);
+    expect(getText).not.toContain(smtpSecret);
+
+    const pub = (JSON.parse(getText) as { settings: Record<string, unknown> }).settings;
+    expect(pub.emailEnabled).toBe(true);
+    expect(pub.emailProvider).toBe('smtp');
+    expect(pub.emailFromAddress).toBe('noreply@example.com');
+    expect(pub.emailFromName).toBe('Bro Watch Alerts');
+    expect(pub.hasResendApiKey).toBe(true);
+    expect(pub.hasSmtpPassword).toBe(true);
+    expect(pub.smtpHost).toBe('smtp.example.com');
+    expect(pub.smtpPort).toBe(465);
+    expect(pub.smtpSecure).toBe(true);
+    expect(pub.smtpUser).toBe('mailer@example.com');
+    expect(pub.adminEmailRecipients).toEqual(['admin@example.com', 'ops@example.com']);
+    expect(pub.suppressEmailIfReadInApp).toBe(false);
+    expect(pub.notifyAdminOnDownloadFailed).toBe(true);
+    expect('resendApiKey' in pub).toBe(false);
+    expect('smtpPass' in pub).toBe(false);
+
+    const secrets = getKnownSecrets(db);
+    expect(secrets).toContain(resendSecret);
+    expect(secrets).toContain(smtpSecret);
+
+    const preserveRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ resendApiKey: '', smtpPass: '', emailProvider: 'resend' }),
+    });
+    expect(preserveRes.status).toBe(200);
+    expect(getRawSettings(db).resendApiKey).toBe(resendSecret);
+    expect(getRawSettings(db).smtpPass).toBe(smtpSecret);
+
+    const clearFromWhileEnabled = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ emailFromAddress: '' }),
+    });
+    expect(clearFromWhileEnabled.status).toBe(400);
+
+    const clearSecretsRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ clearResendApiKey: true, clearSmtpPassword: true }),
+    });
+    expect(clearSecretsRes.status).toBe(200);
+    expect(getRawSettings(db).resendApiKey).toBeNull();
+    expect(getRawSettings(db).smtpPass).toBeNull();
+
+    for (const badPayload of [
+      { resendApiKey: 're_abc', clearResendApiKey: true },
+      { smtpPass: 'secret', clearSmtpPassword: true },
+      { emailFromAddress: 'not-an-email' },
+      { emailFromName: 'Bad\r\nHeader' },
+      { smtpPort: 0 },
+      { smtpPort: 70000 },
+      { adminEmailRecipients: ['invalid-email'] },
+      { adminDigest: { debounceMinutes: 30, maxWaitMinutes: 20 } },
+      { adminDigest: { debounceMinutes: 60 } },
+      { userDigest: { dailyTime: '24:00' } },
+      { userDigest: { dailyTime: '9:00' } },
+      { userDigest: { intervalHours: 0 } },
+      { userDigest: { intervalHours: 25 } },
+      { unknownExtraField: true },
+    ]) {
+      const res = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(badPayload),
+      });
+      expect(res.status).toBe(400);
     }
   });
 });
