@@ -24,6 +24,7 @@ import { SseBroker } from './listeners/sse';
 import { createAioStreamsRouter } from './routes/aiostreams';
 import { createAuthRouter } from './routes/auth';
 import { createCatalogRouter } from './routes/catalog';
+import { createCreditsRouter } from './routes/credits';
 import { createDownloadsRouter } from './routes/downloads';
 import { createFilesRouter } from './routes/files';
 import {
@@ -343,6 +344,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       config,
       downloadManager,
       eventBus,
+      creditsService,
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
@@ -447,7 +449,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.use('/api/*', createCsrfGuard(config));
 
   app.route('/api/auth', createAuthRouter({ db, config, rateLimiter, eventBus }));
-  app.route('/api/users', createUsersRouter({ db, eventBus }));
+  app.route('/api/users', createUsersRouter({ db, eventBus, creditsService }));
+  app.route('/api/credits', createCreditsRouter({ db, creditsService }));
   app.route(
     '/api/settings/test-jellyfin',
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
