@@ -683,6 +683,87 @@ export interface RequestOverlapInfo {
   overlappingItems: Array<{ season: number; episode: number }>;
 }
 
+export interface RequestNotificationTargetDTO {
+  channel: NotificationChannel;
+  target: string;
+}
+
+export type NotificationChannel = 'email';
+
+export type NotificationCategory =
+  | 'request_created'
+  | 'request_resolved'
+  | 'download_failed';
+
+export interface NotificationTargetDTO {
+  id: number;
+  userId: number;
+  channel: string;
+  target: string;
+  label: string | null;
+  isDefault: boolean;
+  receiveAdminAlerts: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NotificationTargetsListResponse {
+  targets: NotificationTargetDTO[];
+  maxPerChannel: number;
+}
+
+export interface NotificationTargetResponse {
+  target: NotificationTargetDTO;
+}
+
+export interface DeleteNotificationTargetResponse {
+  deleted: true;
+  id: number;
+}
+
+export interface CreateNotificationTargetPayload {
+  channel: NotificationChannel;
+  target: string;
+  label?: string | null;
+  isDefault?: boolean;
+  receiveAdminAlerts?: boolean;
+}
+
+export interface UpdateNotificationTargetPayload {
+  label?: string | null;
+  isDefault?: boolean;
+  receiveAdminAlerts?: boolean;
+}
+
+export interface NotificationDTO {
+  id: number;
+  userId: number;
+  category: NotificationCategory;
+  requestId: number | null;
+  title: string;
+  body: string;
+  metadata: Record<string, unknown>;
+  readAt: number | null;
+  createdAt: number;
+}
+
+export interface NotificationsListResponse {
+  notifications: NotificationDTO[];
+  unreadCount: number;
+  pagination: PaginationMeta;
+}
+
+export interface MarkNotificationReadResponse {
+  notification: NotificationDTO;
+  unreadCount: number;
+}
+
+export interface MarkAllNotificationsReadResponse {
+  markedCount: number;
+  unreadCount: number;
+  readAt: number;
+}
+
 export interface RequestDTO {
   id: number;
   userId: number;
@@ -701,6 +782,7 @@ export interface RequestDTO {
   counts: RequestCounts;
   progress: number;
   items: RequestItemDTO[];
+  notifyTargets?: Array<{ channel: string; target: string }>;
   createdAt: number;
   updatedAt: number;
   hasOverlap?: boolean;
@@ -731,6 +813,7 @@ export interface CreateRequestPayload {
   posterUrl?: string | null;
   note?: string | null;
   episodes?: CreateRequestEpisodePayload[];
+  notifyTargets?: RequestNotificationTargetDTO[];
 }
 
 export interface CreateRequestResponse {

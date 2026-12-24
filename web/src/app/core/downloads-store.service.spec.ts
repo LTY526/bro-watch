@@ -7,7 +7,16 @@ import {
   EVENT_SOURCE_FACTORY,
   type EventSourceLike,
 } from './downloads-store.service';
-import type { CreditSummaryDTO, DownloadDTO, MyCreditsResponse, RequestDTO } from './models';
+import type {
+  CreditSummaryDTO,
+  DownloadDTO,
+  MarkAllNotificationsReadResponse,
+  MarkNotificationReadResponse,
+  MyCreditsResponse,
+  NotificationDTO,
+  NotificationsListResponse,
+  RequestDTO,
+} from './models';
 import { QueueStateService } from './queue-state.service';
 
 class MockEventSource implements EventSourceLike {
@@ -136,10 +145,26 @@ function makeCreditSummary(overrides: Partial<CreditSummaryDTO> = {}): CreditSum
   };
 }
 
+function makeNotification(overrides: Partial<NotificationDTO> = {}): NotificationDTO {
+  return {
+    id: 101,
+    userId: 2,
+    category: 'request_resolved',
+    requestId: 10,
+    title: 'Dune: Part Two is now available',
+    body: 'Your request for Dune: Part Two is ready to watch.',
+    metadata: { requestId: 10 },
+    readAt: null,
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
 function createHarness(options: {
   downloadsResponses?: DownloadDTO[][];
   requestsResponses?: RequestDTO[][];
   creditsResponses?: CreditSummaryDTO[];
+  notificationsResponses?: Array<{ notifications: NotificationDTO[]; unreadCount: number }>;
   requestStatusCounts?: Array<{
     all: number;
     pending: number;
@@ -151,10 +176,12 @@ function createHarness(options: {
 }) {
   const createdSources: MockEventSource[] = [];
   const getCalls: string[] = [];
+  const postCalls: string[] = [];
   const deleteCalls: string[] = [];
   let dlCallIdx = 0;
   let reqCallIdx = 0;
   let creditsCallIdx = 0;
+  let notifCallIdx = 0;
 
   const mockApi: Partial<ApiService> = {
     async get<T>(path: string): Promise<T> {
@@ -190,7 +217,45 @@ function createHarness(options: {
         };
         return response as T;
       }
+      if (path === '/api/notifications') {
+        const snap = options.notificationsResponses?.[
+          Math.min(notifCallIdx, (options.notificationsResponses?.length ?? 1) - 1)
+        ] ?? { notifications: [], unreadCount: 0 };
+        notifCallIdx += 1;
+        const response: NotificationsListResponse = {
+          notifications: snap.notifications,
+          unreadCount: snap.unreadCount,
+          pagination: {
+            page: 1,
+            pageSize: 20,
+            total: snap.notifications.length,
+            totalPages: 1,
+          },
+        };
+        return response as T;
+      }
       throw new Error(`Unexpected GET ${path}`);
+    },
+    async post<T>(path: string): Promise<T> {
+      postCalls.push(path);
+      if (path === '/api/notifications/read-all') {
+        const res: MarkAllNotificationsReadResponse = {
+          markedCount: 2,
+          unreadCount: 0,
+          readAt: 1_700_000_500_000,
+        };
+        return res as T;
+      }
+      const match = /^\/api\/notifications\/(\d+)\/read$/.exec(path);
+      if (match) {
+        const id = Number(match[1]);
+        const res: MarkNotificationReadResponse = {
+          notification: makeNotification({ id, readAt: 1_700_000_400_000 }),
+          unreadCount: 1,
+        };
+        return res as T;
+      }
+      throw new Error(`Unexpected POST ${path}`);
     },
     async delete<T>(path: string): Promise<T> {
       deleteCalls.push(path);
@@ -220,6 +285,7 @@ function createHarness(options: {
     queueState: injector.get(QueueStateService),
     createdSources,
     getCalls,
+    postCalls,
     deleteCalls,
   };
 }
@@ -245,7 +311,12 @@ describe('DownloadsStoreService', () => {
 
     expect(createdSources.length).toBe(1);
     expect(createdSources[0].url).toBe('/api/downloads/events');
-    expect(getCalls).toEqual(['/api/downloads', '/api/requests', '/api/credits/me']);
+    expect(getCalls).toEqual([
+      '/api/downloads',
+      '/api/requests',
+      '/api/credits/me',
+      '/api/notifications',
+    ]);
     expect(store.activeDownloads().length).toBe(1);
     expect(store.historyDownloads().length).toBe(1);
     expect(store.requests().length).toBe(1);
@@ -288,7 +359,7 @@ describe('DownloadsStoreService', () => {
 
     expect(createdSources.length).toBe(1);
     expect(createdSources[0].url).toBe('/api/requests/events');
-    expect(getCalls).toEqual(['/api/requests', '/api/credits/me']);
+    expect(getCalls).toEqual(['/api/requests', '/api/credits/me', '/api/notifications']);
     expect(store.downloads()).toEqual([]);
     expect(store.requests().length).toBe(1);
     expect(queueState.activeCount()).toBe(0);
@@ -311,7 +382,7 @@ describe('DownloadsStoreService', () => {
 
     const es = createdSources[0];
     es.emitOpen();
-    expect(getCalls.length).toBe(3);
+    expect(getCalls.length).toBe(4);
     expect(queueState.activeCount()).toBe(1);
 
     // Simulate network drop -> reconnecting
@@ -326,7 +397,7 @@ describe('DownloadsStoreService', () => {
 
     expect(store.connected()).toBe(true);
     expect(store.reconnecting()).toBe(false);
-    expect(getCalls.length).toBe(6);
+    expect(getCalls.length).toBe(8);
     expect(store.activeDownloads().length).toBe(0);
     expect(store.historyDownloads().length).toBe(1);
     expect(store.requests()[0].status).toBe('available');
@@ -497,5 +568,107 @@ describe('DownloadsStoreService', () => {
     expect(store.creditSummary()?.balance).toBe(5);
 
     store.disconnect(true);
+  });
+
+  it('tracks live notifications via SSE (notification.created, notification.read), mark-read actions, reconnect, and logout reset', async () => {
+    const initialNotif = makeNotification({
+      id: 101,
+      userId: 2,
+      title: 'Initial alert',
+      readAt: null,
+      createdAt: 1_700_000_000_000,
+    });
+    const refreshedNotif = makeNotification({
+      id: 103,
+      userId: 2,
+      title: 'Refreshed after reconnect',
+      readAt: null,
+      createdAt: 1_700_000_600_000,
+    });
+
+    const { store, createdSources, getCalls, postCalls } = createHarness({
+      requestsResponses: [[]],
+      notificationsResponses: [
+        { notifications: [initialNotif], unreadCount: 1 },
+        { notifications: [refreshedNotif], unreadCount: 1 },
+      ],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+
+    expect(store.unreadNotificationCount()).toBe(1);
+    expect(store.notifications().map((n) => n.id)).toEqual([101]);
+
+    const es = createdSources[0];
+    es.emitOpen();
+
+    const rev0 = store.notificationsRevision();
+
+    es.emitEvent('notification.created', {
+      userId: 999,
+      notification: makeNotification({ id: 999, userId: 999, title: 'Other user' }),
+      unreadCount: 99,
+    });
+    expect(store.unreadNotificationCount()).toBe(1);
+    expect(store.notifications().map((n) => n.id)).toEqual([101]);
+
+    es.emitEvent('notification.created', {
+      userId: 2,
+      notification: makeNotification({
+        id: 102,
+        userId: 2,
+        title: 'New movie ready',
+        createdAt: 1_700_000_100_000,
+      }),
+      unreadCount: 2,
+    });
+    expect(store.unreadNotificationCount()).toBe(2);
+    expect(store.notifications().map((n) => n.id)).toEqual([102, 101]);
+    expect(store.notificationsRevision()).toBe(rev0 + 1);
+
+    await store.markNotificationRead(102);
+    expect(postCalls).toEqual(['/api/notifications/102/read']);
+    expect(store.unreadNotificationCount()).toBe(1);
+    expect(store.notifications().find((n) => n.id === 102)?.readAt).toBe(1_700_000_400_000);
+
+    es.emitEvent('notification.read', {
+      userId: 2,
+      notificationId: 101,
+      all: false,
+      readAt: 1_700_000_450_000,
+      unreadCount: 0,
+    });
+    expect(store.unreadNotificationCount()).toBe(0);
+    expect(store.notifications().find((n) => n.id === 101)?.readAt).toBe(1_700_000_450_000);
+
+    es.emitEvent('notification.created', {
+      userId: 2,
+      notification: makeNotification({
+        id: 104,
+        userId: 2,
+        title: 'Another alert',
+        createdAt: 1_700_000_460_000,
+      }),
+      unreadCount: 1,
+    });
+    await store.markAllNotificationsRead();
+    expect(postCalls).toEqual(['/api/notifications/102/read', '/api/notifications/read-all']);
+    expect(store.unreadNotificationCount()).toBe(0);
+    expect(store.notifications().every((n) => n.readAt !== null)).toBe(true);
+
+    const revBeforeReconnect = store.notificationsRevision();
+    es.emitError(0);
+    es.emitOpen();
+    await flushMicrotasks();
+
+    expect(getCalls.filter((p) => p === '/api/notifications').length).toBe(2);
+    expect(store.notifications().map((n) => n.id)).toEqual([103]);
+    expect(store.unreadNotificationCount()).toBe(1);
+    expect(store.notificationsRevision() > revBeforeReconnect).toBe(true);
+
+    store.syncForUser(null);
+    expect(store.notifications()).toEqual([]);
+    expect(store.unreadNotificationCount()).toBe(0);
   });
 });

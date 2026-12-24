@@ -43,7 +43,9 @@ import { SearchStateService } from '../core/search-state.service';
 import { ThemeService } from '../core/theme.service';
 import { ToastService } from '../core/toast.service';
 import { BrandMarkComponent } from '../shared/brand-mark.component';
+import { AccountDialogComponent } from './account-dialog.component';
 import { CreditHistoryDialogComponent } from './credit-history-dialog.component';
+import { NotificationBellComponent } from './notification-bell.component';
 
 interface NavItem {
   path: string;
@@ -69,6 +71,8 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
     HlmProgressIndicator,
     NgIcon,
     BrandMarkComponent,
+    NotificationBellComponent,
+    AccountDialogComponent,
     CreditHistoryDialogComponent,
   ],
   viewProviders: [
@@ -210,19 +214,28 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
               class="flex items-center gap-2.5 rounded-md px-2 py-1.5"
               [class.justify-center]="sidebarCollapsed()"
             >
-              <span
-                class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
-                [title]="currentUser.username + ' (' + currentUser.role + ')'"
+              <button
+                type="button"
+                class="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left transition-colors hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                [class.justify-center]="sidebarCollapsed()"
+                [title]="currentUser.username + ' (' + currentUser.role + ') — Account'"
+                (click)="accountSheetOpen.set(true)"
               >
-                {{ userInitial() }}
-              </span>
-              @if (!sidebarCollapsed()) {
-                <div class="min-w-0 flex-1">
-                  <div class="truncate text-xs font-semibold text-foreground">{{ currentUser.username }}</div>
-                  <div class="font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
-                    {{ currentUser.role }}
+                <span
+                  class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground"
+                >
+                  {{ userInitial() }}
+                </span>
+                @if (!sidebarCollapsed()) {
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-xs font-semibold text-foreground">{{ currentUser.username }}</div>
+                    <div class="font-mono text-[10px] uppercase tracking-wide text-muted-foreground">
+                      {{ currentUser.role }}
+                    </div>
                   </div>
-                </div>
+                }
+              </button>
+              @if (!sidebarCollapsed()) {
                 <button
                   hlmBtn
                   type="button"
@@ -327,6 +340,10 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
                     <span class="hidden sm:inline">{{ creditBalanceRatio() }}</span>
                   }
                 </button>
+              }
+
+              @if (auth.user()) {
+                <app-notification-bell />
               }
 
               @if (auth.isAdmin()) {
@@ -512,103 +529,12 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
       </div>
     }
 
-    <!-- Responsive Account Sheet (Bottom Sheet on Mobile, Centered Modal on Desktop) -->
-    @if (accountSheetOpen() && auth.user(); as currentUser) {
-      <div
-        class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs sm:items-center sm:p-4"
-        (click)="accountSheetOpen.set(false)"
-      >
-        <div
-          class="flex w-full max-w-sm flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Account"
-          (click)="$event.stopPropagation()"
-        >
-          <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
-          <div class="flex items-center justify-between border-b border-border px-5 py-3.5">
-            <h2 class="text-sm font-semibold">Account</h2>
-            <button
-              hlmBtn
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label="Close account sheet"
-              (click)="accountSheetOpen.set(false)"
-            >
-              <ng-icon name="lucideX" size="16" />
-            </button>
-          </div>
-          <div class="space-y-4 p-5">
-            <div class="flex items-center gap-3">
-              <span
-                class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-bold text-primary-foreground"
-              >
-                {{ userInitial() }}
-              </span>
-              <div class="min-w-0 flex-1">
-                <div class="truncate text-sm font-semibold">{{ currentUser.username }}</div>
-                <div class="mt-0.5">
-                  <span
-                    hlmBadge
-                    [variant]="currentUser.role === 'admin' ? 'default' : 'secondary'"
-                    class="font-mono text-[10px]"
-                  >
-                    {{ currentUser.role.toUpperCase() }}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            @if (downloadsStore.creditsEnabled() && downloadsStore.creditSummary(); as credits) {
-              <div class="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3.5 py-2.5">
-                <div>
-                  <div class="text-xs font-semibold">Request Credits</div>
-                  <div class="font-mono text-[11px] text-muted-foreground">
-                    @if (credits.unlimited) {
-                      Unlimited (∞)
-                    } @else {
-                      {{ creditBalanceRatio() }} remaining
-                    }
-                  </div>
-                </div>
-                <button
-                  hlmBtn
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  (click)="openCreditHistoryFromAccount()"
-                >
-                  <ng-icon name="lucideCoins" size="14" />
-                  History
-                </button>
-              </div>
-            }
-
-            <div class="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3.5 py-2.5">
-              <div>
-                <div class="text-xs font-semibold">Appearance</div>
-                <div class="text-[11px] text-muted-foreground">
-                  {{ theme.isDark() ? 'Midnight Slate (Dark)' : 'Light Mode' }}
-                </div>
-              </div>
-              <button hlmBtn type="button" variant="outline" size="sm" (click)="theme.toggle()">
-                <ng-icon [name]="theme.isDark() ? 'lucideSun' : 'lucideMoon'" size="14" />
-                {{ theme.isDark() ? 'Light' : 'Dark' }}
-              </button>
-            </div>
-          </div>
-          <div class="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-            <button hlmBtn type="button" variant="outline" (click)="accountSheetOpen.set(false)">
-              Close
-            </button>
-            <button hlmBtn type="button" variant="destructive" (click)="logout()">
-              <ng-icon name="lucideLogOut" size="14" />
-              Sign out
-            </button>
-          </div>
-        </div>
-      </div>
+    @defer (when accountSheetOpen()) {
+      <app-account-dialog
+        [open]="accountSheetOpen()"
+        (closed)="accountSheetOpen.set(false)"
+        (logoutRequested)="logout()"
+      />
     }
 
     @defer (when creditHistoryOpen()) {
@@ -700,11 +626,6 @@ export class ShellComponent implements OnDestroy {
     } catch {
       // Ignore storage write errors
     }
-  }
-
-  protected openCreditHistoryFromAccount(): void {
-    this.accountSheetOpen.set(false);
-    this.creditHistoryOpen.set(true);
   }
 
   protected async logout(): Promise<void> {
