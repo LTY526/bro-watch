@@ -20,6 +20,7 @@ import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideChevronsLeft,
   lucideChevronsRight,
+  lucideCoins,
   lucideDownload,
   lucideInbox,
   lucideLogOut,
@@ -35,12 +36,14 @@ import { HlmButton } from '@spartan-ng/helm/button';
 import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
 import { filter, map, startWith } from 'rxjs';
 import { AuthService } from '../core/auth.service';
+import { formatCreditBalanceRatio } from '../core/credits.utils';
 import { DownloadsStoreService } from '../core/downloads-store.service';
 import { QueueStateService } from '../core/queue-state.service';
 import { SearchStateService } from '../core/search-state.service';
 import { ThemeService } from '../core/theme.service';
 import { ToastService } from '../core/toast.service';
 import { BrandMarkComponent } from '../shared/brand-mark.component';
+import { CreditHistoryDialogComponent } from './credit-history-dialog.component';
 
 interface NavItem {
   path: string;
@@ -66,6 +69,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
     HlmProgressIndicator,
     NgIcon,
     BrandMarkComponent,
+    CreditHistoryDialogComponent,
   ],
   viewProviders: [
     provideIcons({
@@ -79,6 +83,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
       lucideLogOut,
       lucideChevronsLeft,
       lucideChevronsRight,
+      lucideCoins,
       lucideX,
     }),
   ],
@@ -297,6 +302,33 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
             </div>
 
             <div class="flex shrink-0 items-center gap-1.5">
+              @if (downloadsStore.creditsEnabled() && downloadsStore.creditSummary(); as credits) {
+                <button
+                  type="button"
+                  class="flex h-8 items-center gap-1.5 rounded-full border px-2.5 font-mono text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  [class]="
+                    !credits.unlimited && (credits.balance ?? 0) === 0
+                      ? 'border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15'
+                      : 'border-border bg-secondary text-foreground hover:bg-muted'
+                  "
+                  [title]="
+                    credits.unlimited
+                      ? 'Unlimited request credits — view history'
+                      : 'Request credits: ' + creditBalanceRatio() + ' — view history'
+                  "
+                  aria-label="View request credits history"
+                  (click)="creditHistoryOpen.set(true)"
+                >
+                  <ng-icon name="lucideCoins" size="14" class="shrink-0 accent-text" />
+                  @if (credits.unlimited) {
+                    <span>∞</span>
+                  } @else {
+                    <span class="sm:hidden">{{ credits.balance ?? 0 }}</span>
+                    <span class="hidden sm:inline">{{ creditBalanceRatio() }}</span>
+                  }
+                </button>
+              }
+
               @if (auth.isAdmin()) {
                 <button
                   hlmBtn
@@ -528,6 +560,31 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
               </div>
             </div>
 
+            @if (downloadsStore.creditsEnabled() && downloadsStore.creditSummary(); as credits) {
+              <div class="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3.5 py-2.5">
+                <div>
+                  <div class="text-xs font-semibold">Request Credits</div>
+                  <div class="font-mono text-[11px] text-muted-foreground">
+                    @if (credits.unlimited) {
+                      Unlimited (∞)
+                    } @else {
+                      {{ creditBalanceRatio() }} remaining
+                    }
+                  </div>
+                </div>
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  (click)="openCreditHistoryFromAccount()"
+                >
+                  <ng-icon name="lucideCoins" size="14" />
+                  History
+                </button>
+              </div>
+            }
+
             <div class="flex items-center justify-between rounded-xl border border-border bg-muted/35 px-3.5 py-2.5">
               <div>
                 <div class="text-xs font-semibold">Appearance</div>
@@ -553,6 +610,13 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
         </div>
       </div>
     }
+
+    @defer (when creditHistoryOpen()) {
+      <app-credit-history-dialog
+        [open]="creditHistoryOpen()"
+        (closed)="creditHistoryOpen.set(false)"
+      />
+    }
   `,
 })
 export class ShellComponent implements OnDestroy {
@@ -569,6 +633,11 @@ export class ShellComponent implements OnDestroy {
     effect(() => {
       this.downloadsStore.syncForUser(this.auth.user());
     });
+    effect(() => {
+      if (!this.downloadsStore.creditsEnabled() && this.creditHistoryOpen()) {
+        this.creditHistoryOpen.set(false);
+      }
+    });
   }
 
   ngOnDestroy(): void {
@@ -577,6 +646,11 @@ export class ShellComponent implements OnDestroy {
 
   protected readonly sidebarCollapsed = signal<boolean>(this.readCollapsedState());
   protected readonly accountSheetOpen = signal<boolean>(false);
+  protected readonly creditHistoryOpen = signal<boolean>(false);
+
+  protected readonly creditBalanceRatio = computed(() =>
+    formatCreditBalanceRatio(this.downloadsStore.creditSummary()),
+  );
 
   protected readonly discoverItems: readonly NavItem[] = [
     { path: '/search', label: 'Search', icon: 'lucideSearch' },
@@ -628,8 +702,14 @@ export class ShellComponent implements OnDestroy {
     }
   }
 
+  protected openCreditHistoryFromAccount(): void {
+    this.accountSheetOpen.set(false);
+    this.creditHistoryOpen.set(true);
+  }
+
   protected async logout(): Promise<void> {
     this.accountSheetOpen.set(false);
+    this.creditHistoryOpen.set(false);
     this.downloadsStore.disconnect(true);
     this.queueState.reset();
     this.searchState.clear();

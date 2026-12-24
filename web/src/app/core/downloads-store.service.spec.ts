@@ -7,7 +7,7 @@ import {
   EVENT_SOURCE_FACTORY,
   type EventSourceLike,
 } from './downloads-store.service';
-import type { DownloadDTO, RequestDTO } from './models';
+import type { CreditSummaryDTO, DownloadDTO, MyCreditsResponse, RequestDTO } from './models';
 import { QueueStateService } from './queue-state.service';
 
 class MockEventSource implements EventSourceLike {
@@ -121,9 +121,25 @@ function makeRequest(overrides: Partial<RequestDTO> = {}): RequestDTO {
   };
 }
 
+function makeCreditSummary(overrides: Partial<CreditSummaryDTO> = {}): CreditSummaryDTO {
+  return {
+    enabled: true,
+    unlimited: false,
+    balance: 5,
+    dailyAllowance: 5,
+    dailyAllowanceOverride: null,
+    defaultDailyCredits: 5,
+    serverTimezone: 'UTC',
+    lastRefillDay: '2026-12-24',
+    nextRefillAt: Date.UTC(2026, 11, 25, 0, 0, 0),
+    ...overrides,
+  };
+}
+
 function createHarness(options: {
   downloadsResponses?: DownloadDTO[][];
   requestsResponses?: RequestDTO[][];
+  creditsResponses?: CreditSummaryDTO[];
   requestStatusCounts?: Array<{
     all: number;
     pending: number;
@@ -135,8 +151,10 @@ function createHarness(options: {
 }) {
   const createdSources: MockEventSource[] = [];
   const getCalls: string[] = [];
+  const deleteCalls: string[] = [];
   let dlCallIdx = 0;
   let reqCallIdx = 0;
+  let creditsCallIdx = 0;
 
   const mockApi: Partial<ApiService> = {
     async get<T>(path: string): Promise<T> {
@@ -159,7 +177,24 @@ function createHarness(options: {
         reqCallIdx += 1;
         return { requests: list, ...(counts ? { statusCounts: counts } : {}) } as T;
       }
+      if (path === '/api/credits/me') {
+        const summary =
+          options.creditsResponses?.[
+            Math.min(creditsCallIdx, (options.creditsResponses?.length ?? 1) - 1)
+          ] ?? makeCreditSummary();
+        creditsCallIdx += 1;
+        const response: MyCreditsResponse = {
+          ...summary,
+          entries: [],
+          pagination: { page: 1, pageSize: 1, total: 0, totalPages: 1 },
+        };
+        return response as T;
+      }
       throw new Error(`Unexpected GET ${path}`);
+    },
+    async delete<T>(path: string): Promise<T> {
+      deleteCalls.push(path);
+      return { request: makeRequest({ status: 'cancelled' }) } as T;
     },
   };
 
@@ -185,6 +220,7 @@ function createHarness(options: {
     queueState: injector.get(QueueStateService),
     createdSources,
     getCalls,
+    deleteCalls,
   };
 }
 
@@ -209,7 +245,7 @@ describe('DownloadsStoreService', () => {
 
     expect(createdSources.length).toBe(1);
     expect(createdSources[0].url).toBe('/api/downloads/events');
-    expect(getCalls).toEqual(['/api/downloads', '/api/requests']);
+    expect(getCalls).toEqual(['/api/downloads', '/api/requests', '/api/credits/me']);
     expect(store.activeDownloads().length).toBe(1);
     expect(store.historyDownloads().length).toBe(1);
     expect(store.requests().length).toBe(1);
@@ -252,7 +288,7 @@ describe('DownloadsStoreService', () => {
 
     expect(createdSources.length).toBe(1);
     expect(createdSources[0].url).toBe('/api/requests/events');
-    expect(getCalls).toEqual(['/api/requests']);
+    expect(getCalls).toEqual(['/api/requests', '/api/credits/me']);
     expect(store.downloads()).toEqual([]);
     expect(store.requests().length).toBe(1);
     expect(queueState.activeCount()).toBe(0);
@@ -275,7 +311,7 @@ describe('DownloadsStoreService', () => {
 
     const es = createdSources[0];
     es.emitOpen();
-    expect(getCalls.length).toBe(2); // initial /api/downloads + /api/requests
+    expect(getCalls.length).toBe(3);
     expect(queueState.activeCount()).toBe(1);
 
     // Simulate network drop -> reconnecting
@@ -290,7 +326,7 @@ describe('DownloadsStoreService', () => {
 
     expect(store.connected()).toBe(true);
     expect(store.reconnecting()).toBe(false);
-    expect(getCalls.length).toBe(4);
+    expect(getCalls.length).toBe(6);
     expect(store.activeDownloads().length).toBe(0);
     expect(store.historyDownloads().length).toBe(1);
     expect(store.requests()[0].status).toBe('available');
@@ -384,5 +420,82 @@ describe('DownloadsStoreService', () => {
     // Logout resets pendingRequestCount to 0
     store.syncForUser(null);
     expect(store.pendingRequestCount()).toBe(0);
+  });
+
+  it('tracks creditSummary live via /api/credits/me, applyCreditSummary, credits.updated, credits.config_updated, and reconnect', async () => {
+    const { store, createdSources, getCalls } = createHarness({
+      requestsResponses: [[]],
+      creditsResponses: [
+        makeCreditSummary({ enabled: true, balance: 4, dailyAllowance: 5 }),
+        makeCreditSummary({ enabled: false, balance: 4, dailyAllowance: 5 }),
+        makeCreditSummary({ enabled: true, balance: 5, dailyAllowance: 5 }),
+      ],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+
+    expect(store.creditsEnabled()).toBe(true);
+    expect(store.creditSummary()?.balance).toBe(4);
+
+    const es = createdSources[0];
+    es.emitOpen();
+
+    const revBeforeApply = store.creditsRevision();
+    store.applyCreditSummary(makeCreditSummary({ enabled: true, balance: 3, dailyAllowance: 5 }));
+    expect(store.creditSummary()?.balance).toBe(3);
+    expect(store.creditsRevision()).toBe(revBeforeApply + 1);
+
+    es.emitEvent('credits.updated', {
+      userId: 999,
+      creditSummary: makeCreditSummary({ enabled: true, balance: 99, dailyAllowance: 5 }),
+    });
+    expect(store.creditSummary()?.balance).toBe(3);
+
+    es.emitEvent('credits.updated', {
+      userId: 2,
+      creditSummary: makeCreditSummary({ enabled: true, balance: 4, dailyAllowance: 5 }),
+    });
+    expect(store.creditSummary()?.balance).toBe(4);
+
+    es.emitEvent('credits.config_updated', { enabled: false });
+    expect(store.creditsEnabled()).toBe(false);
+    await flushMicrotasks();
+    expect(store.creditsEnabled()).toBe(false);
+    expect(getCalls.filter((p) => p === '/api/credits/me').length).toBe(2);
+
+    es.emitError(0);
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(store.creditsEnabled()).toBe(true);
+    expect(store.creditSummary()?.balance).toBe(5);
+    expect(getCalls.filter((p) => p === '/api/credits/me').length).toBe(3);
+
+    store.syncForUser(null);
+    expect(store.creditSummary()).toBeNull();
+    expect(store.creditsEnabled()).toBe(false);
+  });
+
+  it('refreshes non-admin credits when cancelling a request', async () => {
+    const { store, getCalls, deleteCalls } = createHarness({
+      requestsResponses: [[makeRequest({ id: 77, status: 'pending' })]],
+      creditsResponses: [
+        makeCreditSummary({ balance: 4 }),
+        makeCreditSummary({ balance: 5 }),
+      ],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+    expect(store.creditSummary()?.balance).toBe(4);
+
+    await store.cancelRequest(77);
+    await flushMicrotasks();
+
+    expect(deleteCalls).toEqual(['/api/requests/77']);
+    expect(getCalls.filter((p) => p === '/api/credits/me').length).toBe(2);
+    expect(store.creditSummary()?.balance).toBe(5);
+
+    store.disconnect(true);
   });
 });

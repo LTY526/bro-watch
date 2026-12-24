@@ -1,13 +1,16 @@
 import { Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
 import { ApiService, createIdempotencyKey } from './api.service';
+import { extractCreditSummary } from './credits.utils';
 import type {
   AuthUser,
+  CreditSummaryDTO,
   DeclineRequestPayload,
   DownloadDTO,
   DownloadResponse,
   DownloadStatus,
   DownloadsListResponse,
   FulfillExternalPayload,
+  MyCreditsResponse,
   OkResponse,
   QueueSummaryItem,
   ReopenRequestPayload,
@@ -57,6 +60,15 @@ interface DownloadProgressEventPayload {
   etaSeconds?: number | null;
 }
 
+interface CreditsUpdatedEventPayload {
+  userId?: number;
+  creditSummary?: CreditSummaryDTO;
+}
+
+interface CreditsConfigUpdatedEventPayload {
+  enabled?: boolean;
+}
+
 export function formatSpeedLabel(speedBytes: number): string | undefined {
   if (!Number.isFinite(speedBytes) || speedBytes <= 0) return undefined;
   const mbps = speedBytes / (1024 * 1024);
@@ -95,13 +107,18 @@ export class DownloadsStoreService {
 
   readonly downloads = signal<DownloadDTO[]>([]);
   readonly requests = signal<RequestDTO[]>([]);
+  readonly creditSummary = signal<CreditSummaryDTO | null>(null);
   readonly pendingRequestCount = signal<number>(0);
   readonly requestsRevision = signal<number>(0);
   readonly downloadsHistoryRevision = signal<number>(0);
+  readonly creditsRevision = signal<number>(0);
   readonly connected = signal<boolean>(false);
   readonly reconnecting = signal<boolean>(false);
   readonly loadingDownloads = signal<boolean>(false);
   readonly loadingRequests = signal<boolean>(false);
+  readonly loadingCredits = signal<boolean>(false);
+
+  readonly creditsEnabled = computed(() => this.creditSummary()?.enabled ?? false);
 
   readonly activeDownloads = computed(() =>
     this.downloads().filter((item) => ACTIVE_STATUSES.has(item.status)),
@@ -156,6 +173,8 @@ export class DownloadsStoreService {
     if (clearData) {
       this.downloads.set([]);
       this.requests.set([]);
+      this.creditSummary.set(null);
+      this.loadingCredits.set(false);
       this.pendingRequestCount.set(0);
       this.queueState.reset();
     }
@@ -166,12 +185,53 @@ export class DownloadsStoreService {
     if (!user) return;
 
     if (user.role === 'admin') {
-      await Promise.all([this.refreshDownloads(), this.refreshRequests()]);
+      await Promise.all([
+        this.refreshDownloads(),
+        this.refreshRequests(),
+        this.refreshCredits(),
+      ]);
     } else {
       this.downloads.set([]);
       this.queueState.reset();
-      await this.refreshRequests();
+      await Promise.all([this.refreshRequests(), this.refreshCredits()]);
     }
+  }
+
+  async refreshCredits(): Promise<CreditSummaryDTO | null> {
+    const user = this.activeUser;
+    if (!user) {
+      return null;
+    }
+
+    const gen = this.connectionGeneration;
+    this.loadingCredits.set(true);
+    try {
+      const res = await this.api.get<MyCreditsResponse>('/api/credits/me', {
+        page: 1,
+        pageSize: 1,
+      });
+      if (gen !== this.connectionGeneration) return null;
+      const summary = extractCreditSummary(res);
+      this.creditSummary.set(summary);
+      return summary;
+    } catch {
+      return this.creditSummary();
+    } finally {
+      if (gen === this.connectionGeneration) {
+        this.loadingCredits.set(false);
+      }
+    }
+  }
+
+  applyCreditSummary(summary: CreditSummaryDTO): void {
+    this.creditSummary.set(extractCreditSummary(summary));
+    this.creditsRevision.update((v) => v + 1);
+  }
+
+  applyCreditsConfigEnabled(enabled: boolean): void {
+    this.creditSummary.update((prev) => (prev ? { ...prev, enabled } : prev));
+    this.creditsRevision.update((v) => v + 1);
+    void this.refreshCredits();
   }
 
   async refreshDownloads(): Promise<DownloadDTO[]> {
@@ -268,6 +328,8 @@ export class DownloadsStoreService {
     this.upsertRequest(res.request);
     if (this.activeUser?.role === 'admin') {
       void this.refreshDownloads();
+    } else {
+      void this.refreshCredits();
     }
     return res.request;
   }
@@ -359,6 +421,7 @@ export class DownloadsStoreService {
       if (shouldRefetch) {
         void this.refreshAll();
         this.requestsRevision.update((v) => v + 1);
+        this.creditsRevision.update((v) => v + 1);
         if (user.role === 'admin') {
           this.downloadsHistoryRevision.update((v) => v + 1);
         }
@@ -423,6 +486,40 @@ export class DownloadsStoreService {
         this.scheduleRequestsRefresh();
       });
     }
+
+    es.addEventListener('credits.updated', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleCreditsUpdated(event, user);
+    });
+
+    es.addEventListener('credits.config_updated', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleCreditsConfigUpdated(event);
+    });
+  }
+
+  private handleCreditsUpdated(event: MessageEvent, user: AuthUser): void {
+    let payload: CreditsUpdatedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as CreditsUpdatedEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload || !payload.creditSummary) return;
+    if (typeof payload.userId === 'number' && payload.userId !== user.id) return;
+    if (typeof payload.creditSummary.enabled !== 'boolean') return;
+    this.applyCreditSummary(payload.creditSummary);
+  }
+
+  private handleCreditsConfigUpdated(event: MessageEvent): void {
+    let payload: CreditsConfigUpdatedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as CreditsConfigUpdatedEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload.enabled !== 'boolean') return;
+    this.applyCreditsConfigEnabled(payload.enabled);
   }
 
   private handleDownloadProgress(event: MessageEvent): void {
