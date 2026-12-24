@@ -17,7 +17,7 @@ import {
   buildPaginationMeta,
   type PaginationMeta,
 } from '../routes/pagination';
-import { getKnownSecrets } from '../routes/settings';
+import { getKnownSecrets, getRawSettings } from '../routes/settings';
 import { redactSecrets } from '../security/redact';
 
 export const MAX_NOTIFICATION_TARGETS_PER_CHANNEL = 5;
@@ -369,6 +369,9 @@ export class NotificationsService {
       }),
       this.eventBus.on('request.resolved', (payload) => {
         this.handleRequestResolved(payload);
+      }),
+      this.eventBus.on('download.failed', (payload) => {
+        this.handleDownloadFailed(payload);
       }),
     );
   }
@@ -1043,6 +1046,217 @@ export class NotificationsService {
 
     if (txOutcome.createdEvent) {
       this.eventBus.emit('notification.created', txOutcome.createdEvent);
+    }
+
+    for (const bucket of txOutcome.queuedBuckets) {
+      this.onDeliveriesQueuedFn?.(bucket.channel, bucket.bucketKey, bucket.audience);
+    }
+  }
+
+  private handleDownloadFailed(payload: AppEventMap['download.failed']): void {
+    const settings = getRawSettings(this.db);
+    if (!settings.notifyAdminOnDownloadFailed) {
+      return;
+    }
+
+    const now = this.now();
+
+    interface FailedDownloadDetailRow {
+      id: number;
+      request_id: number | null;
+      media_type: MediaType;
+      title: string;
+      season_key: number;
+      episode_key: number;
+      error_message: string | null;
+    }
+
+    const txOutcome = withImmediateTx(this.db, () => {
+      const download = this.db
+        .query<FailedDownloadDetailRow, [number]>(
+          `SELECT id, request_id, media_type, title, season_key, episode_key, error_message
+           FROM downloads
+           WHERE id = ?`,
+        )
+        .get(payload.downloadId);
+
+      if (!download) {
+        return {
+          createdEvents: [] as Array<{
+            userId: number;
+            notification: NotificationDTO;
+            unreadCount: number;
+          }>,
+          queuedBuckets: [] as Array<{
+            channel: string;
+            bucketKey: string;
+            audience: NotificationAudience;
+          }>,
+        };
+      }
+
+      const admins = this.db
+        .query<{ id: number }, []>("SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC")
+        .all();
+
+      if (admins.length === 0) {
+        return {
+          createdEvents: [],
+          queuedBuckets: [],
+        };
+      }
+
+      const episodeSuffix =
+        download.media_type === 'series' && download.season_key >= 0 && download.episode_key >= 0
+          ? ` S${String(download.season_key).padStart(2, '0')}E${String(download.episode_key).padStart(2, '0')}`
+          : '';
+      const rawErrorText = payload.error || download.error_message || 'Download failed';
+      const errorText = redactSecrets(rawErrorText, getKnownSecrets(this.db, this.config));
+      const title = `Download failed: ${download.title}${episodeSuffix}`;
+      const body = `${download.title}${episodeSuffix} failed: ${errorText}`;
+
+      const metadata = {
+        downloadId: download.id,
+        requestId: download.request_id,
+        title: download.title,
+        mediaType: download.media_type,
+        seasonKey: download.season_key,
+        episodeKey: download.episode_key,
+        error: errorText,
+      };
+      const metadataJson = JSON.stringify(metadata);
+
+      const insertNotifStmt = this.db.query(
+        `INSERT INTO notifications (
+           user_id, category, request_id, title, body, metadata_json, read_at, created_at
+         ) VALUES (?, 'download_failed', ?, ?, ?, ?, NULL, ?)`,
+      );
+
+      const adminNotificationIdByUserId = new Map<number, number>();
+      const createdEvents: Array<{
+        userId: number;
+        notification: NotificationDTO;
+        unreadCount: number;
+      }> = [];
+
+      for (const admin of admins) {
+        const inserted = insertNotifStmt.run(
+          admin.id,
+          download.request_id,
+          title,
+          body,
+          metadataJson,
+          now,
+        );
+        const notifId = Number(inserted.lastInsertRowid);
+        adminNotificationIdByUserId.set(admin.id, notifId);
+        const row = this.db
+          .query<NotificationRow, [number]>('SELECT * FROM notifications WHERE id = ?')
+          .get(notifId)!;
+        createdEvents.push({
+          userId: admin.id,
+          notification: toNotificationDTO(row),
+          unreadCount: this.countUnreadInTx(admin.id),
+        });
+      }
+
+      const savedAdminTargets = this.db
+        .query<{ user_id: number; channel: string; target: string }, []>(
+          `SELECT unt.user_id, unt.channel, unt.target
+           FROM user_notification_targets unt
+           INNER JOIN users u ON u.id = unt.user_id
+           WHERE u.role = 'admin'
+             AND unt.receive_admin_alerts = 1
+           ORDER BY unt.user_id ASC, unt.is_default DESC, unt.created_at ASC, unt.id ASC`,
+        )
+        .all();
+
+      const candidateChannels = new Set<string>(['email']);
+      for (const row of savedAdminTargets) {
+        candidateChannels.add(normalizeNotificationChannel(row.channel));
+      }
+
+      const insertDeliveryStmt = this.db.query(
+        `INSERT INTO notification_deliveries (
+           bucket_key, channel, recipient_user_id, target, notification_id, request_id,
+           event_type, payload_json, status, suppression_reason, created_at, sent_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'download_failed', ?, 'pending', NULL, ?, NULL)`,
+      );
+
+      const queuedBucketKeys = new Set<string>();
+      const queuedBuckets: Array<{
+        channel: string;
+        bucketKey: string;
+        audience: NotificationAudience;
+      }> = [];
+
+      for (const channel of candidateChannels) {
+        if (!this.isChannelEnabledFn(channel)) {
+          continue;
+        }
+
+        const seenTargets = new Set<string>();
+
+        for (const row of savedAdminTargets) {
+          if (normalizeNotificationChannel(row.channel) !== channel) continue;
+          const normalizedTarget = normalizeNotificationTarget(channel, row.target);
+          const dedupeKey = normalizedTarget.toLowerCase();
+          if (seenTargets.has(dedupeKey)) continue;
+          seenTargets.add(dedupeKey);
+
+          const bucketKey = `admin:${row.user_id}:downloads`;
+          const notifId = adminNotificationIdByUserId.get(row.user_id) ?? null;
+          insertDeliveryStmt.run(
+            bucketKey,
+            channel,
+            row.user_id,
+            normalizedTarget,
+            notifId,
+            download.request_id,
+            metadataJson,
+            now,
+          );
+
+          const queueKey = `${channel}:${bucketKey}`;
+          if (!queuedBucketKeys.has(queueKey)) {
+            queuedBucketKeys.add(queueKey);
+            queuedBuckets.push({ channel, bucketKey, audience: 'admin' });
+          }
+        }
+
+        const staticTargets = this.getStaticAdminTargetsFn(channel);
+        for (const rawStaticTarget of staticTargets) {
+          const normalizedTarget = normalizeNotificationTarget(channel, rawStaticTarget);
+          if (normalizedTarget.length === 0) continue;
+          const dedupeKey = normalizedTarget.toLowerCase();
+          if (seenTargets.has(dedupeKey)) continue;
+          seenTargets.add(dedupeKey);
+
+          const bucketKey = 'admin:static:downloads';
+          insertDeliveryStmt.run(
+            bucketKey,
+            channel,
+            null,
+            normalizedTarget,
+            null,
+            download.request_id,
+            metadataJson,
+            now,
+          );
+
+          const queueKey = `${channel}:${bucketKey}`;
+          if (!queuedBucketKeys.has(queueKey)) {
+            queuedBucketKeys.add(queueKey);
+            queuedBuckets.push({ channel, bucketKey, audience: 'admin' });
+          }
+        }
+      }
+
+      return { createdEvents, queuedBuckets };
+    });
+
+    for (const evt of txOutcome.createdEvents) {
+      this.eventBus.emit('notification.created', evt);
     }
 
     for (const bucket of txOutcome.queuedBuckets) {
