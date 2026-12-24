@@ -14,10 +14,13 @@ import {
 } from '../auth';
 import { withImmediateTx, type UserRow } from '../db';
 import type { DomainEventBus } from '../events/bus';
+import { CreditError, CreditsService } from '../services/credits';
+import { parsePaginationQuery } from './pagination';
 
 export interface UsersRouterDeps {
   db: Database;
   eventBus: DomainEventBus;
+  creditsService?: CreditsService;
 }
 
 const createUserSchema = z.object({
@@ -48,6 +51,40 @@ const updateUserSchema = z
     message: 'Provide at least one field to update (role or password)',
   });
 
+const adjustCreditsSchema = z
+  .object({
+    delta: z
+      .number()
+      .int('delta must be an integer')
+      .min(-100000, 'delta must be between -100000 and 100000')
+      .max(100000, 'delta must be between -100000 and 100000')
+      .refine((v) => v !== 0, 'delta must be non-zero'),
+    note: z.string().max(500).nullable().optional(),
+  })
+  .strict();
+
+const updateUserCreditsSchema = z
+  .object({
+    dailyAllowanceOverride: z.number().int().min(0).max(1000).nullable(),
+  })
+  .strict();
+
+function mapCreditError(
+  err: unknown,
+): { status: 400 | 404 | 409; body: Record<string, unknown> } | null {
+  if (err instanceof CreditError) {
+    return {
+      status: err.statusCode,
+      body: {
+        error: err.message,
+        code: err.code,
+        ...(err.details ?? {}),
+      },
+    };
+  }
+  return null;
+}
+
 function parseUserId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) return null;
   const parsed = Number(raw);
@@ -56,6 +93,7 @@ function parseUserId(raw: string): number | null {
 
 export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db, eventBus } = deps;
+  const creditsService = deps.creditsService ?? new CreditsService({ db, eventBus });
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -68,7 +106,16 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
         'SELECT id, username, password_hash, role, created_at, updated_at FROM users ORDER BY id ASC',
       )
       .all();
-    return c.json({ users: rows.map(toPublicUser) }, 200);
+    const summaries = creditsService.getSummariesForUsers(rows);
+    return c.json(
+      {
+        users: rows.map((row) => ({
+          ...toPublicUser(row),
+          credits: summaries.get(row.id)!,
+        })),
+      },
+      200,
+    );
   });
 
   router.post('/', async (c) => {
@@ -106,7 +153,15 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
           .get(id)!;
       });
 
-      return c.json({ user: toPublicUser(created) }, 201);
+      return c.json(
+        {
+          user: {
+            ...toPublicUser(created),
+            credits: creditsService.getUserCreditSummary(created),
+          },
+        },
+        201,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('UNIQUE constraint failed')) {
@@ -207,7 +262,109 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
       });
     }
 
-    return c.json({ user: toPublicUser(outcome.user) }, 200);
+    return c.json(
+      {
+        user: {
+          ...toPublicUser(outcome.user),
+          credits: creditsService.getUserCreditSummary(outcome.user),
+        },
+      },
+      200,
+    );
+  });
+
+  router.get('/:id/credits', (c) => {
+    const targetId = parseUserId(c.req.param('id'));
+    if (targetId === null) {
+      return c.json({ error: 'Invalid user ID' }, 400);
+    }
+
+    const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
+    if (!parsedPagination.ok) {
+      return c.json({ error: parsedPagination.error }, 400);
+    }
+
+    try {
+      const result = creditsService.getUserCreditsById(targetId, parsedPagination.value);
+      return c.json(
+        {
+          ...result.summary,
+          user: result.user,
+          entries: result.entries,
+          pagination: result.pagination,
+        },
+        200,
+      );
+    } catch (err) {
+      const mapped = mapCreditError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/credits/adjust', async (c) => {
+    const targetId = parseUserId(c.req.param('id'));
+    if (targetId === null) {
+      return c.json({ error: 'Invalid user ID' }, 400);
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = adjustCreditsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid credit adjustment payload' },
+        400,
+      );
+    }
+
+    try {
+      const result = creditsService.adjustUserCredits(c.get('user'), targetId, parsed.data);
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = mapCreditError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.patch('/:id/credits', async (c) => {
+    const targetId = parseUserId(c.req.param('id'));
+    if (targetId === null) {
+      return c.json({ error: 'Invalid user ID' }, 400);
+    }
+
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = updateUserCreditsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid credit settings payload' },
+        400,
+      );
+    }
+
+    try {
+      const result = creditsService.setDailyAllowanceOverride(
+        targetId,
+        parsed.data.dailyAllowanceOverride,
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = mapCreditError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
   });
 
   router.delete('/:id', (c) => {

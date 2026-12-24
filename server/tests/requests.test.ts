@@ -289,12 +289,20 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       }),
     });
     expect(movieRes.status).toBe(200);
-    expect(await movieRes.json()).toEqual({
-      request: null,
-      addedCount: 0,
-      skippedDuplicateCount: 0,
-      skippedLibraryCount: 1,
-    });
+    const movieBody = (await movieRes.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedDuplicateCount: number;
+      skippedLibraryCount: number;
+      creditSummary: { balance: number; dailyAllowance: number; unlimited: boolean };
+    };
+    expect(movieBody.request).toBeNull();
+    expect(movieBody.addedCount).toBe(0);
+    expect(movieBody.skippedDuplicateCount).toBe(0);
+    expect(movieBody.skippedLibraryCount).toBe(1);
+    expect(movieBody.creditSummary.balance).toBe(5);
+    expect(movieBody.creditSummary.dailyAllowance).toBe(5);
+    expect(movieBody.creditSummary.unlimited).toBe(false);
     expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests').get()!.c).toBe(0);
 
     // 2) Admin is NEVER restricted from downloading a title already in Jellyfin via /api/downloads
@@ -1499,12 +1507,20 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       }),
     });
     expect(visibleReq.status).toBe(200);
-    expect(await visibleReq.json()).toEqual({
-      request: null,
-      addedCount: 0,
-      skippedDuplicateCount: 0,
-      skippedLibraryCount: 1,
-    });
+    const visibleBody = (await visibleReq.json()) as {
+      request: RequestDTO | null;
+      addedCount: number;
+      skippedDuplicateCount: number;
+      skippedLibraryCount: number;
+      creditSummary: { balance: number; dailyAllowance: number; unlimited: boolean };
+    };
+    expect(visibleBody.request).toBeNull();
+    expect(visibleBody.addedCount).toBe(0);
+    expect(visibleBody.skippedDuplicateCount).toBe(0);
+    expect(visibleBody.skippedLibraryCount).toBe(1);
+    expect(visibleBody.creditSummary.balance).toBe(3);
+    expect(visibleBody.creditSummary.dailyAllowance).toBe(5);
+    expect(visibleBody.creditSummary.unlimited).toBe(false);
   });
 
   test('T12: GET /api/requests supports pagination, global statusCounts, user isolation, legacy limit/offset, and 400 validation', async () => {

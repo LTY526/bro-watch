@@ -29,6 +29,11 @@ import {
 } from '../routes/pagination';
 import { redactSecrets } from '../security/redact';
 import {
+  CreditError,
+  CreditsService,
+  type CreditSummaryDTO,
+} from './credits';
+import {
   ACTIVE_DOWNLOAD_STATUSES,
   DownloadError,
   type DownloadDTO,
@@ -153,6 +158,7 @@ export interface CreateRequestResult {
     addedCount: number;
     skippedDuplicateCount: number;
     skippedLibraryCount: number;
+    creditSummary: CreditSummaryDTO;
   };
 }
 
@@ -231,6 +237,7 @@ export interface RequestsServiceOptions {
   config: AppConfig;
   downloadManager: DownloadManager;
   eventBus: DomainEventBus;
+  creditsService?: CreditsService;
   jellyfinFetch?: typeof fetch;
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   jellyfinDebounceMs?: number;
@@ -312,6 +319,7 @@ export class RequestsService {
   private readonly config: AppConfig;
   private readonly downloadManager: DownloadManager;
   private readonly eventBus: DomainEventBus;
+  private readonly creditsService: CreditsService;
   private readonly jellyfinFetch?: typeof fetch;
   private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   private readonly jellyfinDebounceMs: number;
@@ -322,10 +330,18 @@ export class RequestsService {
     this.config = options.config;
     this.downloadManager = options.downloadManager;
     this.eventBus = options.eventBus;
+    this.now = options.now ?? (() => Date.now());
+    this.creditsService =
+      options.creditsService ??
+      new CreditsService({
+        db: options.db,
+        config: options.config,
+        eventBus: options.eventBus,
+        now: this.now,
+      });
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
-    this.now = options.now ?? (() => Date.now());
   }
 
   private redactUserText(text: string | null | undefined): string | null {
@@ -677,6 +693,8 @@ export class RequestsService {
             statusCode: cached.statusCode as 200 | 201,
             body: cached.body,
             createdRequestId: null as number | null,
+            creditSummaryChanged: false,
+            creditSummary: null as CreditSummaryDTO | null,
           };
         }
       }
@@ -756,11 +774,13 @@ export class RequestsService {
       }
 
       if (netNewItems.length === 0) {
+        const creditState = this.creditsService.getUserCreditSummaryInTx(actor, now);
         const body: CreateRequestResult['body'] = {
           request: null,
           addedCount: 0,
           skippedDuplicateCount,
           skippedLibraryCount,
+          creditSummary: creditState.summary,
         };
         if (scopedKey) {
           this.storeIdempotencyInTx(scopedKey, route, actor.id, requestHash, 200, body, now);
@@ -770,7 +790,20 @@ export class RequestsService {
           statusCode: 200 as const,
           body,
           createdRequestId: null as number | null,
+          creditSummaryChanged: creditState.refilled,
+          creditSummary: creditState.summary,
         };
+      }
+
+      let preRefilled = false;
+      try {
+        const preCheck = this.creditsService.assertSufficientCreditsInTx(actor, now);
+        preRefilled = preCheck.refilled;
+      } catch (err) {
+        if (err instanceof CreditError) {
+          throw new RequestError(err.code, err.message, err.statusCode, err.details);
+        }
+        throw err;
       }
 
       const insertReq = this.db
@@ -813,12 +846,23 @@ export class RequestsService {
         );
       }
 
+      let spendOutcome;
+      try {
+        spendOutcome = this.creditsService.spendForRequestInTx(actor, requestId, now);
+      } catch (err) {
+        if (err instanceof CreditError) {
+          throw new RequestError(err.code, err.message, err.statusCode, err.details);
+        }
+        throw err;
+      }
+
       const createdDto = this.loadRequestDTOById(requestId, actor.role === 'admin')!;
       const body: CreateRequestResult['body'] = {
         request: createdDto,
         addedCount: netNewItems.length,
         skippedDuplicateCount,
         skippedLibraryCount,
+        creditSummary: spendOutcome.summary,
       };
 
       if (scopedKey) {
@@ -830,6 +874,8 @@ export class RequestsService {
         statusCode: 201 as const,
         body,
         createdRequestId: requestId,
+        creditSummaryChanged: spendOutcome.spent || preRefilled || spendOutcome.refilled,
+        creditSummary: spendOutcome.summary,
       };
     });
 
@@ -839,6 +885,13 @@ export class RequestsService {
         userId: actor.id,
         title: safeTitle,
         mediaType: input.mediaType,
+      });
+    }
+
+    if (!txOutcome.replayed && txOutcome.creditSummaryChanged && txOutcome.creditSummary) {
+      this.eventBus.emit('credits.updated', {
+        userId: actor.id,
+        creditSummary: txOutcome.creditSummary,
       });
     }
 
@@ -1305,6 +1358,16 @@ export class RequestsService {
           .run(externalNotes[0]!, requestId);
       }
 
+      const refundOutcome =
+        rollup.status === 'declined'
+          ? this.creditsService.refundForRequestInTx(
+              requestId,
+              admin.id,
+              declineReasons[0] ?? 'Request declined',
+              now,
+            )
+          : { refunded: false, userId: null, summary: null };
+
       // Optional coalesced Jellyfin refresh outbox job inside the SAME transaction
       let jellyfinRefreshQueuedInTx = false;
       if (externalItemIds.length > 0 && options.triggerJellyfinRefresh === true) {
@@ -1351,6 +1414,7 @@ export class RequestsService {
         declinedItemIds,
         declineReasons,
         jellyfinRefreshQueuedInTx,
+        refundOutcome,
       };
     });
 
@@ -1442,6 +1506,17 @@ export class RequestsService {
       status: finalRequest.status,
       counts: { ...finalRequest.counts },
     });
+
+    if (
+      txOutcome.refundOutcome.refunded &&
+      txOutcome.refundOutcome.userId !== null &&
+      txOutcome.refundOutcome.summary
+    ) {
+      this.eventBus.emit('credits.updated', {
+        userId: txOutcome.refundOutcome.userId,
+        creditSummary: txOutcome.refundOutcome.summary,
+      });
+    }
 
     // Emit post-commit events for any overlapping requests auto-linked to these downloads
     if (overlappingUpdates.length > 0) {
@@ -1715,8 +1790,14 @@ export class RequestsService {
         const rollup = recomputeRequestSummary(this.db, requestId, now, {
           forceCancelled: true,
         })!;
+        const refundOutcome = this.creditsService.refundForRequestInTx(
+          requestId,
+          actor.id,
+          'Request cancelled by requester',
+          now,
+        );
         const dto = this.loadRequestDTOById(requestId, false)!;
-        return { dto, rollup, userId: reqRow.user_id };
+        return { dto, rollup, userId: reqRow.user_id, refundOutcome };
       });
 
       this.eventBus.emit('request.updated', {
@@ -1725,6 +1806,17 @@ export class RequestsService {
         status: outcome.rollup.status,
         counts: { ...outcome.rollup.counts },
       });
+
+      if (
+        outcome.refundOutcome.refunded &&
+        outcome.refundOutcome.userId !== null &&
+        outcome.refundOutcome.summary
+      ) {
+        this.eventBus.emit('credits.updated', {
+          userId: outcome.refundOutcome.userId,
+          creditSummary: outcome.refundOutcome.summary,
+        });
+      }
 
       return outcome.dto;
     }
@@ -1814,8 +1906,17 @@ export class RequestsService {
       const rollup = recomputeRequestSummary(this.db, requestId, now, {
         forceCancelled: true,
       })!;
+      const refundOutcome =
+        rollup.counts.available === 0
+          ? this.creditsService.refundForRequestInTx(
+              requestId,
+              actor.id,
+              'Request cancelled by admin',
+              now,
+            )
+          : { refunded: false, userId: null, summary: null };
       const dto = this.loadRequestDTOById(requestId, true)!;
-      return { dto, rollup, userId: reqRow.user_id };
+      return { dto, rollup, userId: reqRow.user_id, refundOutcome };
     });
 
     this.eventBus.emit('request.updated', {
@@ -1824,6 +1925,17 @@ export class RequestsService {
       status: outcome.rollup.status,
       counts: { ...outcome.rollup.counts },
     });
+
+    if (
+      outcome.refundOutcome.refunded &&
+      outcome.refundOutcome.userId !== null &&
+      outcome.refundOutcome.summary
+    ) {
+      this.eventBus.emit('credits.updated', {
+        userId: outcome.refundOutcome.userId,
+        creditSummary: outcome.refundOutcome.summary,
+      });
+    }
 
     return outcome.dto;
   }

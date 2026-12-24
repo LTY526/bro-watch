@@ -202,4 +202,77 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
 
     expect(revokedEvents.filter((e) => e.userId === aliceId).length).toBe(3);
   });
+
+  test('enriches GET, POST, and PATCH /api/users with role-aware credit summaries', async () => {
+    const { app } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    const createUser = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'dana', password: 'DanaPassword123!', role: 'user' }),
+    });
+    expect(createUser.status).toBe(201);
+    const createdBody = (await createUser.json()) as {
+      user: {
+        id: number;
+        role: string;
+        credits: {
+          enabled: boolean;
+          unlimited: boolean;
+          balance: number | null;
+          dailyAllowance: number | null;
+          dailyAllowanceOverride: number | null;
+        };
+      };
+    };
+    expect(createdBody.user.credits.enabled).toBe(true);
+    expect(createdBody.user.credits.unlimited).toBe(false);
+    expect(createdBody.user.credits.balance).toBe(5);
+    expect(createdBody.user.credits.dailyAllowance).toBe(5);
+    expect(createdBody.user.credits.dailyAllowanceOverride).toBeNull();
+
+    const listRes = await app.request('/api/users', { headers: { Cookie: adminCookie } });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      users: Array<{
+        id: number;
+        username: string;
+        role: string;
+        credits: { unlimited: boolean; balance: number | null; dailyAllowance: number | null };
+      }>;
+    };
+    const adminEntry = listBody.users.find((u) => u.username === 'admin')!;
+    const danaEntry = listBody.users.find((u) => u.username === 'dana')!;
+    expect(adminEntry.credits.unlimited).toBe(true);
+    expect(adminEntry.credits.balance).toBeNull();
+    expect(danaEntry.credits.unlimited).toBe(false);
+    expect(danaEntry.credits.balance).toBe(5);
+    expect(danaEntry.credits.dailyAllowance).toBe(5);
+
+    const promoteRes = await app.request(`/api/users/${createdBody.user.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ role: 'admin' }),
+    });
+    expect(promoteRes.status).toBe(200);
+    const promotedBody = (await promoteRes.json()) as {
+      user: { credits: { unlimited: boolean; balance: number | null } };
+    };
+    expect(promotedBody.user.credits.unlimited).toBe(true);
+    expect(promotedBody.user.credits.balance).toBeNull();
+
+    const demoteRes = await app.request(`/api/users/${createdBody.user.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ role: 'user' }),
+    });
+    expect(demoteRes.status).toBe(200);
+    const demotedBody = (await demoteRes.json()) as {
+      user: { credits: { unlimited: boolean; balance: number | null; dailyAllowance: number | null } };
+    };
+    expect(demotedBody.user.credits.unlimited).toBe(false);
+    expect(demotedBody.user.credits.balance).toBe(5);
+    expect(demotedBody.user.credits.dailyAllowance).toBe(5);
+  });
 });

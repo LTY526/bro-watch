@@ -1,4 +1,5 @@
 import { sanitizeErrorMessage } from '../security/redact';
+import type { CreditSummaryDTO } from '../services/credits';
 
 export interface AppEventMap {
   'request.created': {
@@ -63,6 +64,13 @@ export interface AppEventMap {
     userId: number;
     sessionId?: number;
     reason: string;
+  };
+  'credits.updated': {
+    userId: number;
+    creditSummary: CreditSummaryDTO;
+  };
+  'credits.config_updated': {
+    enabled: boolean;
   };
 }
 

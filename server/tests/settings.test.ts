@@ -329,4 +329,65 @@ describe('Admin Write-Only Settings API', () => {
     expect(getRawSettings(db).jellyfinExcludedLibraryIds).toEqual([]);
     expect(getRawSettings(db).jellyfinExcludedTags).toEqual([]);
   });
+
+  test('persists and validates creditsEnabled, defaultDailyCredits, and serverTimezone', async () => {
+    const { app, db } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    const initRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as {
+      settings: {
+        creditsEnabled: boolean;
+        defaultDailyCredits: number;
+        serverTimezone: string;
+      };
+    };
+    expect(initBody.settings.creditsEnabled).toBe(true);
+    expect(initBody.settings.defaultDailyCredits).toBe(5);
+    expect(initBody.settings.serverTimezone).toBe('UTC');
+
+    const updateRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        creditsEnabled: false,
+        defaultDailyCredits: 0,
+        serverTimezone: 'America/New_York',
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updatedBody = (await updateRes.json()) as {
+      settings: {
+        creditsEnabled: boolean;
+        defaultDailyCredits: number;
+        serverTimezone: string;
+      };
+    };
+    expect(updatedBody.settings.creditsEnabled).toBe(false);
+    expect(updatedBody.settings.defaultDailyCredits).toBe(0);
+    expect(updatedBody.settings.serverTimezone).toBe('America/New_York');
+
+    const raw = getRawSettings(db);
+    expect(raw.creditsEnabled).toBe(false);
+    expect(raw.defaultDailyCredits).toBe(0);
+    expect(raw.serverTimezone).toBe('America/New_York');
+
+    for (const badPayload of [
+      { defaultDailyCredits: -1 },
+      { defaultDailyCredits: 1001 },
+      { defaultDailyCredits: 2.5 },
+      { serverTimezone: '' },
+      { serverTimezone: '   ' },
+      { serverTimezone: 'Mars/Olympus_Mons' },
+      { serverTimezone: '+05:00' },
+    ]) {
+      const badRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(badPayload),
+      });
+      expect(badRes.status).toBe(400);
+    }
+  });
 });

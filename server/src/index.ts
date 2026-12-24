@@ -24,6 +24,7 @@ import { SseBroker } from './listeners/sse';
 import { createAioStreamsRouter } from './routes/aiostreams';
 import { createAuthRouter } from './routes/auth';
 import { createCatalogRouter } from './routes/catalog';
+import { createCreditsRouter } from './routes/credits';
 import { createDownloadsRouter } from './routes/downloads';
 import { createFilesRouter } from './routes/files';
 import {
@@ -43,6 +44,7 @@ import {
   type DownloaderAdapter,
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
+import { CreditsService } from './services/credits';
 import { DownloadError, DownloadManager } from './services/downloader';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
@@ -78,6 +80,7 @@ export interface AppRuntimeContext {
   rateLimiter: AuthRateLimiter;
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
+  creditsService: CreditsService;
   downloadManager: DownloadManager;
   requestsService: RequestsService;
   sseBroker: SseBroker;
@@ -99,6 +102,7 @@ export interface CreateAppOptions {
   fetchFn?: FetchLike;
   cinemetaService?: CinemetaService;
   aiostreamsService?: AioStreamsService;
+  creditsService?: CreditsService;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
   requestsService?: RequestsService;
@@ -253,6 +257,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     options.cinemetaService ?? new CinemetaService({ fetchFn: options.fetchFn });
   const aiostreamsService =
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
+  const creditsService =
+    options.creditsService ?? new CreditsService({ db, config, eventBus });
 
   const downloaderAdapter: DownloaderAdapter =
     options.downloaderAdapter ??
@@ -338,6 +344,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       config,
       downloadManager,
       eventBus,
+      creditsService,
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
@@ -369,6 +376,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     rateLimiter,
     cinemetaService,
     aiostreamsService,
+    creditsService,
     downloadManager,
     requestsService,
     sseBroker,
@@ -441,7 +449,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.use('/api/*', createCsrfGuard(config));
 
   app.route('/api/auth', createAuthRouter({ db, config, rateLimiter, eventBus }));
-  app.route('/api/users', createUsersRouter({ db, eventBus }));
+  app.route('/api/users', createUsersRouter({ db, eventBus, creditsService }));
+  app.route('/api/credits', createCreditsRouter({ db, creditsService }));
   app.route(
     '/api/settings/test-jellyfin',
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
@@ -453,6 +462,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
       onDownloaderSettingsChanged: () =>
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
+      onCreditsConfigChanged: (enabled) =>
+        eventBus.emit('credits.config_updated', { enabled }),
     }),
   );
   app.route(
