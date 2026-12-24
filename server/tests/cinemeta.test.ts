@@ -3,6 +3,7 @@ import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
 import { createAppRuntime, type AppRuntime } from '../src/index';
 import {
+  CatalogError,
   CinemetaService,
   type CatalogMetaDTO,
   type CatalogSearchCard,
@@ -570,5 +571,728 @@ describe('Cinemeta Catalog Service & Router', () => {
     expect(minimal.cast).toEqual([]);
     expect(minimal.directors).toEqual([]);
     expect(minimal.writers).toEqual([]);
+  });
+
+  test('discover manifest requires auth, filters browsable catalogs, caches for 6h, and maps failures to 502 without fallback', async () => {
+    let currentTime = 1_750_000_000_000;
+    let manifestCalls = 0;
+    let mode: 'ok' | 'http503' | 'timeout' | 'secretError' = 'ok';
+
+    const fetchFn: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/manifest.json')) {
+        manifestCalls += 1;
+        if (mode === 'http503') {
+          return jsonResponse({ error: 'unavailable' }, 503);
+        }
+        if (mode === 'timeout') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'));
+            });
+          });
+        }
+        if (mode === 'secretError') {
+          throw new Error('upstream failed at https://user:topsecret@v3-cinemeta.strem.io/manifest.json?api_key=leakme123');
+        }
+        return jsonResponse({
+          id: 'com.linvo.cinemeta',
+          catalogs: [
+            {
+              type: 'movie',
+              id: 'top',
+              name: 'Popular',
+              genres: ['Action', 'Sci-Fi'],
+              extra: [
+                { name: 'genre', options: ['Action', 'Sci-Fi', 'Action'] },
+                { name: 'search' },
+                { name: 'skip' },
+              ],
+              extraSupported: ['search', 'genre', 'skip'],
+            },
+            {
+              type: 'series',
+              id: 'top',
+              name: 'Popular',
+              genres: ['Drama', 'Reality-TV'],
+              extra: [{ name: 'genre', options: ['Drama', 'Reality-TV'] }, { name: 'skip' }],
+              extraSupported: ['genre', 'skip'],
+            },
+            {
+              type: 'movie',
+              id: 'imdbRating',
+              name: 'Featured',
+              extra: [{ name: 'genre', options: ['Action', 'Drama'] }, { name: 'skip' }],
+              extraSupported: ['genre', 'skip'],
+            },
+            {
+              type: 'series',
+              id: 'imdbRating',
+              name: 'Featured',
+              genres: ['Crime', 'Thriller'],
+              extraSupported: ['genre', 'skip'],
+            },
+            {
+              type: 'movie',
+              id: 'year',
+              name: 'New',
+              extra: [
+                { name: 'genre', options: ['2026', '2025', '2024'], isRequired: true },
+                { name: 'skip' },
+              ],
+              extraRequired: ['genre'],
+              extraSupported: ['genre', 'skip'],
+            },
+            {
+              type: 'series',
+              id: 'year',
+              name: 'New',
+              extra: [
+                { name: 'genre', options: ['2026', '2025'], isRequired: true },
+                { name: 'skip' },
+              ],
+              extraRequired: ['genre'],
+              extraSupported: ['genre', 'skip'],
+            },
+            {
+              type: 'series',
+              id: 'last-videos',
+              name: 'Last videos',
+              extraRequired: ['lastVideosIds'],
+            },
+            {
+              type: 'series',
+              id: 'calendar-videos',
+              name: 'Calendar videos',
+              extraRequired: ['calendarVideosIds'],
+            },
+            {
+              type: 'channel',
+              id: 'top',
+              name: 'Channels',
+            },
+          ],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const service = new CinemetaService({
+      fetchFn,
+      now: () => currentTime,
+      timeoutMs: 30,
+    });
+    const { app } = makeRuntime({ cinemetaService: service });
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    const createUserRes = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'discoveruser', password: 'ViewerPassword123!', role: 'user' }),
+    });
+    expect(createUserRes.status).toBe(201);
+    const userCookie = await loginAs(app, 'discoveruser', 'ViewerPassword123!');
+
+    // Unauthenticated rejected with 401
+    expect((await app.request('/api/catalog/discover/manifest')).status).toBe(401);
+
+    // Normal user succeeds and gets filtered catalogs (excluding last-videos, calendar-videos, channel)
+    const userRes = await app.request('/api/catalog/discover/manifest', {
+      headers: { Cookie: userCookie },
+    });
+    expect(userRes.status).toBe(200);
+    const body = (await userRes.json()) as {
+      catalogs: Array<{
+        mediaType: string;
+        catalogId: string;
+        name: string;
+        requiresGenre: boolean;
+        genres: string[];
+        supportsSkip: boolean;
+      }>;
+    };
+    expect(manifestCalls).toBe(1);
+    expect(body.catalogs).toEqual([
+      {
+        mediaType: 'movie',
+        catalogId: 'top',
+        name: 'Popular',
+        requiresGenre: false,
+        genres: ['Action', 'Sci-Fi'],
+        supportsSkip: true,
+      },
+      {
+        mediaType: 'series',
+        catalogId: 'top',
+        name: 'Popular',
+        requiresGenre: false,
+        genres: ['Drama', 'Reality-TV'],
+        supportsSkip: true,
+      },
+      {
+        mediaType: 'movie',
+        catalogId: 'imdbRating',
+        name: 'Featured',
+        requiresGenre: false,
+        genres: ['Action', 'Drama'],
+        supportsSkip: true,
+      },
+      {
+        mediaType: 'series',
+        catalogId: 'imdbRating',
+        name: 'Featured',
+        requiresGenre: false,
+        genres: ['Crime', 'Thriller'],
+        supportsSkip: true,
+      },
+      {
+        mediaType: 'movie',
+        catalogId: 'year',
+        name: 'New',
+        requiresGenre: true,
+        genres: ['2026', '2025', '2024'],
+        supportsSkip: true,
+      },
+      {
+        mediaType: 'series',
+        catalogId: 'year',
+        name: 'New',
+        requiresGenre: true,
+        genres: ['2026', '2025'],
+        supportsSkip: true,
+      },
+    ]);
+
+    // Admin hits 6h cache (5h59m later)
+    currentTime += 5 * 60 * 60 * 1000 + 59 * 60 * 1000;
+    const adminCachedRes = await app.request('/api/catalog/discover/manifest', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminCachedRes.status).toBe(200);
+    expect(manifestCalls).toBe(1);
+
+    // Past 6h TTL: refreshes from upstream; if upstream fails, returns 502 (no static fallback per D06)
+    currentTime += 2 * 60 * 1000;
+    mode = 'http503';
+    const failRes = await app.request('/api/catalog/discover/manifest', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(failRes.status).toBe(502);
+    expect(manifestCalls).toBe(2);
+    const failBody = (await failRes.json()) as { error: string; code: string; catalogs?: unknown };
+    expect(failBody.code).toBe('UPSTREAM_ERROR');
+    expect(failBody.catalogs).toBeUndefined();
+
+    // Timeout maps to 502 with UPSTREAM_TIMEOUT
+    mode = 'timeout';
+    const timeoutRes = await app.request('/api/catalog/discover/manifest', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(timeoutRes.status).toBe(502);
+    const timeoutBody = (await timeoutRes.json()) as { code: string };
+    expect(timeoutBody.code).toBe('UPSTREAM_TIMEOUT');
+
+    // Secret-bearing error message is redacted in 502 response
+    mode = 'secretError';
+    const secretRes = await app.request('/api/catalog/discover/manifest', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(secretRes.status).toBe(502);
+    const secretBody = (await secretRes.json()) as { error: string; code: string };
+    expect(secretBody.code).toBe('UPSTREAM_ERROR');
+    expect(secretBody.error).not.toContain('topsecret');
+    expect(secretBody.error).not.toContain('leakme123');
+    expect(secretBody.error).toContain('[REDACTED]');
+  });
+
+  test('discover browse validates input, resolves current year, follows 307 redirects, normalizes/deduplicates items, and caches with LRU+TTL', async () => {
+    let currentTime = Date.parse('2026-06-15T12:00:00.000Z');
+    const requestedUrls: string[] = [];
+    let manifestShouldFail = false;
+
+    const fetchFn: FetchLike = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(url);
+
+      if (url.endsWith('/manifest.json')) {
+        if (manifestShouldFail) {
+          return jsonResponse({ error: 'manifest down' }, 503);
+        }
+        return jsonResponse({
+          catalogs: [
+            {
+              type: 'movie',
+              id: 'year',
+              name: 'New',
+              extra: [{ name: 'genre', options: ['2027', '2026', '2025'], isRequired: true }, { name: 'skip' }],
+            },
+            {
+              type: 'series',
+              id: 'year',
+              name: 'New',
+              extra: [{ name: 'genre', options: ['2026', '2025'], isRequired: true }, { name: 'skip' }],
+            },
+          ],
+        });
+      }
+
+      // Simulate Cinemeta HTTP 307 redirect on /catalog/movie/top.json
+      if (url === 'https://v3-cinemeta.strem.io/catalog/movie/top.json') {
+        return new Response(null, {
+          status: 307,
+          headers: {
+            Location: 'https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json',
+          },
+        });
+      }
+
+      if (url === 'https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'tt15239678',
+              type: 'movie',
+              name: 'Dune: Part Two',
+              releaseInfo: '2024',
+              poster: 'https://images.example.com/dune2.jpg',
+              description: 'Paul Atreides unites with the Fremen.',
+            },
+            {
+              id: 'tmdb:12345',
+              type: 'movie',
+              name: 'Non-IMDb Item',
+              releaseInfo: '2024',
+            },
+            {
+              id: 'tt15239678',
+              type: 'movie',
+              name: 'Dune: Part Two Duplicate',
+              releaseInfo: '2024',
+            },
+            {
+              imdb_id: 'tt0133093',
+              type: 'movie',
+              title: 'The Matrix',
+              year: 1999,
+              poster: 'javascript:alert(1)',
+            },
+          ],
+        });
+      }
+
+      if (url === 'https://v3-cinemeta.strem.io/catalog/movie/top/genre=Sci-Fi&skip=20.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'tt0816692',
+              type: 'movie',
+              name: 'Interstellar',
+              releaseInfo: '2014',
+              poster: 'https://images.example.com/interstellar.jpg',
+            },
+          ],
+        });
+      }
+
+      if (url === 'https://v3-cinemeta.strem.io/catalog/movie/top/skip=5000.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'tt0111161',
+              type: 'movie',
+              name: 'The Shawshank Redemption',
+              releaseInfo: '1994',
+            },
+          ],
+        });
+      }
+
+      if (url === 'https://v3-cinemeta.strem.io/catalog/movie/imdbRating/skip=40.json') {
+        return jsonResponse({ metas: [] });
+      }
+
+      if (url === 'https://v3-cinemeta.strem.io/catalog/movie/year/genre=2027.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'tt2027001',
+              type: 'movie',
+              name: 'Future Hit 2027',
+              releaseInfo: '2027',
+            },
+          ],
+        });
+      }
+
+      if (url === 'https://v3-cinemeta.strem.io/catalog/series/year/genre=2026.json') {
+        return jsonResponse({
+          metas: [
+            {
+              id: 'tt2026002',
+              type: 'series',
+              name: 'Calendar Fallback Show',
+              releaseInfo: '2026–',
+            },
+          ],
+        });
+      }
+
+      if (url.includes('genre=Timeout')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('The operation was aborted', 'AbortError'));
+          });
+        });
+      }
+
+      if (url.includes('genre=Upstream500')) {
+        return jsonResponse({ error: 'boom' }, 500);
+      }
+
+      if (url.includes('genre=Upstream404')) {
+        return jsonResponse({ error: 'not found' }, 404);
+      }
+
+      if (url.includes('genre=SecretLeak')) {
+        throw new Error('socket failed for https://admin:mysecretpw@cinemeta.example.com/catalog?token=secret999');
+      }
+
+      return jsonResponse({ metas: [] }, 200);
+    };
+
+    const service = new CinemetaService({
+      fetchFn,
+      now: () => currentTime,
+      maxCacheEntries: 2,
+      timeoutMs: 30,
+    });
+    const { app } = makeRuntime({ cinemetaService: service });
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    // Unauthenticated rejected with 401
+    expect((await app.request('/api/catalog/discover/browse?type=movie&catalogId=top')).status).toBe(401);
+
+    // Input validation -> 400
+    const badInputs = [
+      '/api/catalog/discover/browse',
+      '/api/catalog/discover/browse?type=anime&catalogId=top',
+      '/api/catalog/discover/browse?type=movie&catalogId=last-videos',
+      '/api/catalog/discover/browse?type=movie&catalogId=unknown',
+      '/api/catalog/discover/browse?type=movie&catalogId=year',
+      '/api/catalog/discover/browse?type=movie&catalogId=year&genre=   ',
+      '/api/catalog/discover/browse?type=movie&catalogId=year&genre=Sci-Fi',
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=-1',
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=5001',
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=1.5',
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=abc',
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=',
+    ];
+    for (const path of badInputs) {
+      const res = await app.request(path, { headers: { Cookie: adminCookie } });
+      expect(res.status).toBe(400);
+    }
+
+    // Follows 307 redirect, filters non-IMDb, deduplicates, sanitizes poster URL
+    const topRes = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(topRes.status).toBe(200);
+    const topBody = (await topRes.json()) as {
+      type: string;
+      catalogId: string;
+      genre: string | null;
+      skip: number;
+      items: CatalogSearchCard[];
+      hasMore: boolean;
+    };
+    expect(topBody).toEqual({
+      type: 'movie',
+      catalogId: 'top',
+      genre: null,
+      skip: 0,
+      items: [
+        {
+          imdbId: 'tt15239678',
+          mediaType: 'movie',
+          title: 'Dune: Part Two',
+          year: '2024',
+          posterUrl: 'https://images.example.com/dune2.jpg',
+          overview: 'Paul Atreides unites with the Fremen.',
+        },
+        {
+          imdbId: 'tt0133093',
+          mediaType: 'movie',
+          title: 'The Matrix',
+          year: '1999',
+          posterUrl: null,
+        },
+      ],
+      hasMore: true,
+    });
+    expect(requestedUrls).toEqual([
+      'https://v3-cinemeta.strem.io/catalog/movie/top.json',
+      'https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json',
+    ]);
+
+    // Cached hit does not call upstream again
+    requestedUrls.length = 0;
+    const topCached = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top&skip=0', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(topCached.status).toBe(200);
+    expect(requestedUrls).toHaveLength(0);
+
+    // Extra path with genre + skip
+    const sciFiRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&genre=Sci-Fi&skip=20',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(sciFiRes.status).toBe(200);
+    const sciFiBody = (await sciFiRes.json()) as {
+      genre: string | null;
+      skip: number;
+      items: CatalogSearchCard[];
+      hasMore: boolean;
+    };
+    expect(sciFiBody.genre).toBe('Sci-Fi');
+    expect(sciFiBody.skip).toBe(20);
+    expect(sciFiBody.items.map((i) => i.imdbId)).toEqual(['tt0816692']);
+    expect(sciFiBody.hasMore).toBe(true);
+    expect(requestedUrls).toEqual([
+      'https://v3-cinemeta.strem.io/catalog/movie/top/genre=Sci-Fi&skip=20.json',
+    ]);
+
+    // Skip at max boundary (5000) returns hasMore: false; empty page returns hasMore: false
+    requestedUrls.length = 0;
+    const maxSkipRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=5000',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(maxSkipRes.status).toBe(200);
+    const maxSkipBody = (await maxSkipRes.json()) as { hasMore: boolean; items: CatalogSearchCard[] };
+    expect(maxSkipBody.items).toHaveLength(1);
+    expect(maxSkipBody.hasMore).toBe(false);
+
+    // LRU eviction (maxCacheEntries = 2): top(skip=0) was evicted after Sci-Fi + skip=5000
+    requestedUrls.length = 0;
+    const topRefetched = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(topRefetched.status).toBe(200);
+    expect(requestedUrls).toHaveLength(2); // original + 307 target
+
+    // Empty page -> hasMore: false
+    const emptyRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=imdbRating&skip=40',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyBody = (await emptyRes.json()) as { items: CatalogSearchCard[]; hasMore: boolean };
+    expect(emptyBody.items).toEqual([]);
+    expect(emptyBody.hasMore).toBe(false);
+
+    // "current" year resolves to newest year from live manifest (2027)
+    requestedUrls.length = 0;
+    const yearManifestRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=year&genre=current',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(yearManifestRes.status).toBe(200);
+    const yearManifestBody = (await yearManifestRes.json()) as {
+      genre: string | null;
+      items: CatalogSearchCard[];
+    };
+    expect(yearManifestBody.genre).toBe('2027');
+    expect(yearManifestBody.items.map((i) => i.imdbId)).toEqual(['tt2027001']);
+
+    // When manifest is unavailable, "current" year falls back to current calendar year (2026 from fixed clock)
+    service.clearCache();
+    manifestShouldFail = true;
+    requestedUrls.length = 0;
+    const yearFallbackRes = await app.request(
+      '/api/catalog/discover/browse?type=series&catalogId=year&genre=current',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(yearFallbackRes.status).toBe(200);
+    const yearFallbackBody = (await yearFallbackRes.json()) as {
+      genre: string | null;
+      items: CatalogSearchCard[];
+    };
+    expect(yearFallbackBody.genre).toBe('2026');
+    expect(yearFallbackBody.items.map((i) => i.imdbId)).toEqual(['tt2026002']);
+
+    // TTL expiry after 30 minutes refreshes cache
+    requestedUrls.length = 0;
+    currentTime += 31 * 60 * 1000;
+    const expiredRes = await app.request(
+      '/api/catalog/discover/browse?type=series&catalogId=year&genre=2026',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(expiredRes.status).toBe(200);
+    expect(requestedUrls).toEqual([
+      'https://v3-cinemeta.strem.io/catalog/series/year/genre=2026.json',
+    ]);
+
+    // Upstream errors/timeouts/404 map cleanly to 502 with redacted error messages
+    const timeoutRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&genre=Timeout',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(timeoutRes.status).toBe(502);
+    expect(((await timeoutRes.json()) as { code: string }).code).toBe('UPSTREAM_TIMEOUT');
+
+    const upstream500Res = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&genre=Upstream500',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(upstream500Res.status).toBe(502);
+
+    const upstream404Res = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&genre=Upstream404',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(upstream404Res.status).toBe(502);
+
+    const secretErrRes = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&genre=SecretLeak',
+      { headers: { Cookie: adminCookie } },
+    );
+    expect(secretErrRes.status).toBe(502);
+    const secretErrBody = (await secretErrRes.json()) as { error: string; code: string };
+    expect(secretErrBody.code).toBe('UPSTREAM_ERROR');
+    expect(secretErrBody.error).not.toContain('mysecretpw');
+    expect(secretErrBody.error).not.toContain('secret999');
+    expect(secretErrBody.error).toContain('[REDACTED]');
+  });
+
+  test('CinemetaService handles malformed payloads, redirect guards, direct validation, and normal user browse access', async () => {
+    let scenario:
+      | 'invalidManifest'
+      | 'invalidBrowse'
+      | 'redirectLoop'
+      | 'badRedirectProto'
+      | 'missingRedirectLocation'
+      | 'ok' = 'invalidManifest';
+
+    const fetchFn: FetchLike = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (scenario === 'invalidManifest') {
+        return jsonResponse({ id: 'broken' }, 200);
+      }
+      if (scenario === 'invalidBrowse') {
+        return jsonResponse({ notMetas: true }, 200);
+      }
+      if (scenario === 'redirectLoop') {
+        return new Response(null, { status: 307, headers: { Location: url } });
+      }
+      if (scenario === 'badRedirectProto') {
+        return new Response(null, { status: 307, headers: { Location: 'file:///etc/passwd' } });
+      }
+      if (scenario === 'missingRedirectLocation') {
+        return new Response(null, { status: 307 });
+      }
+      if (url.endsWith('/manifest.json')) {
+        return jsonResponse({
+          catalogs: [
+            {
+              type: 'movie',
+              id: 'top',
+              name: 'Popular',
+              extra: [{ name: 'genre', options: ['Action'] }, { name: 'skip' }],
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        metas: [
+          {
+            id: 'tt0468569',
+            type: 'movie',
+            name: 'The Dark Knight',
+            releaseInfo: '2008',
+          },
+        ],
+      });
+    };
+
+    const service = new CinemetaService({ fetchFn });
+
+    // Malformed manifest -> 502 CatalogError
+    await expect(service.getDiscoverManifest()).rejects.toMatchObject({
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+    });
+
+    // Malformed browse payload -> 502 CatalogError
+    scenario = 'invalidBrowse';
+    await expect(service.browseCatalog({ type: 'movie', catalogId: 'top' })).rejects.toMatchObject({
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+    });
+
+    // Redirect loop -> 502
+    scenario = 'redirectLoop';
+    await expect(service.browseCatalog({ type: 'movie', catalogId: 'top' })).rejects.toMatchObject({
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+    });
+
+    // Invalid redirect protocol -> 502
+    scenario = 'badRedirectProto';
+    await expect(service.browseCatalog({ type: 'movie', catalogId: 'top' })).rejects.toMatchObject({
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+    });
+
+    // Missing Location header on redirect -> 502
+    scenario = 'missingRedirectLocation';
+    await expect(service.browseCatalog({ type: 'movie', catalogId: 'top' })).rejects.toMatchObject({
+      status: 502,
+      code: 'UPSTREAM_ERROR',
+    });
+
+    // Direct service validation errors -> 400
+    scenario = 'ok';
+    for (const invalidOpts of [
+      { type: 'movie', catalogId: 'top', skip: -5 },
+      { type: 'movie', catalogId: 'top', skip: 1.25 },
+      { type: 'movie', catalogId: 'top', skip: 5001 },
+      { type: 'movie', catalogId: 'year', genre: '1800' },
+      { type: 'movie', catalogId: 'year', genre: '2200' },
+      { type: 'movie', catalogId: 'top', genre: 'Bad\u0000Genre' },
+      { type: 'movie', catalogId: 'top', genre: 'a'.repeat(101) },
+    ]) {
+      try {
+        await service.browseCatalog(invalidOpts);
+        throw new Error('Expected browseCatalog to throw');
+      } catch (err) {
+        expect(err).toBeInstanceOf(CatalogError);
+        expect((err as CatalogError).status).toBe(400);
+      }
+    }
+
+    // Mutating returned manifest array does not corrupt cached manifest
+    const manifest1 = await service.getDiscoverManifest();
+    manifest1.catalogs[0]?.genres.push('Injected');
+    const manifest2 = await service.getDiscoverManifest();
+    expect(manifest2.catalogs[0]?.genres).toEqual(['Action']);
+
+    // Normal user can call /api/catalog/discover/browse
+    const { app } = makeRuntime({ cinemetaService: service });
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+    const createUserRes = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'browseuser', password: 'ViewerPassword123!', role: 'user' }),
+    });
+    expect(createUserRes.status).toBe(201);
+    const userCookie = await loginAs(app, 'browseuser', 'ViewerPassword123!');
+
+    const userBrowse = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top', {
+      headers: { Cookie: userCookie },
+    });
+    expect(userBrowse.status).toBe(200);
+    const userBrowseBody = (await userBrowse.json()) as { items: CatalogSearchCard[] };
+    expect(userBrowseBody.items.map((item) => item.imdbId)).toEqual(['tt0468569']);
   });
 });

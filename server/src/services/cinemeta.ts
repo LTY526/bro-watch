@@ -2,18 +2,30 @@ import { sanitizeErrorMessage } from '../security/redact';
 
 export const DEFAULT_CINEMETA_BASE_URL = 'https://v3-cinemeta.strem.io';
 export const DEFAULT_CINEMETA_CACHE_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_CINEMETA_MANIFEST_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_CINEMETA_BROWSE_CACHE_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_CINEMETA_MAX_CACHE_ENTRIES = 256;
 export const DEFAULT_CINEMETA_TIMEOUT_MS = 10_000;
 export const DEFAULT_CINEMETA_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+export const MAX_DISCOVER_SKIP = 5000;
+export const MAX_DISCOVER_GENRE_LENGTH = 100;
+const MAX_CINEMETA_REDIRECTS = 5;
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
 
 export const IMDB_ID_PATTERN = /^tt\d+$/;
 
 export type CatalogMediaType = 'movie' | 'series';
 export type CatalogSearchType = 'all' | CatalogMediaType;
+export type DiscoverCatalogId = 'top' | 'imdbRating' | 'year';
+
+export const DISCOVER_CATALOG_IDS: readonly DiscoverCatalogId[] = ['top', 'imdbRating', 'year'];
 
 export type CatalogErrorCode =
   | 'INVALID_QUERY'
   | 'INVALID_MEDIA_TYPE'
+  | 'INVALID_CATALOG_ID'
+  | 'INVALID_GENRE'
+  | 'INVALID_SKIP'
   | 'UNSUPPORTED_ID'
   | 'NOT_FOUND'
   | 'UPSTREAM_TIMEOUT'
@@ -38,6 +50,35 @@ export interface CatalogSearchCard {
   year: string | null;
   posterUrl: string | null;
   overview?: string;
+}
+
+export interface DiscoverCatalogDefinition {
+  mediaType: CatalogMediaType;
+  catalogId: DiscoverCatalogId;
+  name: string;
+  requiresGenre: boolean;
+  genres: string[];
+  supportsSkip: boolean;
+}
+
+export interface DiscoverManifestResult {
+  catalogs: DiscoverCatalogDefinition[];
+}
+
+export interface DiscoverBrowseOptions {
+  type: string;
+  catalogId: string;
+  genre?: string | null;
+  skip?: number;
+}
+
+export interface DiscoverBrowseResult {
+  type: CatalogMediaType;
+  catalogId: DiscoverCatalogId;
+  genre: string | null;
+  skip: number;
+  items: CatalogSearchCard[];
+  hasMore: boolean;
 }
 
 export interface CatalogEpisodeDTO {
@@ -86,10 +127,28 @@ export interface CinemetaServiceOptions {
   baseUrl?: string;
   fetchFn?: FetchLike;
   cacheTtlMs?: number;
+  manifestCacheTtlMs?: number;
+  browseCacheTtlMs?: number;
   maxCacheEntries?: number;
   timeoutMs?: number;
   maxResponseBytes?: number;
   now?: () => number;
+}
+
+interface RawCinemetaManifestExtra {
+  name?: unknown;
+  options?: unknown;
+  isRequired?: unknown;
+}
+
+interface RawCinemetaManifestCatalog {
+  type?: unknown;
+  id?: unknown;
+  name?: unknown;
+  genres?: unknown;
+  extra?: unknown;
+  extraSupported?: unknown;
+  extraRequired?: unknown;
 }
 
 interface CacheEntry<T> {
@@ -153,6 +212,34 @@ export function isValidCatalogMediaType(value: string): value is CatalogMediaTyp
 
 export function isValidCatalogSearchType(value: string): value is CatalogSearchType {
   return value === 'all' || value === 'movie' || value === 'series';
+}
+
+export function isValidDiscoverCatalogId(value: string): value is DiscoverCatalogId {
+  return value === 'top' || value === 'imdbRating' || value === 'year';
+}
+
+function defaultDiscoverCatalogName(catalogId: DiscoverCatalogId): string {
+  switch (catalogId) {
+    case 'top':
+      return 'Popular';
+    case 'imdbRating':
+      return 'Featured';
+    case 'year':
+      return 'New';
+  }
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of raw) {
+    const normalized = normalizeDisplayText(entry);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
 }
 
 function sanitizeHttpUrl(raw: unknown): string | null {
@@ -376,11 +463,14 @@ export class CinemetaService {
   private readonly baseUrl: string;
   private readonly fetchFn: FetchLike;
   private readonly cacheTtlMs: number;
+  private readonly manifestCacheTtlMs: number;
+  private readonly browseCacheTtlMs: number;
   private readonly maxCacheEntries: number;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly now: () => number;
   private readonly cache = new Map<string, CacheEntry<unknown>>();
+  private manifestCache: CacheEntry<DiscoverManifestResult> | null = null;
 
   constructor(options: CinemetaServiceOptions = {}) {
     const rawBase = (options.baseUrl ?? DEFAULT_CINEMETA_BASE_URL).trim();
@@ -391,6 +481,9 @@ export class CinemetaService {
     this.baseUrl = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, '')}`;
     this.fetchFn = options.fetchFn ?? fetch;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CINEMETA_CACHE_TTL_MS;
+    this.manifestCacheTtlMs =
+      options.manifestCacheTtlMs ?? DEFAULT_CINEMETA_MANIFEST_CACHE_TTL_MS;
+    this.browseCacheTtlMs = options.browseCacheTtlMs ?? DEFAULT_CINEMETA_BROWSE_CACHE_TTL_MS;
     this.maxCacheEntries = Math.max(1, options.maxCacheEntries ?? DEFAULT_CINEMETA_MAX_CACHE_ENTRIES);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CINEMETA_TIMEOUT_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_CINEMETA_MAX_RESPONSE_BYTES;
@@ -399,6 +492,7 @@ export class CinemetaService {
 
   clearCache(): void {
     this.cache.clear();
+    this.manifestCache = null;
   }
 
   private getCached<T>(key: string): T | undefined {
@@ -414,8 +508,8 @@ export class CinemetaService {
     return entry.value as T;
   }
 
-  private setCached<T>(key: string, value: T): void {
-    if (this.cacheTtlMs <= 0) return;
+  private setCached<T>(key: string, value: T, ttlMs: number = this.cacheTtlMs): void {
+    if (ttlMs <= 0) return;
     if (this.cache.has(key)) {
       this.cache.delete(key);
     }
@@ -426,22 +520,85 @@ export class CinemetaService {
     }
     this.cache.set(key, {
       value,
-      expiresAt: this.now() + this.cacheTtlMs,
+      expiresAt: this.now() + ttlMs,
     });
   }
 
-  private async fetchJson(url: string): Promise<unknown> {
+  private async fetchJson(
+    url: string,
+    options?: { treat404AsNotFound?: boolean },
+  ): Promise<unknown> {
+    const treat404AsNotFound = options?.treat404AsNotFound ?? true;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
     try {
-      const response = await this.fetchFn(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
+      let currentUrl = url;
+      let response: Response | null = null;
 
-      if (response.status === 404) {
+      for (let hop = 0; hop <= MAX_CINEMETA_REDIRECTS; hop += 1) {
+        const res = await this.fetchFn(currentUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+
+        if (REDIRECT_STATUS_CODES.has(res.status)) {
+          const location = res.headers.get('location')?.trim();
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore cancellation error
+          }
+          if (!location) {
+            throw new CatalogError(
+              502,
+              'UPSTREAM_ERROR',
+              'Catalog upstream returned a redirect without a Location header',
+            );
+          }
+          if (hop === MAX_CINEMETA_REDIRECTS) {
+            throw new CatalogError(
+              502,
+              'UPSTREAM_ERROR',
+              'Catalog upstream exceeded maximum redirects',
+            );
+          }
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(location, currentUrl);
+          } catch {
+            throw new CatalogError(
+              502,
+              'UPSTREAM_ERROR',
+              'Catalog upstream returned an invalid redirect target',
+            );
+          }
+          if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+            throw new CatalogError(
+              502,
+              'UPSTREAM_ERROR',
+              'Catalog upstream returned an invalid redirect target',
+            );
+          }
+          currentUrl = nextUrl.toString();
+          continue;
+        }
+
+        response = res;
+        break;
+      }
+
+      if (!response) {
+        throw new CatalogError(
+          502,
+          'UPSTREAM_ERROR',
+          'Catalog upstream exceeded maximum redirects',
+        );
+      }
+
+      if (treat404AsNotFound && response.status === 404) {
         throw new CatalogError(404, 'NOT_FOUND', 'Catalog title not found');
       }
       if (!response.ok) {
@@ -478,21 +635,23 @@ export class CinemetaService {
     }
   }
 
-  private async fetchCatalogSlice(mediaType: CatalogMediaType, query: string): Promise<CatalogSearchCard[]> {
-    const encoded = encodeURIComponent(query);
-    const url = `${this.baseUrl}/catalog/${mediaType}/top/search=${encoded}.json`;
-    const payload = (await this.fetchJson(url)) as { metas?: unknown };
-    const metas = Array.isArray(payload?.metas) ? (payload.metas as RawCinemetaMetaItem[]) : [];
-
+  private normalizeMetaItemsToCards(
+    mediaType: CatalogMediaType,
+    rawMetas: unknown,
+  ): CatalogSearchCard[] {
+    const metas = Array.isArray(rawMetas) ? (rawMetas as RawCinemetaMetaItem[]) : [];
+    const seen = new Set<string>();
     const cards: CatalogSearchCard[] = [];
+
     for (const item of metas) {
       if (!item || typeof item !== 'object') continue;
       const imdbId = extractImdbId(item);
-      if (!imdbId) continue;
+      if (!imdbId || seen.has(imdbId)) continue;
 
       const title = normalizeOptionalString(item.name) ?? normalizeOptionalString(item.title);
       if (!title) continue;
 
+      seen.add(imdbId);
       const overview = normalizeOptionalString(item.description);
       const card: CatalogSearchCard = {
         imdbId,
@@ -505,6 +664,250 @@ export class CinemetaService {
       cards.push(card);
     }
     return cards;
+  }
+
+  private async fetchCatalogSlice(mediaType: CatalogMediaType, query: string): Promise<CatalogSearchCard[]> {
+    const encoded = encodeURIComponent(query);
+    const url = `${this.baseUrl}/catalog/${mediaType}/top/search=${encoded}.json`;
+    const payload = (await this.fetchJson(url)) as { metas?: unknown };
+    return this.normalizeMetaItemsToCards(mediaType, payload?.metas);
+  }
+
+  async getDiscoverManifest(): Promise<DiscoverManifestResult> {
+    if (this.manifestCache && this.now() < this.manifestCache.expiresAt) {
+      return {
+        catalogs: this.manifestCache.value.catalogs.map((catalog) => ({
+          ...catalog,
+          genres: [...catalog.genres],
+        })),
+      };
+    }
+
+    const url = `${this.baseUrl}/manifest.json`;
+    const payload = (await this.fetchJson(url, { treat404AsNotFound: false })) as {
+      catalogs?: unknown;
+    };
+
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.catalogs)) {
+      throw new CatalogError(502, 'UPSTREAM_ERROR', 'Catalog upstream manifest is invalid');
+    }
+
+    const seen = new Set<string>();
+    const catalogs: DiscoverCatalogDefinition[] = [];
+
+    for (const entry of payload.catalogs) {
+      if (!entry || typeof entry !== 'object') continue;
+      const raw = entry as RawCinemetaManifestCatalog;
+      const rawType = typeof raw.type === 'string' ? raw.type.trim().toLowerCase() : '';
+      const rawId = typeof raw.id === 'string' ? raw.id.trim() : '';
+
+      if (!isValidCatalogMediaType(rawType) || !isValidDiscoverCatalogId(rawId)) {
+        continue;
+      }
+
+      const key = `${rawType}:${rawId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const extras = Array.isArray(raw.extra)
+        ? (raw.extra.filter(
+            (item): item is RawCinemetaManifestExtra => Boolean(item && typeof item === 'object'),
+          ) as RawCinemetaManifestExtra[])
+        : [];
+      const genreExtra = extras.find((item) => item.name === 'genre');
+      const skipExtra = extras.find((item) => item.name === 'skip');
+
+      const extraSupported = Array.isArray(raw.extraSupported)
+        ? raw.extraSupported.filter((item): item is string => typeof item === 'string')
+        : [];
+      const extraRequired = Array.isArray(raw.extraRequired)
+        ? raw.extraRequired.filter((item): item is string => typeof item === 'string')
+        : [];
+
+      const genresFromExtra = normalizeStringList(genreExtra?.options);
+      const genres = genresFromExtra.length > 0 ? genresFromExtra : normalizeStringList(raw.genres);
+
+      const requiresGenre =
+        rawId === 'year' ||
+        genreExtra?.isRequired === true ||
+        extraRequired.includes('genre');
+
+      const supportsSkip = skipExtra !== undefined || extraSupported.includes('skip');
+
+      catalogs.push({
+        mediaType: rawType,
+        catalogId: rawId,
+        name: normalizeDisplayText(raw.name) ?? defaultDiscoverCatalogName(rawId),
+        requiresGenre,
+        genres,
+        supportsSkip,
+      });
+    }
+
+    const result: DiscoverManifestResult = { catalogs };
+    if (this.manifestCacheTtlMs > 0) {
+      this.manifestCache = {
+        value: result,
+        expiresAt: this.now() + this.manifestCacheTtlMs,
+      };
+    }
+
+    return {
+      catalogs: result.catalogs.map((catalog) => ({
+        ...catalog,
+        genres: [...catalog.genres],
+      })),
+    };
+  }
+
+  private async resolveCurrentYear(mediaType: CatalogMediaType): Promise<string> {
+    try {
+      const manifest = await this.getDiscoverManifest();
+      const yearCatalog = manifest.catalogs.find(
+        (catalog) => catalog.mediaType === mediaType && catalog.catalogId === 'year',
+      );
+      let newestYear: number | null = null;
+      if (yearCatalog) {
+        for (const candidate of yearCatalog.genres) {
+          if (/^\d{4}$/.test(candidate)) {
+            const parsed = Number(candidate);
+            if (parsed >= 1880 && parsed <= 2100 && (newestYear === null || parsed > newestYear)) {
+              newestYear = parsed;
+            }
+          }
+        }
+      }
+      if (newestYear !== null) {
+        return String(newestYear);
+      }
+    } catch {
+      // Fall back to current calendar year if live manifest lookup is unavailable
+    }
+
+    return String(new Date(this.now()).getUTCFullYear());
+  }
+
+  async browseCatalog(options: DiscoverBrowseOptions): Promise<DiscoverBrowseResult> {
+    const type = options.type.trim().toLowerCase();
+    if (!isValidCatalogMediaType(type)) {
+      throw new CatalogError(400, 'INVALID_MEDIA_TYPE', 'Media type must be movie or series');
+    }
+
+    const catalogId = options.catalogId.trim();
+    if (!isValidDiscoverCatalogId(catalogId)) {
+      throw new CatalogError(
+        400,
+        'INVALID_CATALOG_ID',
+        'Catalog ID must be one of: top, imdbRating, year',
+      );
+    }
+
+    const skip = options.skip ?? 0;
+    if (
+      typeof skip !== 'number' ||
+      !Number.isInteger(skip) ||
+      skip < 0 ||
+      skip > MAX_DISCOVER_SKIP
+    ) {
+      throw new CatalogError(
+        400,
+        'INVALID_SKIP',
+        `Skip must be an integer between 0 and ${MAX_DISCOVER_SKIP}`,
+      );
+    }
+
+    let normalizedGenre: string | null = null;
+    if (options.genre !== undefined && options.genre !== null) {
+      if (typeof options.genre !== 'string') {
+        throw new CatalogError(400, 'INVALID_GENRE', 'Genre must be a string');
+      }
+      if (/[\x00-\x1f\x7f]/.test(options.genre)) {
+        throw new CatalogError(400, 'INVALID_GENRE', 'Genre contains invalid characters');
+      }
+      const trimmedGenre = options.genre.trim();
+      if (trimmedGenre.length > MAX_DISCOVER_GENRE_LENGTH) {
+        throw new CatalogError(400, 'INVALID_GENRE', 'Genre is too long');
+      }
+      normalizedGenre = trimmedGenre.length > 0 ? trimmedGenre : null;
+    }
+
+    let resolvedGenre: string | null = normalizedGenre;
+    if (catalogId === 'year') {
+      if (!normalizedGenre) {
+        throw new CatalogError(
+          400,
+          'INVALID_GENRE',
+          'Genre (4-digit year or "current") is required for year catalogs',
+        );
+      }
+      if (normalizedGenre.toLowerCase() === 'current') {
+        resolvedGenre = await this.resolveCurrentYear(type);
+      } else if (/^\d{4}$/.test(normalizedGenre)) {
+        const numericYear = Number(normalizedGenre);
+        if (numericYear < 1880 || numericYear > 2100) {
+          throw new CatalogError(
+            400,
+            'INVALID_GENRE',
+            'Year catalog genre must be a valid 4-digit year or "current"',
+          );
+        }
+        resolvedGenre = normalizedGenre;
+      } else {
+        throw new CatalogError(
+          400,
+          'INVALID_GENRE',
+          'Year catalog genre must be a valid 4-digit year or "current"',
+        );
+      }
+    }
+
+    const genreKeyPart =
+      resolvedGenre === null ? 'none' : `genre:${encodeURIComponent(resolvedGenre)}`;
+    const cacheKey = `browse:${type}:${catalogId}:${genreKeyPart}:${skip}`;
+    const cached = this.getCached<DiscoverBrowseResult>(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const extraParts: string[] = [];
+    if (resolvedGenre !== null) {
+      extraParts.push(`genre=${encodeURIComponent(resolvedGenre)}`);
+    }
+    if (skip > 0) {
+      extraParts.push(`skip=${skip}`);
+    }
+
+    const url =
+      extraParts.length > 0
+        ? `${this.baseUrl}/catalog/${type}/${catalogId}/${extraParts.join('&')}.json`
+        : `${this.baseUrl}/catalog/${type}/${catalogId}.json`;
+
+    const payload = (await this.fetchJson(url, { treat404AsNotFound: false })) as {
+      metas?: unknown;
+    };
+
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.metas)) {
+      throw new CatalogError(
+        502,
+        'UPSTREAM_ERROR',
+        'Catalog upstream returned invalid catalog payload',
+      );
+    }
+
+    const items = this.normalizeMetaItemsToCards(type, payload.metas);
+    const hasMore = items.length > 0 && skip + items.length <= MAX_DISCOVER_SKIP;
+
+    const result: DiscoverBrowseResult = {
+      type,
+      catalogId,
+      genre: resolvedGenre,
+      skip,
+      items,
+      hasMore,
+    };
+
+    this.setCached(cacheKey, result, this.browseCacheTtlMs);
+    return result;
   }
 
   async searchCatalog(rawQuery: string, type: CatalogSearchType = 'all'): Promise<CatalogSearchCard[]> {
