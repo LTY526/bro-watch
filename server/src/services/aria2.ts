@@ -33,6 +33,7 @@ export interface DownloadTaskStatus {
 export interface GlobalDownloaderOptions {
   maxConcurrentDownloads?: number;
   maxOverallDownloadLimit?: string;
+  maxDownloadLimit?: string;
 }
 
 export interface DownloadTaskOptionUpdate {
@@ -351,6 +352,9 @@ export class Aria2Adapter implements DownloaderAdapter {
       payload['max-overall-download-limit'] = normalizeAria2SpeedLimit(
         options.maxOverallDownloadLimit,
       );
+    }
+    if (options.maxDownloadLimit !== undefined) {
+      payload['max-download-limit'] = normalizeAria2SpeedLimit(options.maxDownloadLimit);
     }
     if (Object.keys(payload).length === 0) return;
     await this.rpcCall<string>('aria2.changeGlobalOption', [payload]);

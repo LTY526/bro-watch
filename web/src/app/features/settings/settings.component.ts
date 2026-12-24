@@ -39,16 +39,20 @@ import type {
 } from '../../core/models';
 import {
   type LibraryRootDraft,
+  type SpeedLimitUnit,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  formatSpeedLimitSetting,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
   parseExcludedTagInput,
+  parseSpeedLimit,
   slugifyRootId,
+  speedLimitToKbps,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
 
@@ -811,7 +815,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               </div>
             }
 
-            <div class="grid gap-4 sm:grid-cols-3">
+            <div class="grid gap-4 sm:grid-cols-2">
               <div class="space-y-1.5">
                 <label for="dl-concurrent" class="block text-xs font-medium text-foreground">
                   Max Concurrent Downloads (1–16)
@@ -843,24 +847,169 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                   (input)="downloadSplit.set(asNumber($event, 16)); downloaderError.set(null)"
                 />
               </div>
+            </div>
 
-              <div class="space-y-1.5">
-                <label for="dl-speed" class="block text-xs font-medium text-foreground">
-                  Global Speed Limit
-                </label>
-                <input
-                  hlmInput
-                  id="dl-speed"
-                  type="text"
-                  placeholder="0 (unlimited), 10M, 500K"
-                  class="w-full font-mono text-xs"
-                  [value]="downloadSpeedLimit()"
-                  (input)="downloadSpeedLimit.set(asInputValue($event)); downloaderError.set(null)"
-                />
-                <p class="text-[11px] text-muted-foreground">
-                  Use <code class="font-mono">0</code> for unlimited, or a rate like <code class="font-mono">25M</code> / <code class="font-mono">500K</code>.
+            <!-- Speed Limits (Sliders + Optional Number Inputs) -->
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-0.5">
+                <h3 class="text-sm font-semibold text-foreground">Bandwidth Limits</h3>
+                <p class="text-xs text-muted-foreground">
+                  Changes apply immediately to ongoing and queued downloads. Set to <code class="font-mono text-foreground">0</code> for unlimited.
                 </p>
               </div>
+
+              <!-- Individual Max Speed -->
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="dl-per-file-speed-input" class="text-xs font-medium text-foreground">
+                    Individual Max Speed (per download)
+                  </label>
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="font-mono text-[10.5px]"
+                    [class.accent-tint-bg]="perFileSpeedValue() > 0"
+                    [class.accent-text]="perFileSpeedValue() > 0"
+                  >
+                    {{ formatSpeedBadge(perFileSpeedValue(), perFileSpeedUnit()) }}
+                  </span>
+                </div>
+
+                <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
+                  <div class="flex-1 space-y-1">
+                    <input
+                      id="dl-per-file-speed-slider"
+                      type="range"
+                      min="0"
+                      [max]="sliderMaxForUnit(perFileSpeedUnit())"
+                      [step]="sliderStepForUnit(perFileSpeedUnit())"
+                      aria-label="Individual max download speed slider"
+                      class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-muted accent-cyan-500"
+                      [value]="Math.min(perFileSpeedValue(), sliderMaxForUnit(perFileSpeedUnit()))"
+                      (input)="onPerFileSpeedInput(asNonNegInt($event))"
+                    />
+                    <div class="flex justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>Unlimited</span>
+                      @if (perFileSpeedUnit() === 'M') {
+                        <span>25</span>
+                        <span>50</span>
+                        <span>75</span>
+                        <span>100+ MB/s</span>
+                      } @else {
+                        <span>256</span>
+                        <span>512</span>
+                        <span>768</span>
+                        <span>1024+ KB/s</span>
+                      }
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <input
+                      hlmInput
+                      id="dl-per-file-speed-input"
+                      type="number"
+                      min="0"
+                      max="100000"
+                      placeholder="0"
+                      aria-label="Individual max download speed value"
+                      class="w-24 font-mono text-xs text-right"
+                      [value]="perFileSpeedValue()"
+                      (input)="onPerFileSpeedInput(asNonNegInt($event))"
+                    />
+                    <select
+                      aria-label="Individual max speed unit"
+                      class="h-9 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground"
+                      [value]="perFileSpeedUnit()"
+                      (change)="onPerFileSpeedUnitChange($any($event.target).value)"
+                    >
+                      <option value="M">MB/s</option>
+                      <option value="K">KB/s</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Total Max Speed -->
+              <div class="space-y-2 border-t border-border/60 pt-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="dl-total-speed-input" class="text-xs font-medium text-foreground">
+                    Total Max Speed (all downloads combined)
+                  </label>
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="font-mono text-[10.5px]"
+                    [class.accent-tint-bg]="totalSpeedValue() > 0"
+                    [class.accent-text]="totalSpeedValue() > 0"
+                  >
+                    {{ formatSpeedBadge(totalSpeedValue(), totalSpeedUnit()) }}
+                  </span>
+                </div>
+
+                <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
+                  <div class="flex-1 space-y-1">
+                    <input
+                      id="dl-total-speed-slider"
+                      type="range"
+                      min="0"
+                      [max]="sliderMaxForUnit(totalSpeedUnit())"
+                      [step]="sliderStepForUnit(totalSpeedUnit())"
+                      aria-label="Total max download speed slider"
+                      class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-muted accent-cyan-500"
+                      [value]="Math.min(totalSpeedValue(), sliderMaxForUnit(totalSpeedUnit()))"
+                      (input)="onTotalSpeedInput(asNonNegInt($event))"
+                    />
+                    <div class="flex justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>Unlimited</span>
+                      @if (totalSpeedUnit() === 'M') {
+                        <span>25</span>
+                        <span>50</span>
+                        <span>75</span>
+                        <span>100+ MB/s</span>
+                      } @else {
+                        <span>256</span>
+                        <span>512</span>
+                        <span>768</span>
+                        <span>1024+ KB/s</span>
+                      }
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <input
+                      hlmInput
+                      id="dl-total-speed-input"
+                      type="number"
+                      min="0"
+                      max="100000"
+                      placeholder="0"
+                      aria-label="Total max download speed value"
+                      class="w-24 font-mono text-xs text-right"
+                      [value]="totalSpeedValue()"
+                      (input)="onTotalSpeedInput(asNonNegInt($event))"
+                    />
+                    <select
+                      aria-label="Total max speed unit"
+                      class="h-9 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground"
+                      [value]="totalSpeedUnit()"
+                      (change)="onTotalSpeedUnitChange($any($event.target).value)"
+                    >
+                      <option value="M">MB/s</option>
+                      <option value="K">KB/s</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              @if (perFileExceedsTotal()) {
+                <div class="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                  <ng-icon name="lucideInfo" size="14" class="mt-0.5 shrink-0" />
+                  <span>
+                    Individual max speed is higher than Total max speed — active downloads will still be capped at the Total max speed.
+                  </span>
+                </div>
+              }
             </div>
 
             <div class="pt-1">
@@ -1038,12 +1187,23 @@ export class SettingsComponent implements OnInit {
     return this.jellyfinExcludedLibraryIds().filter((id) => !loadedIds.has(id));
   });
 
+  protected readonly Math = Math;
+
   // Downloader form state
   protected readonly maxConcurrentDownloads = signal<number>(3);
   protected readonly downloadSplit = signal<number>(16);
-  protected readonly downloadSpeedLimit = signal<string>('0');
+  protected readonly totalSpeedValue = signal<number>(0);
+  protected readonly totalSpeedUnit = signal<SpeedLimitUnit>('M');
+  protected readonly perFileSpeedValue = signal<number>(0);
+  protected readonly perFileSpeedUnit = signal<SpeedLimitUnit>('M');
   protected readonly downloaderError = signal<string | null>(null);
   protected readonly savingDownloader = signal<boolean>(false);
+
+  protected readonly perFileExceedsTotal = computed(() => {
+    const perFileKbps = speedLimitToKbps(this.perFileSpeedValue(), this.perFileSpeedUnit());
+    const totalKbps = speedLimitToKbps(this.totalSpeedValue(), this.totalSpeedUnit());
+    return perFileKbps > 0 && totalKbps > 0 && perFileKbps > totalKbps;
+  });
 
   // Outbox state
   protected readonly outboxJobs = signal<OutboxJobDTO[]>([]);
@@ -1343,11 +1503,48 @@ export class SettingsComponent implements OnInit {
     }
   }
 
+  protected sliderMaxForUnit(unit: SpeedLimitUnit): number {
+    return unit === 'M' ? 100 : 1024;
+  }
+
+  protected sliderStepForUnit(unit: SpeedLimitUnit): number {
+    return unit === 'M' ? 1 : 16;
+  }
+
+  protected formatSpeedBadge(value: number, unit: SpeedLimitUnit): string {
+    if (!Number.isFinite(value) || value <= 0) return 'UNLIMITED';
+    return `${value} ${unit === 'M' ? 'MB/s' : 'KB/s'}`;
+  }
+
+  protected onTotalSpeedInput(val: number): void {
+    this.totalSpeedValue.set(val);
+    this.downloaderError.set(null);
+  }
+
+  protected onTotalSpeedUnitChange(unit: string): void {
+    this.totalSpeedUnit.set(unit === 'K' ? 'K' : 'M');
+    this.downloaderError.set(null);
+  }
+
+  protected onPerFileSpeedInput(val: number): void {
+    this.perFileSpeedValue.set(val);
+    this.downloaderError.set(null);
+  }
+
+  protected onPerFileSpeedUnitChange(unit: string): void {
+    this.perFileSpeedUnit.set(unit === 'K' ? 'K' : 'M');
+    this.downloaderError.set(null);
+  }
+
   protected async saveDownloaderSettings(): Promise<void> {
     this.downloaderError.set(null);
     const maxConcurrent = this.maxConcurrentDownloads();
     const split = this.downloadSplit();
-    const speed = this.downloadSpeedLimit().trim() || '0';
+    const totalSpeed = formatSpeedLimitSetting(this.totalSpeedValue(), this.totalSpeedUnit());
+    const perFileSpeed = formatSpeedLimitSetting(
+      this.perFileSpeedValue(),
+      this.perFileSpeedUnit(),
+    );
 
     if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 16) {
       this.downloaderError.set('Max concurrent downloads must be an integer between 1 and 16.');
@@ -1357,8 +1554,8 @@ export class SettingsComponent implements OnInit {
       this.downloaderError.set('Connections per file (split) must be an integer between 1 and 16.');
       return;
     }
-    if (!SPEED_LIMIT_PATTERN.test(speed)) {
-      this.downloaderError.set('Speed limit must be "0" or a rate such as "10M" or "500K".');
+    if (!SPEED_LIMIT_PATTERN.test(totalSpeed) || !SPEED_LIMIT_PATTERN.test(perFileSpeed)) {
+      this.downloaderError.set('Speed limits must be 0 (unlimited) or a positive whole number.');
       return;
     }
 
@@ -1367,7 +1564,8 @@ export class SettingsComponent implements OnInit {
       const payload = buildDownloaderUpdatePayload({
         maxConcurrentDownloads: maxConcurrent,
         downloadSplit: split,
-        downloadSpeedLimit: speed,
+        downloadSpeedLimit: totalSpeed,
+        downloadPerFileSpeedLimit: perFileSpeed,
       });
       const res = await this.api.put<SettingsResponse>('/api/settings', payload);
       this.hydrateFromPublicSettings(res.settings);
@@ -1437,6 +1635,13 @@ export class SettingsComponent implements OnInit {
     return Number.isFinite(parsed) ? parsed : fallback;
   }
 
+  protected asNonNegInt(event: Event): number {
+    const raw = (event.target as HTMLInputElement).value.trim();
+    if (!raw) return 0;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(100_000, parsed) : 0;
+  }
+
   private hydrateFromPublicSettings(s: PublicSettings): void {
     this.settings.set(s);
     // Write-only inputs are always reset to blank after loading or saving
@@ -1464,6 +1669,11 @@ export class SettingsComponent implements OnInit {
 
     this.maxConcurrentDownloads.set(s.maxConcurrentDownloads);
     this.downloadSplit.set(s.downloadSplit);
-    this.downloadSpeedLimit.set(s.downloadSpeedLimit);
+    const parsedTotal = parseSpeedLimit(s.downloadSpeedLimit);
+    this.totalSpeedValue.set(parsedTotal.value);
+    this.totalSpeedUnit.set(parsedTotal.unit);
+    const parsedPerFile = parseSpeedLimit(s.downloadPerFileSpeedLimit);
+    this.perFileSpeedValue.set(parsedPerFile.value);
+    this.perFileSpeedUnit.set(parsedPerFile.unit);
   }
 }

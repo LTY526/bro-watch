@@ -6,10 +6,13 @@ import {
   buildStreamAddonUpdatePayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  formatSpeedLimitSetting,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
   parseExcludedTagInput,
+  parseSpeedLimit,
   slugifyRootId,
+  speedLimitToKbps,
 } from './settings-payload';
 
 describe('Write-Only Settings Payload Builders', () => {
@@ -134,6 +137,30 @@ describe('Write-Only Settings Payload Builders', () => {
       downloadSplit: 12,
       downloadSpeedLimit: '0',
     });
+
+    expect(
+      buildDownloaderUpdatePayload({
+        maxConcurrentDownloads: 3,
+        downloadSplit: 16,
+        downloadSpeedLimit: '50M',
+        downloadPerFileSpeedLimit: '15M',
+      }),
+    ).toEqual({
+      maxConcurrentDownloads: 3,
+      downloadSplit: 16,
+      downloadSpeedLimit: '50M',
+      downloadPerFileSpeedLimit: '15M',
+    });
+
+    expect(parseSpeedLimit('0')).toEqual({ value: 0, unit: 'M' });
+    expect(parseSpeedLimit('25M')).toEqual({ value: 25, unit: 'M' });
+    expect(parseSpeedLimit('500K')).toEqual({ value: 500, unit: 'K' });
+    expect(parseSpeedLimit('2G')).toEqual({ value: 2048, unit: 'M' });
+    expect(formatSpeedLimitSetting(0, 'M')).toBe('0');
+    expect(formatSpeedLimitSetting(15, 'M')).toBe('15M');
+    expect(formatSpeedLimitSetting(512, 'K')).toBe('512K');
+    expect(speedLimitToKbps(10, 'M')).toBe(10240);
+    expect(speedLimitToKbps(500, 'K')).toBe(500);
   });
 
   it('builds test payloads omitting blank secrets so backend tests saved credentials', () => {

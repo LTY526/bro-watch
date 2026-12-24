@@ -1157,25 +1157,26 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     adapter.pausedGids.length = 0;
     adapter.unpausedGids.length = 0;
 
-    // Update speed limit to 5M and lower maxConcurrentDownloads to 1 while both are active
+    // Update total speed limit to 5M, individual per-file limit to 2M, and lower maxConcurrentDownloads to 1 while both are active
     const putRes = await app.request('/api/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
         downloadSpeedLimit: '5M',
+        downloadPerFileSpeedLimit: '2M',
         maxConcurrentDownloads: 1,
       }),
     });
     expect(putRes.status).toBe(200);
 
-    // Global option applied immediately to aria2
+    // Global options applied immediately to aria2 (both total and per-file defaults)
     expect(adapter.globalOptionsHistory).toEqual([
-      { maxConcurrentDownloads: 1, maxOverallDownloadLimit: '5M' },
+      { maxConcurrentDownloads: 1, maxOverallDownloadLimit: '5M', maxDownloadLimit: '2M' },
     ]);
-    // Per-task caps cleared on both active GIDs
+    // Per-task individual speed limit applied live to both active GIDs
     expect(adapter.taskOptionsHistory).toEqual([
-      { gid: dl1.aria2Gid, options: { maxDownloadLimit: '0' } },
-      { gid: dl2.aria2Gid, options: { maxDownloadLimit: '0' } },
+      { gid: dl1.aria2Gid, options: { maxDownloadLimit: '2M' } },
+      { gid: dl2.aria2Gid, options: { maxDownloadLimit: '2M' } },
     ]);
     // Excess active download (2nd) was paused & unpaused to re-enter aria2 waiting queue
     expect(adapter.pausedGids).toEqual([dl2.aria2Gid]);

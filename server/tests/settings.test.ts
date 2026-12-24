@@ -121,6 +121,7 @@ describe('Admin Write-Only Settings API', () => {
         maxConcurrentDownloads: 4,
         downloadSplit: 8,
         downloadSpeedLimit: '25M',
+        downloadPerFileSpeedLimit: '10M',
         cachedOnlyDefault: false,
       }),
     });
@@ -151,6 +152,7 @@ describe('Admin Write-Only Settings API', () => {
         maxConcurrentDownloads: number;
         downloadSplit: number;
         downloadSpeedLimit: string;
+        downloadPerFileSpeedLimit: string;
         cachedOnlyDefault: boolean;
       };
     };
@@ -163,6 +165,7 @@ describe('Admin Write-Only Settings API', () => {
     expect(parsed.settings.maxConcurrentDownloads).toBe(4);
     expect(parsed.settings.downloadSplit).toBe(8);
     expect(parsed.settings.downloadSpeedLimit).toBe('25M');
+    expect(parsed.settings.downloadPerFileSpeedLimit).toBe('10M');
     expect(parsed.settings.cachedOnlyDefault).toBe(false);
 
     // Server-side internal getRawSettings returns actual stored secrets

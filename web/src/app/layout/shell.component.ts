@@ -48,6 +48,7 @@ interface NavItem {
   icon: string;
   adminOnly?: boolean;
   showQueueBadge?: boolean;
+  showPendingRequestsBadge?: boolean;
 }
 
 const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
@@ -132,6 +133,13 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
                 <ng-icon [name]="item.icon" size="17" class="shrink-0" />
                 @if (!sidebarCollapsed()) {
                   <span class="flex-1 truncate">{{ item.label }}</span>
+                  @if (item.showPendingRequestsBadge && downloadsStore.pendingRequestCount() > 0) {
+                    <span
+                      class="accent-tint-bg accent-text inline-flex items-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                    >
+                      {{ downloadsStore.pendingRequestCount() }}
+                    </span>
+                  }
                 }
               </a>
             }
@@ -163,7 +171,14 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
                   <ng-icon [name]="item.icon" size="17" class="shrink-0" />
                   @if (!sidebarCollapsed()) {
                     <span class="flex-1 truncate">{{ item.label }}</span>
-                    @if (item.showQueueBadge && queueState.activeCount() > 0) {
+                    @if (item.showPendingRequestsBadge && downloadsStore.pendingRequestCount() > 0) {
+                    <span
+                      class="accent-tint-bg accent-text rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none"
+                    >
+                      {{ downloadsStore.pendingRequestCount() }}
+                    </span>
+                  }
+                  @if (item.showQueueBadge && queueState.activeCount() > 0) {
                       <span
                         class="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold"
                         [class]="queueState.isLive() ? 'accent-tint-bg accent-text' : 'bg-muted text-muted-foreground'"
@@ -353,6 +368,13 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
                   }
                   <ng-icon [name]="item.icon" size="14" class="shrink-0" />
                   <span>{{ item.label }}</span>
+                  @if (item.showPendingRequestsBadge && downloadsStore.pendingRequestCount() > 0) {
+                    <span
+                      class="accent-tint-bg accent-text rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none"
+                    >
+                      {{ downloadsStore.pendingRequestCount() }}
+                    </span>
+                  }
                   @if (item.showQueueBadge && queueState.activeCount() > 0) {
                     <span
                       class="accent-tint-bg accent-text rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none"
@@ -535,8 +557,8 @@ export class ShellComponent implements OnDestroy {
   protected readonly auth = inject(AuthService);
   protected readonly theme = inject(ThemeService);
   protected readonly queueState = inject(QueueStateService);
+  protected readonly downloadsStore = inject(DownloadsStoreService);
   private readonly searchState = inject(SearchStateService);
-  private readonly downloadsStore = inject(DownloadsStoreService);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
   private readonly toast = inject(ToastService);
@@ -556,7 +578,12 @@ export class ShellComponent implements OnDestroy {
 
   protected readonly discoverItems: readonly NavItem[] = [
     { path: '/search', label: 'Search', icon: 'lucideSearch' },
-    { path: '/requests', label: 'Requests', icon: 'lucideInbox' },
+    {
+      path: '/requests',
+      label: 'Requests',
+      icon: 'lucideInbox',
+      showPendingRequestsBadge: true,
+    },
   ];
 
   protected readonly adminItems: readonly NavItem[] = [

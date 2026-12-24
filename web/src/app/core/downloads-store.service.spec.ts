@@ -124,6 +124,14 @@ function makeRequest(overrides: Partial<RequestDTO> = {}): RequestDTO {
 function createHarness(options: {
   downloadsResponses?: DownloadDTO[][];
   requestsResponses?: RequestDTO[][];
+  requestStatusCounts?: Array<{
+    all: number;
+    pending: number;
+    active: number;
+    partialFailed: number;
+    completed: number;
+    declined: number;
+  }>;
 }) {
   const createdSources: MockEventSource[] = [];
   const getCalls: string[] = [];
@@ -144,8 +152,12 @@ function createHarness(options: {
         const list =
           options.requestsResponses?.[Math.min(reqCallIdx, (options.requestsResponses?.length ?? 1) - 1)] ??
           [];
+        const counts =
+          options.requestStatusCounts?.[
+            Math.min(reqCallIdx, (options.requestStatusCounts?.length ?? 1) - 1)
+          ];
         reqCallIdx += 1;
-        return { requests: list } as T;
+        return { requests: list, ...(counts ? { statusCounts: counts } : {}) } as T;
       }
       throw new Error(`Unexpected GET ${path}`);
     },
@@ -344,5 +356,33 @@ describe('DownloadsStoreService', () => {
     expect(store.downloadsHistoryRevision() > beforeReconnectHistRev).toBe(true);
 
     store.disconnect(true);
+  });
+
+  it('tracks pendingRequestCount from server statusCounts, optimistic upserts, and resets on logout', async () => {
+    const pendingReq = makeRequest({ id: 10, status: 'pending' });
+    const { store } = createHarness({
+      requestsResponses: [[pendingReq]],
+      requestStatusCounts: [
+        { all: 12, pending: 4, active: 2, partialFailed: 1, completed: 4, declined: 1 },
+      ],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+
+    // Uses authoritative global statusCounts.pending (4) rather than just loaded list length (1)
+    expect(store.pendingRequestCount()).toBe(4);
+
+    // Fulfilling a pending request decrements count immediately
+    store.upsertRequest({ ...pendingReq, status: 'downloading' });
+    expect(store.pendingRequestCount()).toBe(3);
+
+    // Adding a new pending request increments count immediately
+    store.upsertRequest(makeRequest({ id: 11, status: 'pending' }));
+    expect(store.pendingRequestCount()).toBe(4);
+
+    // Logout resets pendingRequestCount to 0
+    store.syncForUser(null);
+    expect(store.pendingRequestCount()).toBe(0);
   });
 });

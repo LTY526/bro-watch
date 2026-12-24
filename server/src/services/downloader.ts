@@ -311,6 +311,7 @@ export class DownloadManager {
       await this.adapter.changeGlobalOption({
         maxConcurrentDownloads: rawSettings.maxConcurrentDownloads,
         maxOverallDownloadLimit: rawSettings.downloadSpeedLimit,
+        maxDownloadLimit: rawSettings.downloadPerFileSpeedLimit,
       });
 
       const activeRows = this.db
@@ -323,8 +324,10 @@ export class DownloadManager {
         for (const row of activeRows) {
           if (!row.aria2_gid) continue;
           try {
-            // Clear any legacy per-task speed cap so global max-overall-download-limit governs all tasks
-            await this.adapter.changeOption(row.aria2_gid, { maxDownloadLimit: '0' });
+            // Apply current individual per-download speed limit live to every ongoing task
+            await this.adapter.changeOption(row.aria2_gid, {
+              maxDownloadLimit: rawSettings.downloadPerFileSpeedLimit,
+            });
           } catch {
             // Best-effort per-task sync
           }
@@ -764,6 +767,10 @@ export class DownloadManager {
         headers: payload.headers,
         split: rawSettings.downloadSplit,
         maxConnectionPerServer: rawSettings.downloadSplit,
+        maxDownloadLimit:
+          rawSettings.downloadPerFileSpeedLimit !== '0'
+            ? rawSettings.downloadPerFileSpeedLimit
+            : undefined,
       });
 
       const now = this.now();

@@ -55,10 +55,57 @@ export function parseExcludedTagInput(rawInput: string): string[] {
   return normalizeExcludedTags(rawInput.split(','));
 }
 
+export type SpeedLimitUnit = 'M' | 'K';
+
+export interface ParsedSpeedLimit {
+  value: number;
+  unit: SpeedLimitUnit;
+}
+
+export function parseSpeedLimit(raw: string | null | undefined): ParsedSpeedLimit {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed || trimmed === '0') {
+    return { value: 0, unit: 'M' };
+  }
+  const match = /^([1-9]\d*)([KMG])?$/i.exec(trimmed);
+  if (!match) {
+    return { value: 0, unit: 'M' };
+  }
+  const amount = Number(match[1]);
+  const unit = (match[2] ?? '').toUpperCase();
+  if (unit === 'G') {
+    return { value: amount * 1024, unit: 'M' };
+  }
+  if (unit === 'M') {
+    return { value: amount, unit: 'M' };
+  }
+  if (unit === 'K') {
+    return { value: amount, unit: 'K' };
+  }
+  // Plain bytes -> approximate into KB/s or MB/s
+  if (amount >= 1024 * 1024) {
+    return { value: Math.max(1, Math.round(amount / (1024 * 1024))), unit: 'M' };
+  }
+  return { value: Math.max(1, Math.round(amount / 1024)), unit: 'K' };
+}
+
+export function formatSpeedLimitSetting(value: number, unit: SpeedLimitUnit): string {
+  const clean = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  if (clean <= 0) return '0';
+  return `${clean}${unit}`;
+}
+
+export function speedLimitToKbps(value: number, unit: SpeedLimitUnit): number {
+  const clean = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  if (clean <= 0) return 0;
+  return unit === 'M' ? clean * 1024 : clean;
+}
+
 export interface DownloaderDraft {
   maxConcurrentDownloads: number;
   downloadSplit: number;
   downloadSpeedLimit: string;
+  downloadPerFileSpeedLimit?: string;
 }
 
 export function buildStreamAddonUpdatePayload(draft: StreamAddonDraft): UpdateSettingsPayload {
@@ -122,11 +169,16 @@ export function buildJellyfinUpdatePayload(draft: JellyfinDraft): UpdateSettings
 
 export function buildDownloaderUpdatePayload(draft: DownloaderDraft): UpdateSettingsPayload {
   const speed = draft.downloadSpeedLimit.trim();
-  return {
+  const payload: UpdateSettingsPayload = {
     maxConcurrentDownloads: Math.trunc(draft.maxConcurrentDownloads),
     downloadSplit: Math.trunc(draft.downloadSplit),
     downloadSpeedLimit: speed.length > 0 ? speed : '0',
   };
+  if (draft.downloadPerFileSpeedLimit !== undefined) {
+    const perFile = draft.downloadPerFileSpeedLimit.trim();
+    payload.downloadPerFileSpeedLimit = perFile.length > 0 ? perFile : '0';
+  }
+  return payload;
 }
 
 export function buildTestManifestPayload(candidateUrl: string): { manifestUrl?: string } {

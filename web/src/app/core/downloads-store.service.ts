@@ -95,6 +95,7 @@ export class DownloadsStoreService {
 
   readonly downloads = signal<DownloadDTO[]>([]);
   readonly requests = signal<RequestDTO[]>([]);
+  readonly pendingRequestCount = signal<number>(0);
   readonly requestsRevision = signal<number>(0);
   readonly downloadsHistoryRevision = signal<number>(0);
   readonly connected = signal<boolean>(false);
@@ -155,6 +156,7 @@ export class DownloadsStoreService {
     if (clearData) {
       this.downloads.set([]);
       this.requests.set([]);
+      this.pendingRequestCount.set(0);
       this.queueState.reset();
     }
   }
@@ -212,6 +214,13 @@ export class DownloadsStoreService {
       });
       if (gen !== this.connectionGeneration) return [];
       this.requests.set(res.requests);
+      if (res.statusCounts) {
+        this.pendingRequestCount.set(Math.max(0, res.statusCounts.pending));
+      } else {
+        this.pendingRequestCount.set(
+          res.requests.filter((item) => item.status === 'pending').length,
+        );
+      }
       return res.requests;
     } catch {
       return this.requests();
@@ -285,7 +294,15 @@ export class DownloadsStoreService {
     return res.request;
   }
 
+  setPendingRequestCount(count: number): void {
+    this.pendingRequestCount.set(Math.max(0, Math.floor(Number.isFinite(count) ? count : 0)));
+  }
+
   upsertRequest(updated: RequestDTO): void {
+    const prev = this.requests().find((item) => item.id === updated.id);
+    const wasPending = prev?.status === 'pending';
+    const isPending = updated.status === 'pending';
+
     this.requests.update((list) => {
       const idx = list.findIndex((item) => item.id === updated.id);
       if (idx === -1) {
@@ -293,6 +310,12 @@ export class DownloadsStoreService {
       }
       return list.map((item, i) => (i === idx ? updated : item));
     });
+
+    if (!wasPending && isPending) {
+      this.pendingRequestCount.update((c) => c + 1);
+    } else if (wasPending && !isPending) {
+      this.pendingRequestCount.update((c) => Math.max(0, c - 1));
+    }
   }
 
   upsertDownload(updated: DownloadDTO): void {

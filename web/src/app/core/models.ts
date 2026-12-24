@@ -65,6 +65,7 @@ export interface PublicSettings {
   maxConcurrentDownloads: number;
   downloadSplit: number;
   downloadSpeedLimit: string;
+  downloadPerFileSpeedLimit?: string;
   cachedOnlyDefault: boolean;
 }
 
@@ -86,6 +87,7 @@ export interface UpdateSettingsPayload {
   maxConcurrentDownloads?: number;
   downloadSplit?: number;
   downloadSpeedLimit?: string;
+  downloadPerFileSpeedLimit?: string;
   cachedOnlyDefault?: boolean;
 }
 

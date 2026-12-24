@@ -876,6 +876,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
 
       if (res.statusCounts) {
         this.statusCounts.set(res.statusCounts);
+        this.store.setPendingRequestCount(res.statusCounts.pending);
       }
 
       const pagination = res.pagination ?? {

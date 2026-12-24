@@ -29,6 +29,7 @@ export interface RawSettings {
   maxConcurrentDownloads: number;
   downloadSplit: number;
   downloadSpeedLimit: string;
+  downloadPerFileSpeedLimit: string;
   cachedOnlyDefault: boolean;
 }
 
@@ -45,6 +46,7 @@ export interface PublicSettings {
   maxConcurrentDownloads: number;
   downloadSplit: number;
   downloadSpeedLimit: string;
+  downloadPerFileSpeedLimit: string;
   cachedOnlyDefault: boolean;
 }
 
@@ -90,6 +92,7 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   maxConcurrentDownloads: 3,
   downloadSplit: 16,
   downloadSpeedLimit: '0',
+  downloadPerFileSpeedLimit: '0',
   cachedOnlyDefault: true,
 };
 
@@ -159,6 +162,14 @@ const putSettingsSchema = z
       .string()
       .trim()
       .regex(/^(0|[1-9]\d*[KMG]?)$/i, 'downloadSpeedLimit must be "0" or a rate such as "10M" or "500K"')
+      .optional(),
+    downloadPerFileSpeedLimit: z
+      .string()
+      .trim()
+      .regex(
+        /^(0|[1-9]\d*[KMG]?)$/i,
+        'downloadPerFileSpeedLimit must be "0" or a rate such as "10M" or "500K"',
+      )
       .optional(),
     cachedOnlyDefault: z.boolean().optional(),
   })
@@ -260,6 +271,11 @@ export function getRawSettings(db: Database): RawSettings {
       ? (stored.get('downloadSpeedLimit') as string)
       : DEFAULT_RAW_SETTINGS.downloadSpeedLimit;
 
+  const downloadPerFileSpeedLimit =
+    typeof stored.get('downloadPerFileSpeedLimit') === 'string'
+      ? (stored.get('downloadPerFileSpeedLimit') as string)
+      : DEFAULT_RAW_SETTINGS.downloadPerFileSpeedLimit;
+
   const cachedOnlyDefault =
     typeof stored.get('cachedOnlyDefault') === 'boolean'
       ? (stored.get('cachedOnlyDefault') as boolean)
@@ -277,6 +293,7 @@ export function getRawSettings(db: Database): RawSettings {
     maxConcurrentDownloads,
     downloadSplit,
     downloadSpeedLimit,
+    downloadPerFileSpeedLimit,
     cachedOnlyDefault,
   };
 }
@@ -295,6 +312,7 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     maxConcurrentDownloads: raw.maxConcurrentDownloads,
     downloadSplit: raw.downloadSplit,
     downloadSpeedLimit: raw.downloadSpeedLimit,
+    downloadPerFileSpeedLimit: raw.downloadPerFileSpeedLimit,
     cachedOnlyDefault: raw.cachedOnlyDefault,
   };
 }
@@ -400,6 +418,8 @@ export function createSettingsRouter(
         maxConcurrentDownloads: input.maxConcurrentDownloads ?? current.maxConcurrentDownloads,
         downloadSplit: input.downloadSplit ?? current.downloadSplit,
         downloadSpeedLimit: input.downloadSpeedLimit ?? current.downloadSpeedLimit,
+        downloadPerFileSpeedLimit:
+          input.downloadPerFileSpeedLimit ?? current.downloadPerFileSpeedLimit,
         cachedOnlyDefault: input.cachedOnlyDefault ?? current.cachedOnlyDefault,
       };
 
@@ -425,7 +445,8 @@ export function createSettingsRouter(
     const touchedDownloaderSettings =
       input.maxConcurrentDownloads !== undefined ||
       input.downloadSplit !== undefined ||
-      input.downloadSpeedLimit !== undefined;
+      input.downloadSpeedLimit !== undefined ||
+      input.downloadPerFileSpeedLimit !== undefined;
 
     if (touchedDownloaderSettings) {
       await onDownloaderSettingsChanged?.();
