@@ -434,23 +434,23 @@ describe('Notifications & Email Settings Validation and Payloads', () => {
     const setSecretsPayload = buildNotificationsSettingsUpdatePayload(
       createValidNotificationsDraft({
         emailProvider: 'smtp',
-        resendApiKeyInput: '  re_live_123  ',
-        smtpHost: '  smtp.example.com  ',
+        resendApiKeyInput: '  dummy-resend-key  ',
+        smtpHost: '  relay.example.test  ',
         smtpPort: 465,
         smtpSecure: true,
-        smtpUser: '  mailer  ',
-        smtpPassInput: '  s3cr3t  ',
+        smtpUser: '  test-user  ',
+        smtpPassInput: '  dummy-pass-value  ',
         notifyAdminOnDownloadFailed: true,
         suppressEmailIfReadInApp: false,
       }),
     );
-    expect(setSecretsPayload.resendApiKey).toBe('re_live_123');
+    expect(setSecretsPayload.resendApiKey).toBe('dummy-resend-key');
     expect('clearResendApiKey' in setSecretsPayload).toBe(false);
-    expect(setSecretsPayload.smtpHost).toBe('smtp.example.com');
+    expect(setSecretsPayload.smtpHost).toBe('relay.example.test');
     expect(setSecretsPayload.smtpPort).toBe(465);
     expect(setSecretsPayload.smtpSecure).toBe(true);
-    expect(setSecretsPayload.smtpUser).toBe('mailer');
-    expect(setSecretsPayload.smtpPass).toBe('s3cr3t');
+    expect(setSecretsPayload.smtpUser).toBe('test-user');
+    expect(setSecretsPayload.smtpPass).toBe('dummy-pass-value');
     expect('clearSmtpPassword' in setSecretsPayload).toBe(false);
     expect(setSecretsPayload.notifyAdminOnDownloadFailed).toBe(true);
     expect(setSecretsPayload.suppressEmailIfReadInApp).toBe(false);
@@ -502,52 +502,52 @@ describe('Notifications & Email Settings Validation and Payloads', () => {
     ).toContain('SMTP Host');
 
     const resendPayload = buildTestEmailPayload({
-      to: '  test@example.com  ',
+      to: '  test@example.test  ',
       emailProvider: 'resend',
-      emailFromAddress: '  noreply@example.com  ',
+      emailFromAddress: '  noreply@example.test  ',
       emailFromName: '  Bro Watch  ',
-      resendApiKeyInput: '  re_test_key  ',
+      resendApiKeyInput: '  dummy-test-key  ',
       clearResendApiKey: false,
-      smtpHost: 'smtp.ignored.example',
+      smtpHost: 'relay.ignored.test',
       smtpPort: 587,
       smtpSecure: false,
-      smtpUser: 'ignored',
-      smtpPassInput: 'ignored',
+      smtpUser: 'test-ignored',
+      smtpPassInput: 'test-ignored',
       clearSmtpPassword: false,
     });
     expect(resendPayload).toEqual({
-      to: 'test@example.com',
+      to: 'test@example.test',
       emailProvider: 'resend',
-      emailFromAddress: 'noreply@example.com',
+      emailFromAddress: 'noreply@example.test',
       emailFromName: 'Bro Watch',
-      resendApiKey: 're_test_key',
+      resendApiKey: 'dummy-test-key',
     });
     expect('smtpHost' in resendPayload).toBe(false);
     expect('smtpPass' in resendPayload).toBe(false);
 
     const smtpClearPayload = buildTestEmailPayload({
-      to: 'test@example.com',
+      to: 'test@example.test',
       emailProvider: 'smtp',
-      emailFromAddress: 'noreply@example.com',
+      emailFromAddress: 'noreply@example.test',
       emailFromName: '',
-      resendApiKeyInput: 'ignored',
+      resendApiKeyInput: 'test-ignored',
       clearResendApiKey: true,
-      smtpHost: '  smtp.mailgun.org  ',
+      smtpHost: '  relay.example.test  ',
       smtpPort: 465,
       smtpSecure: true,
-      smtpUser: '  postmaster@example.com  ',
-      smtpPassInput: 'ignored-when-cleared',
+      smtpUser: '  test-user@example.test  ',
+      smtpPassInput: 'test-ignored',
       clearSmtpPassword: true,
     });
     expect(smtpClearPayload).toEqual({
-      to: 'test@example.com',
+      to: 'test@example.test',
       emailProvider: 'smtp',
-      emailFromAddress: 'noreply@example.com',
+      emailFromAddress: 'noreply@example.test',
       emailFromName: 'bro-watch',
-      smtpHost: 'smtp.mailgun.org',
+      smtpHost: 'relay.example.test',
       smtpPort: 465,
       smtpSecure: true,
-      smtpUser: 'postmaster@example.com',
+      smtpUser: 'test-user@example.test',
       clearSmtpPassword: true,
     });
     expect('smtpPass' in smtpClearPayload).toBe(false);
