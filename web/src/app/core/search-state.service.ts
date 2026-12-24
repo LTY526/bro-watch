@@ -3,11 +3,23 @@ import type {
   CatalogSearchCard,
   CatalogSearchType,
   LibraryAvailabilityResult,
+  UserCatalogPreferences,
 } from './models';
 
 export const DEFAULT_MAX_SEARCH_CACHE_ENTRIES = 20;
 export const SEARCH_BATCH_SIZE = 20;
+export const DEFAULT_DISCOVER_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_AVAILABILITY_CACHE_ENTRIES = 250;
+const MAX_DISCOVER_BROWSE_CACHE_ENTRIES = 24;
+
+export interface DiscoverBrowseCacheEntry {
+  items: CatalogSearchCard[];
+  nextSkip: number;
+  hasMore: boolean;
+  resolvedGenre: string | null;
+  scrollY: number;
+  fetchedAt: number;
+}
 
 export interface SearchSnapshot {
   query: string;
@@ -138,6 +150,10 @@ export function clampVisibleCount(
 export class SearchStateService {
   private readonly cache = new Map<string, CachedSearchEntry>();
   private readonly availability = new Map<string, LibraryAvailabilityResult>();
+  private readonly discoverBrowseCache = new Map<string, DiscoverBrowseCacheEntry>();
+  private discoverPreferences: UserCatalogPreferences | null = null;
+  private discoverScrollY = 0;
+  private discoverTypeFilter: CatalogSearchType = 'all';
   private activeEntry: CachedSearchEntry | null = null;
   private maxCacheEntries = DEFAULT_MAX_SEARCH_CACHE_ENTRIES;
 
@@ -316,6 +332,89 @@ export class SearchStateService {
     return params;
   }
 
+  getDiscoverPreferences(): UserCatalogPreferences | null {
+    if (!this.discoverPreferences) return null;
+    return {
+      ...this.discoverPreferences,
+      shelves: this.discoverPreferences.shelves.map((shelf) => ({ ...shelf })),
+    };
+  }
+
+  setDiscoverPreferences(preferences: UserCatalogPreferences | null): void {
+    if (!preferences) {
+      this.discoverPreferences = null;
+      return;
+    }
+    this.discoverPreferences = {
+      ...preferences,
+      shelves: preferences.shelves.map((shelf) => ({ ...shelf })),
+    };
+  }
+
+  getDiscoverBrowseCache(
+    queryKey: string,
+    now = Date.now(),
+    ttlMs = DEFAULT_DISCOVER_CACHE_TTL_MS,
+  ): DiscoverBrowseCacheEntry | null {
+    const entry = this.discoverBrowseCache.get(queryKey);
+    if (!entry) return null;
+    if (ttlMs > 0 && now - entry.fetchedAt >= ttlMs) {
+      this.discoverBrowseCache.delete(queryKey);
+      return null;
+    }
+    // Refresh LRU recency
+    this.discoverBrowseCache.delete(queryKey);
+    this.discoverBrowseCache.set(queryKey, entry);
+    return {
+      ...entry,
+      items: [...entry.items],
+    };
+  }
+
+  setDiscoverBrowseCache(queryKey: string, entry: DiscoverBrowseCacheEntry): void {
+    if (!queryKey) return;
+    if (this.discoverBrowseCache.has(queryKey)) {
+      this.discoverBrowseCache.delete(queryKey);
+    }
+    this.discoverBrowseCache.set(queryKey, {
+      ...entry,
+      items: [...entry.items],
+      scrollY: clampScrollY(entry.scrollY),
+    });
+    while (this.discoverBrowseCache.size > MAX_DISCOVER_BROWSE_CACHE_ENTRIES) {
+      const oldest = this.discoverBrowseCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.discoverBrowseCache.delete(oldest);
+    }
+  }
+
+  updateDiscoverBrowseScrollY(queryKey: string, scrollY: number): void {
+    const entry = this.discoverBrowseCache.get(queryKey);
+    if (!entry) return;
+    entry.scrollY = clampScrollY(scrollY);
+  }
+
+  getDiscoverScrollY(): number {
+    return this.discoverScrollY;
+  }
+
+  setDiscoverScrollY(scrollY: number): void {
+    this.discoverScrollY = clampScrollY(scrollY);
+  }
+
+  getDiscoverTypeFilter(): CatalogSearchType {
+    return this.discoverTypeFilter;
+  }
+
+  setDiscoverTypeFilter(type: CatalogSearchType): void {
+    this.discoverTypeFilter = type;
+  }
+
+  clearDiscoverCache(): void {
+    this.discoverPreferences = null;
+    this.discoverBrowseCache.clear();
+  }
+
   clearActiveState(): void {
     this.activeEntry = null;
   }
@@ -324,6 +423,10 @@ export class SearchStateService {
     this.activeEntry = null;
     this.cache.clear();
     this.availability.clear();
+    this.discoverPreferences = null;
+    this.discoverBrowseCache.clear();
+    this.discoverScrollY = 0;
+    this.discoverTypeFilter = 'all';
   }
 
   private evictIfNeeded(): void {

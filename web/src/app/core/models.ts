@@ -177,6 +177,7 @@ export interface QueueSummaryItem {
 
 export type CatalogMediaType = 'movie' | 'series';
 export type CatalogSearchType = 'all' | CatalogMediaType;
+export type DiscoverCatalogId = 'top' | 'imdbRating' | 'year';
 
 export interface CatalogSearchCard {
   imdbId: string;
@@ -191,6 +192,51 @@ export interface CatalogSearchResponse {
   query: string;
   type: CatalogSearchType;
   results: CatalogSearchCard[];
+}
+
+export interface DiscoverCatalogDefinition {
+  mediaType: CatalogMediaType;
+  catalogId: DiscoverCatalogId;
+  name: string;
+  requiresGenre: boolean;
+  genres: string[];
+  supportsSkip: boolean;
+}
+
+export interface DiscoverManifestResponse {
+  catalogs: DiscoverCatalogDefinition[];
+}
+
+export interface DiscoverBrowseResponse {
+  type: CatalogMediaType;
+  catalogId: DiscoverCatalogId;
+  genre: string | null;
+  skip: number;
+  items: CatalogSearchCard[];
+  hasMore: boolean;
+}
+
+export interface UserCatalogShelf {
+  id: string;
+  mediaType: CatalogMediaType;
+  catalogId: DiscoverCatalogId;
+  genre: string | null;
+  label: string | null;
+  enabled: boolean;
+}
+
+export interface UserCatalogPreferences {
+  shelves: UserCatalogShelf[];
+  isDefault: boolean;
+  updatedAt: number | null;
+}
+
+export interface CatalogPreferencesResponse {
+  preferences: UserCatalogPreferences;
+}
+
+export interface UpdateCatalogPreferencesPayload {
+  shelves: UserCatalogShelf[];
 }
 
 export interface CatalogEpisodeDTO {
