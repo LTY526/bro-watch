@@ -21,6 +21,7 @@ import {
   lucideRefreshCw,
   lucideRotateCcw,
   lucideSearch,
+  lucideSlidersHorizontal,
   lucideTv,
   lucideUser,
   lucideX,
@@ -50,6 +51,8 @@ import {
   parseSearchRouteParams,
   type SearchSnapshot,
 } from '../../core/search-state.service';
+import { ToastService } from '../../core/toast.service';
+import { CatalogCustomizeDialogComponent } from './catalog-customize-dialog.component';
 import {
   buildDiscoverBrowseParams,
   buildDiscoverShelfQueryKey,
@@ -96,10 +99,12 @@ type PosterClickContext = 'search' | 'discover' | 'see-all';
     HlmButton,
     HlmInput,
     NgIcon,
+    CatalogCustomizeDialogComponent,
   ],
   viewProviders: [
     provideIcons({
       lucideSearch,
+      lucideSlidersHorizontal,
       lucideFilm,
       lucideTv,
       lucideAlertCircle,
@@ -125,6 +130,21 @@ type PosterClickContext = 'search' | 'discover' | 'see-all';
             }
           </p>
         </div>
+
+        @if (!hasSearched() && !loading()) {
+          <button
+            hlmBtn
+            type="button"
+            variant="outline"
+            size="sm"
+            class="min-h-9 shrink-0"
+            [disabled]="discoverPreferencesLoading()"
+            (click)="openCustomizeDialog()"
+          >
+            <ng-icon name="lucideSlidersHorizontal" size="14" />
+            Customize
+          </button>
+        }
       </div>
 
       <!-- Search Input + Type Filter Chips -->
@@ -526,8 +546,19 @@ type PosterClickContext = 'search' | 'discover' | 'see-all';
                 <button
                   hlmBtn
                   type="button"
+                  size="sm"
+                  class="min-h-9"
+                  (click)="openCustomizeDialog()"
+                >
+                  <ng-icon name="lucideSlidersHorizontal" size="14" />
+                  Customize Shelves
+                </button>
+                <button
+                  hlmBtn
+                  type="button"
                   variant="outline"
                   size="sm"
+                  class="min-h-9"
                   [disabled]="discoverResetting()"
                   (click)="resetDiscoverPreferences()"
                 >
@@ -552,15 +583,29 @@ type PosterClickContext = 'search' | 'discover' | 'see-all';
                   Switch back to All to view your enabled recommendation shelves, or search directly above.
                 </p>
               </div>
-              <button
-                hlmBtn
-                type="button"
-                variant="outline"
-                size="sm"
-                (click)="setTypeFilter('all')"
-              >
-                Show all shelves
-              </button>
+              <div class="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="min-h-9"
+                  (click)="setTypeFilter('all')"
+                >
+                  Show all shelves
+                </button>
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  class="min-h-9"
+                  (click)="openCustomizeDialog()"
+                >
+                  <ng-icon name="lucideSlidersHorizontal" size="14" />
+                  Customize
+                </button>
+              </div>
             </div>
           }
 
@@ -641,6 +686,13 @@ type PosterClickContext = 'search' | 'discover' | 'see-all';
           }
         }
       }
+      <app-catalog-customize-dialog
+        [open]="customizeDialogOpen()"
+        [shelves]="discoverPreferences()?.shelves ?? []"
+        [isDefault]="discoverPreferences()?.isDefault ?? false"
+        (closed)="customizeDialogOpen.set(false)"
+        (preferencesChanged)="onCustomizePreferencesChanged($event)"
+      />
     </div>
   `,
 })
@@ -651,6 +703,7 @@ export class SearchComponent implements OnDestroy {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly searchState = inject(SearchStateService);
+  private readonly toast = inject(ToastService);
 
   protected readonly query = signal<string>('');
   protected readonly lastQuery = signal<string>('');
@@ -671,6 +724,7 @@ export class SearchComponent implements OnDestroy {
   protected readonly discoverPreferencesLoading = signal<boolean>(false);
   protected readonly discoverPreferencesFailed = signal<boolean>(false);
   protected readonly discoverResetting = signal<boolean>(false);
+  protected readonly customizeDialogOpen = signal<boolean>(false);
   protected readonly shelfStates = signal<Map<string, ShelfRuntimeState>>(new Map());
 
   // Expanded "See all" state
@@ -875,6 +929,8 @@ export class SearchComponent implements OnDestroy {
    * Exposed cleanly so T04's Customize sheet can apply saved changes without rewriting T03.
    */
   public reloadDiscoverPreferences(updatedPreferences?: UserCatalogPreferences): void {
+    this.discoverShelvesSeq += 1;
+    this.seeAllSeq += 1;
     this.searchState.clearDiscoverCache();
     this.shelfStates.set(new Map());
     if (updatedPreferences) {
@@ -886,6 +942,23 @@ export class SearchComponent implements OnDestroy {
       return;
     }
     void this.ensureDiscoverLoaded(true);
+  }
+
+  protected async openCustomizeDialog(): Promise<void> {
+    if (this.discoverPreferencesLoading()) return;
+    if (!this.discoverPreferences()) {
+      await this.ensureDiscoverLoaded(true);
+      if (this.destroyed) return;
+      if (!this.discoverPreferences()) {
+        this.toast.error('Unable to load catalog preferences right now.');
+        return;
+      }
+    }
+    this.customizeDialogOpen.set(true);
+  }
+
+  protected onCustomizePreferencesChanged(updatedPreferences: UserCatalogPreferences): void {
+    this.reloadDiscoverPreferences(updatedPreferences);
   }
 
   protected shelfDisplayTitle(
@@ -974,15 +1047,19 @@ export class SearchComponent implements OnDestroy {
     this.searchState.setDiscoverTypeFilter('all');
     this.resetLocalState();
     this.clearSeeAllState();
-    void this.router.navigate([], {
-      relativeTo: this.route,
-      queryParams: {
-        ...buildSearchQueryParams({ query: '', type: 'all', person: null }),
-        discover: null,
-      },
-      replaceUrl: true,
-    });
-    void this.ensureDiscoverLoaded(false);
+    const hasUrlParams = this.route.snapshot.queryParamMap.keys.length > 0;
+    if (hasUrlParams) {
+      void this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: {
+          ...buildSearchQueryParams({ query: '', type: 'all', person: null }),
+          discover: null,
+        },
+        replaceUrl: true,
+      });
+    } else {
+      void this.ensureDiscoverLoaded(false);
+    }
   }
 
   protected clearPersonFilter(): void {
@@ -1039,10 +1116,14 @@ export class SearchComponent implements OnDestroy {
     try {
       const res = await this.api.delete<CatalogPreferencesResponse>('/api/catalog/preferences');
       if (this.destroyed) return;
+      this.toast.success('Catalog shelves reset to defaults');
       this.reloadDiscoverPreferences(res.preferences);
-    } catch {
+    } catch (err) {
       if (this.destroyed) return;
       this.discoverPreferencesFailed.set(true);
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Unable to reset catalog preferences right now.',
+      );
     } finally {
       if (!this.destroyed) {
         this.discoverResetting.set(false);
