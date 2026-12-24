@@ -87,24 +87,26 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
     <div class="flex min-h-dvh w-full bg-background text-foreground">
       <!-- Desktop Collapsible Sidebar -->
       <aside
-        class="hidden md:flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar pt-safe pb-safe pl-safe transition-[width] duration-200"
+        class="hidden md:flex sticky top-0 h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar pt-safe pb-safe pl-safe transition-[width] duration-200"
         [class]="sidebarCollapsed() ? 'w-16' : 'w-56'"
         aria-label="Primary navigation"
       >
-        <div
-          class="flex h-14 items-center gap-2.5 border-b border-sidebar-border px-3.5"
-          [class.justify-center]="sidebarCollapsed()"
-        >
-          <a
-            routerLink="/search"
-            class="flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
-            title="bro-watch"
+        <div class="border-b border-sidebar-border">
+          <div
+            class="flex h-14 items-center gap-2.5 px-3.5"
+            [class.justify-center]="sidebarCollapsed()"
           >
-            <app-brand-mark [size]="28" />
-            @if (!sidebarCollapsed()) {
-              <span class="text-sm font-semibold tracking-tight text-sidebar-foreground">bro-watch</span>
-            }
-          </a>
+            <a
+              routerLink="/search"
+              class="flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md"
+              title="bro-watch"
+            >
+              <app-brand-mark [size]="28" />
+              @if (!sidebarCollapsed()) {
+                <span class="text-sm font-semibold tracking-tight text-sidebar-foreground">bro-watch</span>
+              }
+            </a>
+          </div>
         </div>
 
         <nav class="flex-1 space-y-4 overflow-y-auto px-2 py-3">
