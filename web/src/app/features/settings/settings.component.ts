@@ -3,9 +3,11 @@ import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
   lucideCheckCircle2,
+  lucideCoins,
   lucideEyeOff,
   lucideFolder,
   lucideFolderPlus,
+  lucideGlobe,
   lucideHardDrive,
   lucideInfo,
   lucidePlus,
@@ -24,6 +26,14 @@ import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { HlmTabs, HlmTabsContent, HlmTabsList, HlmTabsTrigger } from '@spartan-ng/helm/tabs';
 import { ApiError, ApiService } from '../../core/api.service';
+import {
+  COMMON_IANA_TIMEZONES,
+  MAX_DAILY_CREDITS,
+  MIN_DAILY_CREDITS,
+  detectBrowserTimeZone,
+  isValidIanaTimeZone,
+} from '../../core/credits.utils';
+import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
   JellyfinLibrariesResponse,
   JellyfinLibraryDTO,
@@ -40,6 +50,7 @@ import type {
 import {
   type LibraryRootDraft,
   type SpeedLimitUnit,
+  buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildStorageUpdatePayload,
@@ -82,6 +93,8 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
     provideIcons({
       lucideCheckCircle2,
       lucideAlertCircle,
+      lucideCoins,
+      lucideGlobe,
       lucideInfo,
       lucidePlus,
       lucideTrash2,
@@ -103,7 +116,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
         <div>
           <h1 class="text-xl font-bold tracking-tight">Settings</h1>
           <p class="mt-0.5 text-sm text-muted-foreground">
-            Configure stream addon access, library storage mounts, media server refresh, downloader options, and background jobs.
+            Configure stream addon access, library storage mounts, media server refresh, downloader options, request credits, and background jobs.
           </p>
         </div>
         <button
@@ -146,6 +159,9 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               </button>
               <button type="button" hlmTabsTrigger="downloader" class="px-3 text-xs sm:text-sm">
                 Downloader
+              </button>
+              <button type="button" hlmTabsTrigger="credits" class="px-3 text-xs sm:text-sm">
+                Request Credits
               </button>
               <button type="button" hlmTabsTrigger="outbox" class="px-3 text-xs sm:text-sm">
                 Background Jobs
@@ -1024,7 +1040,122 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             </div>
           </section>
 
-          <!-- TAB 5: Background Jobs (Outbox) -->
+          <section hlmTabsContent="credits" hlmCard class="gap-5 p-5">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <ng-icon name="lucideCoins" size="17" class="accent-text" />
+                <h2 class="text-base font-semibold">Request Credits &amp; Timezone</h2>
+                <span
+                  hlmBadge
+                  variant="secondary"
+                  class="font-mono text-[10px]"
+                  [class]="
+                    creditsEnabled()
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : ''
+                  "
+                >
+                  {{ creditsEnabled() ? 'ENABLED' : 'DISABLED' }}
+                </span>
+              </div>
+              <p class="text-xs text-muted-foreground">
+                Control daily request allowances for normal users and the timezone used for daily midnight resets.
+              </p>
+            </div>
+
+            <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
+              <div>
+                <div class="text-sm font-semibold">Enable Request Credits</div>
+                <p class="text-xs text-muted-foreground">
+                  Normal users spend 1 credit per request while administrators remain unlimited (∞).
+                  Disabling hides credit indicators across all open sessions without deleting existing balances or history.
+                </p>
+              </div>
+              <hlm-switch
+                aria-label="Enable request credits"
+                [checked]="creditsEnabled()"
+                (checkedChange)="creditsEnabled.set($event); creditsError.set(null)"
+              />
+            </div>
+
+            @if (creditsError()) {
+              <div hlmAlert variant="destructive">
+                <ng-icon name="lucideAlertCircle" size="16" />
+                <p hlmAlertDescription class="text-xs">{{ creditsError() }}</p>
+              </div>
+            }
+
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div class="space-y-1.5">
+                <label for="credits-default-daily" class="block text-xs font-medium text-foreground">
+                  Default Daily Credits ({{ minDailyCredits }}–{{ maxDailyCredits }})
+                </label>
+                <input
+                  hlmInput
+                  id="credits-default-daily"
+                  type="number"
+                  [min]="minDailyCredits"
+                  [max]="maxDailyCredits"
+                  step="1"
+                  class="w-full font-mono text-xs"
+                  [value]="defaultDailyCreditsInput()"
+                  (input)="defaultDailyCreditsInput.set(asInputValue($event)); creditsError.set(null)"
+                />
+                <p class="text-[11px] text-muted-foreground">
+                  Users without a per-user override top up to this amount each new calendar day. Mid-day increases take effect tomorrow.
+                </p>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <label for="credits-server-timezone" class="block text-xs font-medium text-foreground">
+                    Server Timezone (IANA)
+                  </label>
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    (click)="useBrowserTimezone()"
+                  >
+                    <ng-icon name="lucideGlobe" size="12" />
+                    Use Browser Timezone
+                  </button>
+                </div>
+                <input
+                  hlmInput
+                  id="credits-server-timezone"
+                  type="text"
+                  list="iana-timezones"
+                  autocomplete="off"
+                  placeholder="UTC"
+                  class="w-full font-mono text-xs"
+                  [value]="serverTimezone()"
+                  (input)="serverTimezone.set(asInputValue($event)); creditsError.set(null)"
+                />
+                <datalist id="iana-timezones">
+                  @for (tz of commonTimezones; track tz) {
+                    <option [value]="tz"></option>
+                  }
+                </datalist>
+                <p class="text-[11px] text-muted-foreground">
+                  Daily credit refills reset at local midnight in this timezone (DST-safe).
+                </p>
+              </div>
+            </div>
+
+            <div class="pt-1">
+              <button
+                hlmBtn
+                type="button"
+                [disabled]="savingCredits()"
+                (click)="saveCreditsSettings()"
+              >
+                {{ savingCredits() ? 'Saving…' : 'Save Credits & Timezone' }}
+              </button>
+            </div>
+          </section>
+
           <section hlmTabsContent="outbox" hlmCard class="gap-4 p-5">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -1145,7 +1276,12 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
 })
 export class SettingsComponent implements OnInit {
   private readonly api = inject(ApiService);
+  private readonly downloadsStore = inject(DownloadsStoreService);
   private readonly toast = inject(ToastService);
+
+  protected readonly commonTimezones = COMMON_IANA_TIMEZONES;
+  protected readonly minDailyCredits = MIN_DAILY_CREDITS;
+  protected readonly maxDailyCredits = MAX_DAILY_CREDITS;
 
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
@@ -1204,6 +1340,12 @@ export class SettingsComponent implements OnInit {
     const totalKbps = speedLimitToKbps(this.totalSpeedValue(), this.totalSpeedUnit());
     return perFileKbps > 0 && totalKbps > 0 && perFileKbps > totalKbps;
   });
+
+  protected readonly creditsEnabled = signal<boolean>(true);
+  protected readonly defaultDailyCreditsInput = signal<string>('5');
+  protected readonly serverTimezone = signal<string>('UTC');
+  protected readonly creditsError = signal<string | null>(null);
+  protected readonly savingCredits = signal<boolean>(false);
 
   // Outbox state
   protected readonly outboxJobs = signal<OutboxJobDTO[]>([]);
@@ -1579,6 +1721,64 @@ export class SettingsComponent implements OnInit {
     }
   }
 
+  protected useBrowserTimezone(): void {
+    this.serverTimezone.set(detectBrowserTimeZone());
+    this.creditsError.set(null);
+  }
+
+  protected async saveCreditsSettings(): Promise<void> {
+    this.creditsError.set(null);
+
+    const rawDaily = this.defaultDailyCreditsInput().trim();
+    if (!/^\d+$/.test(rawDaily)) {
+      this.creditsError.set(
+        `Default daily credits must be a whole number between ${MIN_DAILY_CREDITS} and ${MAX_DAILY_CREDITS}.`,
+      );
+      return;
+    }
+    const parsedDaily = Number(rawDaily);
+    if (
+      !Number.isSafeInteger(parsedDaily) ||
+      parsedDaily < MIN_DAILY_CREDITS ||
+      parsedDaily > MAX_DAILY_CREDITS
+    ) {
+      this.creditsError.set(
+        `Default daily credits must be between ${MIN_DAILY_CREDITS} and ${MAX_DAILY_CREDITS}.`,
+      );
+      return;
+    }
+
+    const tz = this.serverTimezone().trim();
+    if (!isValidIanaTimeZone(tz)) {
+      this.creditsError.set(
+        'Server timezone must be a valid IANA timezone (for example "UTC", "America/New_York", or "Asia/Singapore").',
+      );
+      return;
+    }
+
+    this.savingCredits.set(true);
+    try {
+      const payload = buildCreditsSettingsUpdatePayload({
+        creditsEnabled: this.creditsEnabled(),
+        defaultDailyCredits: parsedDaily,
+        serverTimezone: tz,
+      });
+      const res = await this.api.put<SettingsResponse>('/api/settings', payload);
+      this.hydrateFromPublicSettings(res.settings);
+      void this.downloadsStore.refreshCredits();
+      this.toast.success('Request credits and timezone settings saved');
+    } catch (err) {
+      const msg =
+        err instanceof ApiError
+          ? err.message
+          : 'Failed to save request credits and timezone settings.';
+      this.creditsError.set(msg);
+      this.toast.error(msg);
+    } finally {
+      this.savingCredits.set(false);
+    }
+  }
+
   protected setOutboxFilter(filter: OutboxFilter): void {
     this.outboxFilter.set(filter);
     void this.loadOutbox();
@@ -1675,5 +1875,10 @@ export class SettingsComponent implements OnInit {
     const parsedPerFile = parseSpeedLimit(s.downloadPerFileSpeedLimit);
     this.perFileSpeedValue.set(parsedPerFile.value);
     this.perFileSpeedUnit.set(parsedPerFile.unit);
+
+    this.creditsEnabled.set(s.creditsEnabled ?? true);
+    this.defaultDailyCreditsInput.set(String(s.defaultDailyCredits ?? 5));
+    this.serverTimezone.set(s.serverTimezone || 'UTC');
+    this.creditsError.set(null);
   }
 }

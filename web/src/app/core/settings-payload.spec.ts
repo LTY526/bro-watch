@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildStorageUpdatePayload,
@@ -217,5 +218,43 @@ describe('Write-Only Settings Payload Builders', () => {
       'tagone',
       'tagtwo',
     ]);
+  });
+
+  it('builds request credits and timezone settings payload cleanly', () => {
+    expect(
+      buildCreditsSettingsUpdatePayload({
+        creditsEnabled: true,
+        defaultDailyCredits: 5,
+        serverTimezone: '  Asia/Singapore  ',
+      }),
+    ).toEqual({
+      creditsEnabled: true,
+      defaultDailyCredits: 5,
+      serverTimezone: 'Asia/Singapore',
+    });
+
+    expect(
+      buildCreditsSettingsUpdatePayload({
+        creditsEnabled: false,
+        defaultDailyCredits: 0,
+        serverTimezone: '   ',
+      }),
+    ).toEqual({
+      creditsEnabled: false,
+      defaultDailyCredits: 0,
+      serverTimezone: 'UTC',
+    });
+
+    expect(
+      buildCreditsSettingsUpdatePayload({
+        creditsEnabled: true,
+        defaultDailyCredits: 2500,
+        serverTimezone: 'America/New_York',
+      }),
+    ).toEqual({
+      creditsEnabled: true,
+      defaultDailyCredits: 1000,
+      serverTimezone: 'America/New_York',
+    });
   });
 });

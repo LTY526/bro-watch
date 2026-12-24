@@ -1,9 +1,19 @@
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  OnInit,
+  computed,
+  effect,
+  inject,
+  signal,
+} from '@angular/core';
 import { Router } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
   lucideAlertTriangle,
+  lucideCoins,
+  lucideHistory,
   lucidePencil,
   lucidePlus,
   lucideRefreshCw,
@@ -27,8 +37,18 @@ import {
 } from '@spartan-ng/helm/table';
 import { ApiError, ApiService } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
+import {
+  formatCreditDelta,
+  formatRefillTime,
+  validateCreditAdjustment,
+  validateDailyAllowanceOverride,
+} from '../../core/credits.utils';
+import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
+  AdjustUserCreditsResponse,
+  CreditSummaryDTO,
   OkResponse,
+  UpdateUserCreditsResponse,
   UpdateUserPayload,
   UserDTO,
   UserResponse,
@@ -36,6 +56,7 @@ import type {
   UsersListResponse,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
+import { CreditHistoryDialogComponent } from '../../layout/credit-history-dialog.component';
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{2,64}$/;
 const MIN_PASSWORD_LENGTH = 8;
@@ -59,6 +80,7 @@ const MIN_PASSWORD_LENGTH = 8;
     HlmTh,
     HlmTd,
     NgIcon,
+    CreditHistoryDialogComponent,
   ],
   viewProviders: [
     provideIcons({
@@ -69,6 +91,8 @@ const MIN_PASSWORD_LENGTH = 8;
       lucideTrash2,
       lucideAlertTriangle,
       lucideAlertCircle,
+      lucideCoins,
+      lucideHistory,
       lucideX,
     }),
   ],
@@ -126,6 +150,9 @@ const MIN_PASSWORD_LENGTH = 8;
                 <tr hlmTr>
                   <th hlmTh class="px-4">User</th>
                   <th hlmTh class="px-4">Role</th>
+                  @if (creditsEnabled()) {
+                    <th hlmTh class="px-4">Credits</th>
+                  }
                   <th hlmTh class="px-4">Created</th>
                   <th hlmTh class="px-4 text-right">Actions</th>
                 </tr>
@@ -157,11 +184,71 @@ const MIN_PASSWORD_LENGTH = 8;
                         {{ u.role.toUpperCase() }}
                       </span>
                     </td>
+                    @if (creditsEnabled()) {
+                      <td hlmTd class="px-4">
+                        @if (u.role === 'admin' || u.credits?.unlimited) {
+                          <span
+                            hlmBadge
+                            variant="secondary"
+                            class="font-mono text-xs"
+                            title="Unlimited request credits"
+                          >
+                            ∞
+                          </span>
+                        } @else if (u.credits; as credits) {
+                          <div class="flex items-center gap-1.5 font-mono text-xs">
+                            <span
+                              class="font-semibold"
+                              [class]="(credits.balance ?? 0) === 0 ? 'text-destructive' : 'text-foreground'"
+                            >
+                              {{ credits.balance ?? 0 }} /
+                              {{ credits.dailyAllowance ?? credits.defaultDailyCredits }}
+                            </span>
+                            @if (credits.dailyAllowanceOverride !== null) {
+                              <span
+                                hlmBadge
+                                variant="outline"
+                                class="font-mono text-[9.5px]"
+                                title="Custom daily allowance override"
+                              >
+                                OVERRIDE
+                              </span>
+                            }
+                          </div>
+                        } @else {
+                          <span class="font-mono text-xs text-muted-foreground">—</span>
+                        }
+                      </td>
+                    }
                     <td hlmTd class="px-4 text-xs text-muted-foreground">
                       {{ formatTimestamp(u.createdAt) }}
                     </td>
                     <td hlmTd class="px-4 text-right">
                       <div class="inline-flex items-center justify-end gap-2">
+                        @if (creditsEnabled()) {
+                          @if (u.role !== 'admin') {
+                            <button
+                              hlmBtn
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              (click)="openCreditsDialog(u)"
+                            >
+                              <ng-icon name="lucideCoins" size="13" />
+                              Credits
+                            </button>
+                          }
+                          <button
+                            hlmBtn
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            (click)="openLedgerDialog(u)"
+                          >
+                            <ng-icon name="lucideHistory" size="13" />
+                            Ledger
+                          </button>
+                        }
                         <button
                           hlmBtn
                           type="button"
@@ -210,8 +297,22 @@ const MIN_PASSWORD_LENGTH = 8;
                       <span hlmBadge variant="outline" class="font-mono text-[10px]">YOU</span>
                     }
                   </div>
-                  <div class="text-xs text-muted-foreground">
-                    Created {{ formatTimestamp(u.createdAt) }}
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                    <span>Created {{ formatTimestamp(u.createdAt) }}</span>
+                    @if (creditsEnabled()) {
+                      <span>·</span>
+                      @if (u.role === 'admin' || u.credits?.unlimited) {
+                        <span class="font-mono font-semibold text-foreground">Credits: ∞</span>
+                      } @else if (u.credits; as credits) {
+                        <span
+                          class="font-mono font-semibold"
+                          [class]="(credits.balance ?? 0) === 0 ? 'text-destructive' : 'text-foreground'"
+                        >
+                          Credits: {{ credits.balance ?? 0 }} /
+                          {{ credits.dailyAllowance ?? credits.defaultDailyCredits }}
+                        </span>
+                      }
+                    }
                   </div>
                 </div>
                 <span
@@ -223,7 +324,31 @@ const MIN_PASSWORD_LENGTH = 8;
                 </span>
               </div>
 
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                @if (creditsEnabled()) {
+                  @if (u.role !== 'admin') {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      (click)="openCreditsDialog(u)"
+                    >
+                      <ng-icon name="lucideCoins" size="13" />
+                      Credits
+                    </button>
+                  }
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    (click)="openLedgerDialog(u)"
+                  >
+                    <ng-icon name="lucideHistory" size="13" />
+                    Ledger
+                  </button>
+                }
                 <button
                   hlmBtn
                   type="button"
@@ -517,13 +642,229 @@ const MIN_PASSWORD_LENGTH = 8;
         </div>
       </div>
     }
+
+    @if (creditsEnabled() && adjustingUser(); as target) {
+      <div
+        class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs sm:items-center sm:p-4"
+        (click)="closeCreditsDialog()"
+      >
+        <div
+          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
+          role="dialog"
+          aria-modal="true"
+          [attr.aria-label]="'Manage credits for ' + target.username"
+          (click)="$event.stopPropagation()"
+        >
+          <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
+          <div class="flex items-center justify-between border-b border-border px-5 py-3.5">
+            <div class="min-w-0">
+              <h2 class="truncate text-base font-semibold">Credits — {{ target.username }}</h2>
+              <p class="text-xs text-muted-foreground">
+                Adjust balance with a note or set a custom daily allowance.
+              </p>
+            </div>
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close credits dialog"
+              (click)="closeCreditsDialog()"
+            >
+              <ng-icon name="lucideX" size="16" />
+            </button>
+          </div>
+
+          <div class="flex-1 space-y-5 overflow-y-auto p-5">
+            @if (target.credits; as c) {
+              <div class="grid grid-cols-2 gap-2.5 rounded-xl border border-border bg-muted/30 p-3 text-xs">
+                <div>
+                  <div class="text-[11px] text-muted-foreground">Current Balance</div>
+                  <div class="mt-0.5 font-mono text-lg font-bold text-foreground">
+                    {{ c.balance ?? 0 }}
+                  </div>
+                </div>
+                <div>
+                  <div class="text-[11px] text-muted-foreground">Daily Allowance</div>
+                  <div class="mt-0.5 font-mono text-lg font-bold text-foreground">
+                    {{ c.dailyAllowance ?? c.defaultDailyCredits }}
+                    @if (c.dailyAllowanceOverride !== null) {
+                      <span class="ml-1 font-sans text-[10px] font-medium text-muted-foreground">(override)</span>
+                    }
+                  </div>
+                </div>
+                <div class="col-span-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+                  Next refill: {{ formatRefill(c.nextRefillAt, c.serverTimezone) }}
+                </div>
+              </div>
+            }
+
+            <form class="space-y-3" (submit)="submitCreditAdjust($event)" novalidate>
+              <div class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Add or Deduct Credits
+              </div>
+
+              @if (adjustError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="15" />
+                  <p hlmAlertDescription class="text-xs">{{ adjustError() }}</p>
+                </div>
+              }
+
+              <div class="flex flex-wrap gap-1.5">
+                @for (preset of adjustPresets; track preset) {
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    class="font-mono"
+                    (click)="setAdjustDeltaPreset(preset)"
+                  >
+                    {{ formatDelta(preset) }}
+                  </button>
+                }
+              </div>
+
+              <div class="space-y-1.5">
+                <label for="credit-adjust-delta" class="block text-xs font-medium text-foreground">
+                  Credit delta (positive to add, negative to deduct)
+                </label>
+                <input
+                  hlmInput
+                  id="credit-adjust-delta"
+                  type="number"
+                  step="1"
+                  placeholder="e.g. 5 or -2"
+                  class="w-full font-mono text-xs"
+                  [value]="adjustDeltaInput()"
+                  (input)="adjustDeltaInput.set(asInputValue($event)); adjustError.set(null)"
+                />
+                @if (adjustPreview(); as preview) {
+                  <p class="font-mono text-[11px] text-muted-foreground">
+                    Balance after adjustment:
+                    <span class="font-semibold text-foreground">{{ preview.nextBalance }}</span>
+                  </p>
+                }
+              </div>
+
+              <div class="space-y-1.5">
+                <label for="credit-adjust-note" class="block text-xs font-medium text-foreground">
+                  Optional note
+                </label>
+                <input
+                  hlmInput
+                  id="credit-adjust-note"
+                  type="text"
+                  maxlength="500"
+                  placeholder="e.g. Bonus credits for new season"
+                  class="w-full text-xs"
+                  [value]="adjustNoteInput()"
+                  (input)="adjustNoteInput.set(asInputValue($event))"
+                />
+              </div>
+
+              <div class="flex justify-end">
+                <button hlmBtn type="submit" size="sm" [disabled]="savingAdjust()">
+                  {{ savingAdjust() ? 'Applying…' : 'Apply Adjustment' }}
+                </button>
+              </div>
+            </form>
+
+            <form
+              class="space-y-3 border-t border-border pt-4"
+              (submit)="submitOverride($event)"
+              novalidate
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  Daily Allowance Override
+                </div>
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  [disabled]="overrideInput().trim() === '' || savingOverride()"
+                  (click)="overrideInput.set(''); overrideError.set(null)"
+                >
+                  Use Global Default
+                </button>
+              </div>
+
+              @if (overrideError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="15" />
+                  <p hlmAlertDescription class="text-xs">{{ overrideError() }}</p>
+                </div>
+              }
+
+              <div class="space-y-1.5">
+                <label for="credit-daily-override" class="block text-xs font-medium text-foreground">
+                  Per-user daily credits (0–1000, blank = global default)
+                </label>
+                <input
+                  hlmInput
+                  id="credit-daily-override"
+                  type="number"
+                  min="0"
+                  max="1000"
+                  step="1"
+                  [placeholder]="'Global default (' + (target.credits?.defaultDailyCredits ?? 5) + ')'"
+                  class="w-full font-mono text-xs"
+                  [value]="overrideInput()"
+                  (input)="overrideInput.set(asInputValue($event)); overrideError.set(null)"
+                />
+                <p class="text-[11px] text-muted-foreground">
+                  Leave blank to inherit the global default ({{ target.credits?.defaultDailyCredits ?? 5 }}).
+                  Mid-day allowance increases take effect on the next calendar day.
+                </p>
+              </div>
+
+              <div class="flex justify-end">
+                <button hlmBtn type="submit" variant="outline" size="sm" [disabled]="savingOverride()">
+                  {{ savingOverride() ? 'Saving…' : 'Save Override' }}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-border px-5 py-3">
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="sm"
+              (click)="openLedgerFromCreditsDialog(target)"
+            >
+              <ng-icon name="lucideHistory" size="14" />
+              View Ledger
+            </button>
+            <button hlmBtn type="button" variant="outline" (click)="closeCreditsDialog()">
+              Done
+            </button>
+          </div>
+        </div>
+      </div>
+    }
+
+    <app-credit-history-dialog
+      [open]="creditsEnabled() && ledgerUser() !== null"
+      [userId]="ledgerUser()?.id ?? null"
+      [userLabel]="ledgerUser()?.username ?? null"
+      (closed)="closeLedgerDialog()"
+    />
   `,
 })
 export class UsersComponent implements OnInit {
   private readonly api = inject(ApiService);
   private readonly auth = inject(AuthService);
+  protected readonly downloadsStore = inject(DownloadsStoreService);
   private readonly router = inject(Router);
   private readonly toast = inject(ToastService);
+
+  protected readonly creditsEnabled = this.downloadsStore.creditsEnabled;
+  protected readonly adjustPresets: readonly number[] = [-5, -1, 1, 5, 10];
 
   protected readonly users = signal<UserDTO[]>([]);
   protected readonly loading = signal<boolean>(false);
@@ -546,9 +887,45 @@ export class UsersComponent implements OnInit {
   protected readonly deleteError = signal<string | null>(null);
   protected readonly savingDelete = signal<boolean>(false);
 
+  protected readonly adjustingUser = signal<UserDTO | null>(null);
+  protected readonly adjustDeltaInput = signal<string>('');
+  protected readonly adjustNoteInput = signal<string>('');
+  protected readonly adjustError = signal<string | null>(null);
+  protected readonly savingAdjust = signal<boolean>(false);
+
+  protected readonly overrideInput = signal<string>('');
+  protected readonly overrideError = signal<string | null>(null);
+  protected readonly savingOverride = signal<boolean>(false);
+
+  protected readonly ledgerUser = signal<UserDTO | null>(null);
+
   protected readonly adminCount = computed(
     () => this.users().filter((u) => u.role === 'admin').length,
   );
+
+  protected readonly adjustPreview = computed(() => {
+    const target = this.adjustingUser();
+    const raw = this.adjustDeltaInput().trim();
+    if (!target || raw.length === 0) return null;
+    const currentBalance = target.credits?.balance ?? 0;
+    const check = validateCreditAdjustment(raw, currentBalance);
+    return check.ok ? check : null;
+  });
+
+  private prevCreditsEnabled: boolean | null = null;
+
+  constructor() {
+    effect(() => {
+      const enabled = this.creditsEnabled();
+      if (!enabled) {
+        this.adjustingUser.set(null);
+        this.ledgerUser.set(null);
+      } else if (this.prevCreditsEnabled === false && this.users().length > 0) {
+        void this.loadUsers();
+      }
+      this.prevCreditsEnabled = enabled;
+    });
+  }
 
   ngOnInit(): void {
     void this.loadUsers();
@@ -720,6 +1097,135 @@ export class UsersComponent implements OnInit {
       this.deleteError.set(err instanceof ApiError ? err.message : 'Failed to delete user.');
     } finally {
       this.savingDelete.set(false);
+    }
+  }
+
+  protected openCreditsDialog(user: UserDTO): void {
+    if (user.role === 'admin') return;
+    this.adjustingUser.set(user);
+    this.adjustDeltaInput.set('');
+    this.adjustNoteInput.set('');
+    this.adjustError.set(null);
+    const override = user.credits?.dailyAllowanceOverride;
+    this.overrideInput.set(override !== null && override !== undefined ? String(override) : '');
+    this.overrideError.set(null);
+  }
+
+  protected closeCreditsDialog(): void {
+    if (this.savingAdjust() || this.savingOverride()) return;
+    this.adjustingUser.set(null);
+  }
+
+  protected setAdjustDeltaPreset(preset: number): void {
+    this.adjustDeltaInput.set(String(preset));
+    this.adjustError.set(null);
+  }
+
+  protected async submitCreditAdjust(event: Event): Promise<void> {
+    event.preventDefault();
+    const target = this.adjustingUser();
+    if (!target || this.savingAdjust()) return;
+
+    this.adjustError.set(null);
+    const currentBalance = target.credits?.balance ?? 0;
+    const validation = validateCreditAdjustment(this.adjustDeltaInput(), currentBalance);
+    if (!validation.ok) {
+      this.adjustError.set(validation.error);
+      return;
+    }
+
+    const trimmedNote = this.adjustNoteInput().trim();
+    this.savingAdjust.set(true);
+    try {
+      const res = await this.api.post<AdjustUserCreditsResponse>(
+        `/api/users/${target.id}/credits/adjust`,
+        {
+          delta: validation.delta,
+          note: trimmedNote.length > 0 ? trimmedNote : null,
+        },
+      );
+      this.updateUserCredits(target.id, res.creditSummary);
+      this.adjustDeltaInput.set('');
+      this.adjustNoteInput.set('');
+      this.toast.success(
+        `Adjusted ${target.username}'s credits (${formatCreditDelta(validation.delta)})`,
+      );
+    } catch (err) {
+      this.adjustError.set(
+        err instanceof ApiError ? err.message : 'Failed to adjust user credits.',
+      );
+    } finally {
+      this.savingAdjust.set(false);
+    }
+  }
+
+  protected async submitOverride(event: Event): Promise<void> {
+    event.preventDefault();
+    const target = this.adjustingUser();
+    if (!target || this.savingOverride()) return;
+
+    this.overrideError.set(null);
+    const validation = validateDailyAllowanceOverride(this.overrideInput());
+    if (!validation.ok) {
+      this.overrideError.set(validation.error);
+      return;
+    }
+
+    this.savingOverride.set(true);
+    try {
+      const res = await this.api.patch<UpdateUserCreditsResponse>(
+        `/api/users/${target.id}/credits`,
+        { dailyAllowanceOverride: validation.value },
+      );
+      this.updateUserCredits(target.id, res.creditSummary);
+      this.overrideInput.set(
+        res.creditSummary.dailyAllowanceOverride !== null
+          ? String(res.creditSummary.dailyAllowanceOverride)
+          : '',
+      );
+      this.toast.success(
+        validation.value === null
+          ? `Reset ${target.username} to global daily allowance`
+          : `Set ${target.username}'s daily allowance to ${validation.value}`,
+      );
+    } catch (err) {
+      this.overrideError.set(
+        err instanceof ApiError ? err.message : 'Failed to update daily allowance override.',
+      );
+    } finally {
+      this.savingOverride.set(false);
+    }
+  }
+
+  protected openLedgerDialog(user: UserDTO): void {
+    this.ledgerUser.set(user);
+  }
+
+  protected openLedgerFromCreditsDialog(user: UserDTO): void {
+    if (this.savingAdjust() || this.savingOverride()) return;
+    this.adjustingUser.set(null);
+    this.ledgerUser.set(user);
+  }
+
+  protected closeLedgerDialog(): void {
+    this.ledgerUser.set(null);
+  }
+
+  protected formatDelta(delta: number): string {
+    return formatCreditDelta(delta);
+  }
+
+  protected formatRefill(nextRefillAt: number | null, tz: string): string {
+    return formatRefillTime(nextRefillAt, tz);
+  }
+
+  private updateUserCredits(userId: number, creditSummary: CreditSummaryDTO): void {
+    this.users.update((list) =>
+      list.map((u) => (u.id === userId ? { ...u, credits: creditSummary } : u)),
+    );
+    const currentAdjusting = this.adjustingUser();
+    if (currentAdjusting && currentAdjusting.id === userId) {
+      this.adjustingUser.set({ ...currentAdjusting, credits: creditSummary });
     }
   }
 

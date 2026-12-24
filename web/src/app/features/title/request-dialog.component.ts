@@ -2,16 +2,23 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
   inject,
   input,
   output,
   signal,
 } from '@angular/core';
 import { NgIcon, provideIcons } from '@ng-icons/core';
-import { lucideCheck, lucideX } from '@ng-icons/lucide';
-import { HlmAlert, HlmAlertDescription } from '@spartan-ng/helm/alert';
+import { lucideAlertTriangle, lucideCheck, lucideCoins, lucideX } from '@ng-icons/lucide';
+import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
 import { HlmButton } from '@spartan-ng/helm/button';
 import { ApiError, ApiService, createIdempotencyKey } from '../../core/api.service';
+import {
+  type InsufficientCreditsInfo,
+  formatRefillTime,
+  isRequestBlockedByCredits,
+  parseInsufficientCreditsError,
+} from '../../core/credits.utils';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
   CatalogMetaDTO,
@@ -25,8 +32,8 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
 @Component({
   selector: 'app-request-dialog',
   standalone: true,
-  imports: [HlmButton, HlmAlert, HlmAlertDescription, NgIcon],
-  viewProviders: [provideIcons({ lucideCheck, lucideX })],
+  imports: [HlmButton, HlmAlert, HlmAlertTitle, HlmAlertDescription, NgIcon],
+  viewProviders: [provideIcons({ lucideAlertTriangle, lucideCheck, lucideCoins, lucideX })],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (open()) {
@@ -87,6 +94,63 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
               }
             </div>
 
+            @if (creditsEnabled() && creditSummary(); as credits) {
+              <div
+                class="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/30 px-3.5 py-2.5 text-xs"
+              >
+                <div class="flex items-start gap-2">
+                  <ng-icon name="lucideCoins" size="15" class="mt-0.5 shrink-0 accent-text" />
+                  <div class="space-y-0.5">
+                    <div class="font-medium text-foreground">
+                      @if (credits.unlimited) {
+                        Request cost: Unlimited
+                      } @else {
+                        Request cost: 1 credit
+                      }
+                    </div>
+                    <p class="text-[11px] text-muted-foreground">
+                      @if (credits.unlimited) {
+                        Administrator accounts have unlimited request credits.
+                      } @else {
+                        1 credit covers this entire request. Duplicates and items already in your library cost 0 credits.
+                      }
+                    </p>
+                  </div>
+                </div>
+                <div class="shrink-0 text-right font-mono">
+                  @if (credits.unlimited) {
+                    <span class="accent-tint-bg accent-text inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold">
+                      ∞
+                    </span>
+                  } @else {
+                    <span
+                      class="inline-flex rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                      [class]="
+                        (credits.balance ?? 0) === 0
+                          ? 'bg-destructive/15 text-destructive'
+                          : 'accent-tint-bg accent-text'
+                      "
+                    >
+                      {{ credits.balance ?? 0 }} / {{ credits.dailyAllowance ?? credits.defaultDailyCredits }}
+                    </span>
+                    <div class="mt-0.5 text-[10px] text-muted-foreground">remaining</div>
+                  }
+                </div>
+              </div>
+
+              @if (blockedByCredits() && !insufficientCreditsError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertTriangle" size="16" />
+                  <h3 hlmAlertTitle>No request credits remaining</h3>
+                  <p hlmAlertDescription class="text-xs">
+                    You have 0 of {{ credits.dailyAllowance ?? credits.defaultDailyCredits }} daily
+                    credits left. Your credits refill at
+                    <span class="font-medium">{{ nextRefillLabel() }}</span>.
+                  </p>
+                </div>
+              }
+            }
+
             <div class="space-y-1.5">
               <label for="request-note" class="text-xs font-medium text-muted-foreground">
                 Optional note for admin
@@ -102,7 +166,18 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
               ></textarea>
             </div>
 
-            @if (errorMessage()) {
+            @if (insufficientCreditsError(); as creditErr) {
+              <div hlmAlert variant="destructive">
+                <ng-icon name="lucideAlertTriangle" size="16" />
+                <h3 hlmAlertTitle>Insufficient request credits</h3>
+                <p hlmAlertDescription class="text-xs">
+                  This request requires {{ creditErr.required }}
+                  credit{{ creditErr.required === 1 ? '' : 's' }}, and you currently have
+                  {{ creditErr.balance }} remaining. Your credits refill at
+                  <span class="font-medium">{{ formatServerRefill(creditErr.nextRefillAt) }}</span>.
+                </p>
+              </div>
+            } @else if (errorMessage()) {
               <div hlmAlert variant="destructive">
                 <div hlmAlertDescription>{{ errorMessage() }}</div>
               </div>
@@ -116,7 +191,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
             <button
               hlmBtn
               type="button"
-              [disabled]="submitting() || (meta().mediaType === 'series' && selectedEpisodes().length === 0)"
+              [disabled]="submitDisabled()"
               (click)="submit()"
             >
               <ng-icon name="lucideCheck" size="15" />
@@ -143,6 +218,26 @@ export class RequestDialogComponent {
   protected readonly note = signal<string>('');
   protected readonly submitting = signal<boolean>(false);
   protected readonly errorMessage = signal<string | null>(null);
+  protected readonly insufficientCreditsError = signal<InsufficientCreditsInfo | null>(null);
+
+  protected readonly creditSummary = this.store.creditSummary;
+  protected readonly creditsEnabled = this.store.creditsEnabled;
+
+  protected readonly blockedByCredits = computed(() =>
+    isRequestBlockedByCredits(this.creditSummary()),
+  );
+
+  protected readonly nextRefillLabel = computed(() => {
+    const summary = this.creditSummary();
+    return formatRefillTime(summary?.nextRefillAt, summary?.serverTimezone);
+  });
+
+  protected readonly submitDisabled = computed(
+    () =>
+      this.submitting() ||
+      this.blockedByCredits() ||
+      (this.meta().mediaType === 'series' && this.selectedEpisodes().length === 0),
+  );
 
   protected readonly episodePreviewLabels = computed(() =>
     this.selectedEpisodes()
@@ -154,15 +249,36 @@ export class RequestDialogComponent {
     Math.max(0, this.selectedEpisodes().length - 12),
   );
 
+  constructor() {
+    effect(() => {
+      if (this.open()) {
+        this.errorMessage.set(null);
+        this.insufficientCreditsError.set(null);
+        void this.store.refreshCredits();
+      }
+    });
+
+    effect(() => {
+      if (!this.creditsEnabled()) {
+        this.insufficientCreditsError.set(null);
+      }
+    });
+  }
+
+  protected formatServerRefill(nextRefillAt: number | null): string {
+    return formatRefillTime(nextRefillAt, this.creditSummary()?.serverTimezone);
+  }
+
   protected close(): void {
     if (this.submitting()) return;
     this.errorMessage.set(null);
+    this.insufficientCreditsError.set(null);
     this.note.set('');
     this.closed.emit();
   }
 
   protected async submit(): Promise<void> {
-    if (this.submitting()) return;
+    if (this.submitDisabled()) return;
 
     const currentMeta = this.meta();
     const trimmedNote = this.note().trim();
@@ -187,11 +303,16 @@ export class RequestDialogComponent {
 
     this.submitting.set(true);
     this.errorMessage.set(null);
+    this.insufficientCreditsError.set(null);
 
     try {
       const response = await this.api.post<CreateRequestResponse>('/api/requests', payload, {
         headers: { 'Idempotency-Key': createIdempotencyKey('req') },
       });
+
+      if (response.creditSummary) {
+        this.store.applyCreditSummary(response.creditSummary);
+      }
 
       const summary = formatDedupeRequestSummary(response);
       if (summary.variant === 'success') {
@@ -210,9 +331,25 @@ export class RequestDialogComponent {
       this.submitted.emit(response);
       this.closed.emit();
     } catch (err) {
-      this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Failed to submit request. Please try again.',
-      );
+      const creditErr = parseInsufficientCreditsError(err);
+      if (creditErr) {
+        this.insufficientCreditsError.set(creditErr);
+        const current = this.creditSummary();
+        if (current) {
+          this.store.applyCreditSummary({
+            ...current,
+            balance: creditErr.balance,
+            dailyAllowance: creditErr.dailyAllowance ?? current.dailyAllowance,
+            nextRefillAt: creditErr.nextRefillAt ?? current.nextRefillAt,
+          });
+        } else {
+          void this.store.refreshCredits();
+        }
+      } else {
+        this.errorMessage.set(
+          err instanceof ApiError ? err.message : 'Failed to submit request. Please try again.',
+        );
+      }
     } finally {
       this.submitting.set(false);
     }

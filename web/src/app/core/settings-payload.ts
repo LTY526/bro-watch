@@ -108,6 +108,12 @@ export interface DownloaderDraft {
   downloadPerFileSpeedLimit?: string;
 }
 
+export interface CreditsSettingsDraft {
+  creditsEnabled: boolean;
+  defaultDailyCredits: number;
+  serverTimezone: string;
+}
+
 export function buildStreamAddonUpdatePayload(draft: StreamAddonDraft): UpdateSettingsPayload {
   const payload: UpdateSettingsPayload = {
     cachedOnlyDefault: draft.cachedOnlyDefault,
@@ -179,6 +185,20 @@ export function buildDownloaderUpdatePayload(draft: DownloaderDraft): UpdateSett
     payload.downloadPerFileSpeedLimit = perFile.length > 0 ? perFile : '0';
   }
   return payload;
+}
+
+export function buildCreditsSettingsUpdatePayload(
+  draft: CreditsSettingsDraft,
+): UpdateSettingsPayload {
+  const normalizedDaily = Number.isFinite(draft.defaultDailyCredits)
+    ? Math.max(0, Math.min(1000, Math.trunc(draft.defaultDailyCredits)))
+    : 5;
+  const trimmedTz = draft.serverTimezone.trim();
+  return {
+    creditsEnabled: Boolean(draft.creditsEnabled),
+    defaultDailyCredits: normalizedDaily,
+    serverTimezone: trimmedTz.length > 0 ? trimmedTz : 'UTC',
+  };
 }
 
 export function buildTestManifestPayload(candidateUrl: string): { manifestUrl?: string } {

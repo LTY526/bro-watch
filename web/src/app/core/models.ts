@@ -6,12 +6,78 @@ export interface AuthUser {
   role: UserRole;
 }
 
+export interface CreditSummaryDTO {
+  enabled: boolean;
+  unlimited: boolean;
+  balance: number | null;
+  dailyAllowance: number | null;
+  dailyAllowanceOverride: number | null;
+  defaultDailyCredits: number;
+  serverTimezone: string;
+  lastRefillDay: string | null;
+  nextRefillAt: number | null;
+}
+
+export type CreditLedgerReason =
+  | 'initial_grant'
+  | 'daily_refill'
+  | 'request_spend'
+  | 'request_refund'
+  | 'admin_adjust';
+
+export interface CreditLedgerEntryDTO {
+  id: number;
+  userId: number;
+  delta: number;
+  balanceAfter: number;
+  reason: CreditLedgerReason;
+  requestId: number | null;
+  actorUserId: number | null;
+  actorUsername: string | null;
+  note: string | null;
+  createdAt: number;
+}
+
+export interface MyCreditsResponse extends CreditSummaryDTO {
+  entries: CreditLedgerEntryDTO[];
+  pagination: PaginationMeta;
+}
+
+export interface UserCreditsResponse extends CreditSummaryDTO {
+  user: {
+    id: number;
+    username: string;
+    role: UserRole;
+  };
+  entries: CreditLedgerEntryDTO[];
+  pagination: PaginationMeta;
+}
+
+export interface AdjustUserCreditsPayload {
+  delta: number;
+  note?: string | null;
+}
+
+export interface AdjustUserCreditsResponse {
+  creditSummary: CreditSummaryDTO;
+  entry: CreditLedgerEntryDTO;
+}
+
+export interface UpdateUserCreditsPayload {
+  dailyAllowanceOverride: number | null;
+}
+
+export interface UpdateUserCreditsResponse {
+  creditSummary: CreditSummaryDTO;
+}
+
 export interface UserDTO {
   id: number;
   username: string;
   role: UserRole;
   createdAt: number;
   updatedAt: number;
+  credits?: CreditSummaryDTO;
 }
 
 export interface AuthStatusResponse {
@@ -67,6 +133,9 @@ export interface PublicSettings {
   downloadSpeedLimit: string;
   downloadPerFileSpeedLimit?: string;
   cachedOnlyDefault: boolean;
+  creditsEnabled: boolean;
+  defaultDailyCredits: number;
+  serverTimezone: string;
 }
 
 export interface SettingsResponse {
@@ -89,6 +158,9 @@ export interface UpdateSettingsPayload {
   downloadSpeedLimit?: string;
   downloadPerFileSpeedLimit?: string;
   cachedOnlyDefault?: boolean;
+  creditsEnabled?: boolean;
+  defaultDailyCredits?: number;
+  serverTimezone?: string;
 }
 
 export interface MediaRootInfo {
@@ -666,6 +738,7 @@ export interface CreateRequestResponse {
   addedCount: number;
   skippedDuplicateCount: number;
   skippedLibraryCount: number;
+  creditSummary?: CreditSummaryDTO;
 }
 
 export type FulfillAction = 'download' | 'external' | 'decline' | 'pending';
