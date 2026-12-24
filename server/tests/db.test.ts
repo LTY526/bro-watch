@@ -343,7 +343,6 @@ describe('SQLite database initialization and migrations', () => {
     const dbPath = path.join(dir, 'v3-upgrade.db');
     const backupDir = path.join(dir, 'backups');
 
-    // Build a v3-only SQLite file first
     const v3Db = new Database(dbPath, { create: true });
     v3Db.run('PRAGMA foreign_keys = ON;');
     v3Db.run(`
@@ -376,14 +375,12 @@ describe('SQLite database initialization and migrations', () => {
     );
     v3Db.close();
 
-    // Open with full migrations -> upgrades v3 to v4 and creates VACUUM INTO backup
     const db = openDatabase(dbPath, { backupDir });
     try {
       const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
       expect(backups.length).toBe(1);
       expect(backups[0]).toContain('pre-v4');
 
-      // CHECK (balance >= 0) and CHECK (daily_allowance_override >= 0)
       expect(() => {
         db.query(
           'INSERT INTO user_credits (user_id, balance, daily_allowance_override, last_refill_day, updated_at) VALUES (?, -1, NULL, ?, ?)',
@@ -400,7 +397,6 @@ describe('SQLite database initialization and migrations', () => {
         'INSERT INTO user_credits (user_id, balance, daily_allowance_override, last_refill_day, updated_at) VALUES (?, 5, 0, ?, ?)',
       ).run(aliceId, '2026-12-24', now);
 
-      // CHECK (delta != 0) and CHECK (balance_after >= 0)
       expect(() => {
         db.query(
           `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, created_at)
@@ -424,7 +420,6 @@ describe('SQLite database initialization and migrations', () => {
           .run(aliceId, now, now).lastInsertRowid,
       );
 
-      // Single spend and single refund per request_id enforced by unique partial indexes
       db.query(
         `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, request_id, actor_user_id, created_at)
          VALUES (?, -1, 4, 'request_spend', ?, ?, ?)`,
@@ -449,7 +444,6 @@ describe('SQLite database initialization and migrations', () => {
         ).run(aliceId, reqId, adminId, now);
       }).toThrow();
 
-      // Deleting actor admin sets actor_user_id to NULL rather than failing FK constraint
       db.query('DELETE FROM users WHERE id = ?').run(adminId);
       const refundRow = db
         .query<{ actor_user_id: number | null }, [number]>(
@@ -458,7 +452,6 @@ describe('SQLite database initialization and migrations', () => {
         .get(reqId);
       expect(refundRow?.actor_user_id).toBeNull();
 
-      // Deleting request sets request_id to NULL; deleting user cascades both tables
       db.query('DELETE FROM requests WHERE id = ?').run(reqId);
       const afterReqDelete = db
         .query<{ count: number }, []>(

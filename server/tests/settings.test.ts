@@ -373,7 +373,6 @@ describe('Admin Write-Only Settings API', () => {
     expect(raw.defaultDailyCredits).toBe(0);
     expect(raw.serverTimezone).toBe('America/New_York');
 
-    // Validation rejections
     for (const badPayload of [
       { defaultDailyCredits: -1 },
       { defaultDailyCredits: 1001 },

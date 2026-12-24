@@ -250,7 +250,6 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
     expect(danaEntry.credits.balance).toBe(5);
     expect(danaEntry.credits.dailyAllowance).toBe(5);
 
-    // Promoting dana to admin immediately reflects unlimited: true in PATCH /api/users/:id
     const promoteRes = await app.request(`/api/users/${createdBody.user.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -263,7 +262,6 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
     expect(promotedBody.user.credits.unlimited).toBe(true);
     expect(promotedBody.user.credits.balance).toBeNull();
 
-    // Demoting back to user restores balance summary
     const demoteRes = await app.request(`/api/users/${createdBody.user.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
