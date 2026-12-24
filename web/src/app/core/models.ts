@@ -118,6 +118,17 @@ export interface LibraryRootSetting {
   jellyfinPath?: string;
 }
 
+export type EmailProviderId = 'resend' | 'smtp';
+export type DigestMode = 'debounce' | 'interval' | 'daily';
+
+export interface DigestScheduleConfig {
+  mode: DigestMode;
+  debounceMinutes: number;
+  maxWaitMinutes: number;
+  intervalHours: number;
+  dailyTime: string;
+}
+
 export interface PublicSettings {
   hasAIOStreamsUrl: boolean;
   aiostreamsHostHint: string | null;
@@ -136,6 +147,21 @@ export interface PublicSettings {
   creditsEnabled: boolean;
   defaultDailyCredits: number;
   serverTimezone: string;
+  emailEnabled: boolean;
+  emailProvider: EmailProviderId;
+  emailFromAddress: string | null;
+  emailFromName: string;
+  hasResendApiKey: boolean;
+  smtpHost: string | null;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string | null;
+  hasSmtpPassword: boolean;
+  adminEmailRecipients: string[];
+  adminDigest: DigestScheduleConfig;
+  userDigest: DigestScheduleConfig;
+  suppressEmailIfReadInApp: boolean;
+  notifyAdminOnDownloadFailed: boolean;
 }
 
 export interface SettingsResponse {
@@ -161,6 +187,44 @@ export interface UpdateSettingsPayload {
   creditsEnabled?: boolean;
   defaultDailyCredits?: number;
   serverTimezone?: string;
+  emailEnabled?: boolean;
+  emailProvider?: EmailProviderId;
+  emailFromAddress?: string | null;
+  emailFromName?: string;
+  resendApiKey?: string;
+  clearResendApiKey?: boolean;
+  smtpHost?: string | null;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string | null;
+  smtpPass?: string;
+  clearSmtpPassword?: boolean;
+  adminEmailRecipients?: string[];
+  adminDigest?: Partial<DigestScheduleConfig>;
+  userDigest?: Partial<DigestScheduleConfig>;
+  suppressEmailIfReadInApp?: boolean;
+  notifyAdminOnDownloadFailed?: boolean;
+}
+
+export interface TestEmailPayload {
+  to: string;
+  emailProvider?: EmailProviderId;
+  emailFromAddress?: string | null;
+  emailFromName?: string | null;
+  resendApiKey?: string | null;
+  clearResendApiKey?: boolean;
+  smtpHost?: string | null;
+  smtpPort?: number;
+  smtpSecure?: boolean;
+  smtpUser?: string | null;
+  smtpPass?: string | null;
+  clearSmtpPassword?: boolean;
+}
+
+export interface EmailTestResult {
+  ok: boolean;
+  provider?: EmailProviderId;
+  error?: string;
 }
 
 export interface MediaRootInfo {

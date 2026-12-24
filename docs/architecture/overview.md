@@ -16,6 +16,7 @@ flowchart LR
   Catalog["Catalog Metadata API"]
   Streams["Configured HTTP Stream Manifest"]
   Jellyfin["Jellyfin Server"]
+  Email["Outbound Email (Resend HTTPS / SMTP)"]
 
   Browser --> Proxy --> Bun
   Entry --> Bun
@@ -27,6 +28,7 @@ flowchart LR
   Bun --> Catalog
   Bun --> Streams
   Bun --> Jellyfin
+  Bun --> Email
 ```
 
 ## Single-Container Process Supervision
@@ -58,23 +60,26 @@ Health endpoints distinguish liveness and readiness:
 | [services/filesystem.ts](../../server/src/services/filesystem.ts) | Multi-mount canonical path confinement (`realpath` ancestor resolution), `.incomplete` exclusion, shared deterministic Jellyfin filename sanitizer, no-clobber collision checks, and same-mount atomic move with `EXDEV` fallback. |
 | [services/media-validator.ts](../../server/src/services/media-validator.ts) | Pre-move completion validator checking absence of `.aria2` control files, symlinks, allowed media extensions, binary container magic bytes (rejecting HTML/XML/JSON/text error pages), minimum size, and expected-size ratio. |
 | [services/aria2.ts](../../server/src/services/aria2.ts) & [services/downloader.ts](../../server/src/services/downloader.ts) | `DownloaderAdapter` + `Aria2Adapter` JSON-RPC client and `DownloadManager` orchestrating staging, polling, validation, atomic moves, DB-authoritative startup reconciliation, fresh-URL retry re-fetching, and in-transaction linked request rollups. |
-| [services/request-rollup.ts](../../server/src/services/request-rollup.ts) & [services/requests.ts](../../server/src/services/requests.ts) | Deterministic parent request status/count rollups, graceful duplicate & Jellyfin-library deduplication, and single-transaction atomic fulfillment (`download`, `external`, `decline`, `pending`) with `Idempotency-Key` and optimistic `expectedVersion` locking. |
+| [services/request-rollup.ts](../../server/src/services/request-rollup.ts) & [services/requests.ts](../../server/src/services/requests.ts) | Deterministic parent request status/count rollups, graceful duplicate & Jellyfin-library deduplication, in-tx credit spend/refund integration, per-request `notifyTargets` validation, terminal `request.resolved` emission, and single-transaction atomic fulfillment (`download`, `external`, `decline`, `pending`) with `Idempotency-Key` and optimistic `expectedVersion` locking. |
+| [services/credits.ts](../../server/src/services/credits.ts) & [services/timezone.ts](../../server/src/services/timezone.ts) | Append-only request credits ledger (`user_credits`, `credit_ledger`), DST-safe local day/midnight calculations in `serverTimezone`, lazy daily top-ups, atomic spend/refund, admin adjustments, per-user overrides, and `creditsEnabled` toggle support. |
+| [services/notifications.ts](../../server/src/services/notifications.ts) & [services/notification-digest.ts](../../server/src/services/notification-digest.ts) | User saved notification targets (max 5/channel), in-app inbox CRUD, event listeners recording `notifications` and channel-gated `notification_deliveries`, and channel-agnostic outbox digest scheduling (`debounce` with max-wait cap, `interval`, DST-safe `daily`) with pre-send read/status suppression and per-target delivery commits. |
+| `services/notifiers/*.ts` | Two-level extensible delivery abstraction: `INotifier` + `NotifierRegistry` (`types.ts`, `registry.ts`) and `EmailNotifier` (`email.ts`) delegating to swappable `IEmailProvider` adapters (`ResendEmailProvider` via native `fetch` and `SmtpEmailProvider` via `nodemailer` in `email-providers.ts`). |
 | [services/jellyfin.ts](../../server/src/services/jellyfin.ts) & [listeners/jellyfin.ts](../../server/src/listeners/jellyfin.ts) | Cached Jellyfin IMDb library availability lookups, path-segment prefix mapping, and debounced per-root `/Library/Media/Updated` refresh worker (falling back to `/Library/Refresh` on transport/HTTP errors). |
-| [listeners/sse.ts](../../server/src/listeners/sse.ts) | Role-scoped per-user SSE broker (`/api/downloads/events` for admins, `/api/requests/events` for normal users) with 25s heartbeats, proxy buffering headers, 60s session/role revalidation, and immediate disconnect on session revocation. |
-| `routes/*.ts` | Thin Hono feature routers (`auth`, `users`, `settings`, `catalog`, `aiostreams`, `jellyfin`, `files`, `downloads`, `requests`, `outbox`). |
+| [listeners/sse.ts](../../server/src/listeners/sse.ts) | Role-scoped per-user SSE broker (`/api/downloads/events` for admins, `/api/requests/events` for normal users) with strict user-scoped delivery (`credits.updated`, `notification.created`, `notification.read`), global config broadcasts (`credits.config_updated`), 25s heartbeats, proxy buffering headers, 60s session/role revalidation, and immediate disconnect on session revocation. |
+| `routes/*.ts` | Thin Hono feature routers (`auth`, `users`, `credits`, `notifications`, `notification-targets`, `settings`, `email-test`, `catalog`, `aiostreams`, `jellyfin`, `files`, `downloads`, `requests`, `outbox`). |
 
 ## Frontend Module Map (`web/src/`)
 
 | Path | Responsibility |
 | --- | --- |
 | [app.routes.ts](../../web/src/app/app.routes.ts) | Lazy-loaded routes protected by functional guards (`noSetupGuard`, `guestGuard`, `authGuard`, `adminGuard`). |
-| `app/core/` | Typed API models (`models.ts`), HTTP client (`api.service.ts`), signal-based auth store (`auth.service.ts`), dark/light theme manager (`theme.service.ts`), live SSE + reconnect snapshot store (`downloads-store.service.ts`), and shell queue badge state (`queue-state.service.ts`). |
-| [layout/shell.component.ts](../../web/src/app/layout/shell.component.ts) | Responsive desktop collapsible sidebar, sticky topbar with slide-over Quick Queue sheet, and mobile horizontal tab navigation. |
-| `app/features/` | Lazy-loaded views for `auth` (`setup`, `login`), `search`, `title` (`title`, `source-picker`, `folder-browser`, `request-dialog`), `requests`, `downloads`, `users`, and `settings`. |
+| `app/core/` | Typed API models (`models.ts`), write-only settings payload builders & validators (`settings-payload.ts`), credit & notification helpers (`credits.utils.ts`, `notifications.utils.ts`), HTTP client (`api.service.ts`), signal-based auth store (`auth.service.ts`), dark/light theme manager (`theme.service.ts`), live SSE + reconnect snapshot store (`downloads-store.service.ts`), and shell queue badge state (`queue-state.service.ts`). |
+| `app/layout/` | Responsive desktop collapsible sidebar & sticky topbar (`shell.component.ts`), live unread `NotificationBellComponent` + `NotificationInboxComponent`, `AccountDialogComponent` (saved email targets + credit history), and reusable `CreditHistoryDialogComponent`. |
+| `app/features/` | Lazy-loaded views for `auth` (`setup`, `login`), `search`, `title` (`title`, `source-picker`, `folder-browser`, `request-dialog`), `requests`, `downloads`, `users`, and `settings` (including **Request Credits** and **Notifications & Email** tabs). |
 | `web/libs/ui/` | Spartan UI Helm primitives styled with Tailwind CSS v4 (Midnight Slate dark palette, neutral light surfaces, Ocean Teal accent). |
 
 ## Data Integrity & Transaction Contracts
 
-1. **Authoritative in-transaction rollups:** Every request item or linked download mutation runs inside `BEGIN IMMEDIATE` SQLite transactions that synchronously recompute `requests.status`, `requests.fulfillment_mode`, and `requests.version`. On boot, `reconcileRequestsOnStartup` repairs any drifted parent summary.
-2. **Post-commit side effects:** In-memory `DomainEventBus` listeners fire strictly after transaction commit, while durable external side effects (Jellyfin refreshes) are enqueued into `event_jobs` inside the same transaction.
-3. **Write-only secret hygiene:** `GET /api/settings` returns only boolean flags (`hasAIOStreamsUrl`, `hasJellyfinApiKey`) and a masked host hint (`aiostreamsHostHint`). All logs, error responses, and persisted failure strings pass through `redactSecrets()`.
+1. **Authoritative in-transaction rollups:** Every request item or linked download mutation runs inside `BEGIN IMMEDIATE` SQLite transactions that synchronously recompute `requests.status`, `requests.fulfillment_mode`, `requests.version`, and credit spend/refund rows (`idx_credit_ledger_spend_once`, `idx_credit_ledger_refund_once`). On boot, `reconcileRequestsOnStartup` repairs any drifted parent summary.
+2. **Post-commit side effects:** In-memory `DomainEventBus` listeners fire strictly after transaction commit, while durable external side effects (Jellyfin refreshes and `notification.deliver_digest` channel digests) are enqueued into `event_jobs` with startup stale-lease recovery and dead-letter retry.
+3. **Write-only secret hygiene:** `GET /api/settings` returns only boolean flags (`hasAIOStreamsUrl`, `hasJellyfinApiKey`, `hasResendApiKey`, `hasSmtpPassword`) and a masked host hint (`aiostreamsHostHint`). All logs, error responses, test-email errors, and persisted failure strings pass through `redactSecrets()` / `sanitizeErrorMessage()`.
