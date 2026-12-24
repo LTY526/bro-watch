@@ -132,6 +132,12 @@ export interface TitleDownloadPreferenceRow {
   updated_at: number;
 }
 
+export interface UserCatalogPreferenceRow {
+  user_id: number;
+  shelves_json: string;
+  updated_at: number;
+}
+
 export interface IdempotencyKeyRow {
   key: string;
   route: string;
@@ -340,6 +346,19 @@ export const MIGRATIONS: readonly Migration[] = [
           smart_naming INTEGER NOT NULL DEFAULT 1 CHECK (smart_naming IN (0, 1)),
           updated_at INTEGER NOT NULL,
           PRIMARY KEY (media_type, imdb_id)
+        );
+      `);
+    },
+  },
+  {
+    version: 3,
+    name: '003_user_catalog_preferences',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS user_catalog_preferences (
+          user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          shelves_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
         );
       `);
     },

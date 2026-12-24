@@ -66,8 +66,26 @@ describe('SQLite database initialization and migrations', () => {
         'sessions',
         'settings',
         'title_download_preferences',
+        'user_catalog_preferences',
         'users',
       ]);
+
+      const prefColumns = db
+        .query<{ name: string }, []>('PRAGMA table_info(user_catalog_preferences)')
+        .all()
+        .map((c) => c.name);
+      expect(prefColumns).toEqual(['user_id', 'shelves_json', 'updated_at']);
+      expect(prefColumns).not.toContain('hide_in_jellyfin');
+
+      const migrationNames = db
+        .query<{ version: number; name: string }, []>(
+          'SELECT version, name FROM schema_migrations ORDER BY version',
+        )
+        .all();
+      expect(migrationNames).toContainEqual({
+        version: 3,
+        name: '003_user_catalog_preferences',
+      });
 
       expect(checkDatabaseHealth(db)).toEqual({ ok: true });
     } finally {
@@ -139,12 +157,22 @@ describe('SQLite database initialization and migrations', () => {
          VALUES (?, 1, 2, 'pending', ?, ?)`,
       ).run(reqId, now, now);
 
-      // Deleting user cascades to requests and request_items
+      // Deleting user cascades to requests, request_items, and user_catalog_preferences
+      db.query(
+        `INSERT INTO user_catalog_preferences (user_id, shelves_json, updated_at)
+         VALUES (?, '[]', ?)`,
+      ).run(userId, now);
+
       db.query('DELETE FROM users WHERE id = ?').run(userId);
       const remainingItems = db
         .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM request_items')
         .get();
       expect(remainingItems?.count).toBe(0);
+
+      const remainingPrefs = db
+        .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM user_catalog_preferences')
+        .get();
+      expect(remainingPrefs?.count).toBe(0);
     } finally {
       db.close();
     }
