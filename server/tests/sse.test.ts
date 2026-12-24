@@ -394,4 +394,142 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
       bobReader.cancel(),
     ]);
   });
+
+  test('routes notification.created and notification.read strictly to the owning user across both SSE channels', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app } = runtime;
+    const { adminCookie, aliceCookie, bobCookie, aliceId } = await setupUsers(runtime);
+
+    const createAdmin2 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!', role: 'admin' }),
+    });
+    const admin2Id = ((await createAdmin2.json()) as { user: { id: number } }).user.id;
+    const admin2Cookie = extractCookie(
+      await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!' }),
+      }),
+    );
+
+    const admin1Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: adminCookie },
+    });
+    const admin2Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: admin2Cookie },
+    });
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    const bobStream = await app.request('/api/requests/events', {
+      headers: { Cookie: bobCookie },
+    });
+
+    const admin1Reader = admin1Stream.body!.getReader();
+    const admin2Reader = admin2Stream.body!.getReader();
+    const aliceReader = aliceStream.body!.getReader();
+    const bobReader = bobStream.body!.getReader();
+
+    await Promise.all([
+      readChunksUntil(admin1Reader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(admin2Reader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(bobReader, (s) => s.includes(': connected\n\n')),
+    ]);
+
+    const reqRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt1375666', title: 'Inception' }),
+    });
+    expect(reqRes.status).toBe(201);
+    const reqId = ((await reqRes.json()) as { request: { id: number } }).request.id;
+
+    const fulfillRes = await app.request(`/api/requests/${reqId}/fulfill-external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({}),
+    });
+    expect(fulfillRes.status).toBe(200);
+
+    const admin2List = (await (
+      await app.request('/api/notifications', { headers: { Cookie: admin2Cookie } })
+    ).json()) as { notifications: Array<{ id: number }> };
+    const admin2NotifId = admin2List.notifications[0]!.id;
+    await app.request(`/api/notifications/${admin2NotifId}/read`, {
+      method: 'POST',
+      headers: { Cookie: admin2Cookie },
+    });
+
+    const aliceList = (await (
+      await app.request('/api/notifications', { headers: { Cookie: aliceCookie } })
+    ).json()) as { notifications: Array<{ id: number }> };
+    const aliceNotifId = aliceList.notifications[0]!.id;
+    await app.request(`/api/notifications/${aliceNotifId}/read`, {
+      method: 'POST',
+      headers: { Cookie: aliceCookie },
+    });
+
+    const [admin1Out, admin2Out, aliceOut, bobOut] = await Promise.all([
+      readChunksUntil(admin1Reader, (s) => s.includes('event: notification.created')),
+      readChunksUntil(admin2Reader, (s) => s.includes('event: notification.read')),
+      readChunksUntil(aliceReader, (s) => s.includes('event: notification.read')),
+      readChunksUntil(bobReader, () => false, 150),
+    ]);
+
+    const parseNotifEvents = (raw: string) =>
+      raw
+        .split('\n\n')
+        .map((frame) => {
+          const eventMatch = frame.match(/^event: (.+)$/m);
+          const dataMatch = frame.match(/^data: (.+)$/m);
+          if (!eventMatch || !dataMatch) return null;
+          const event = eventMatch[1]!.trim();
+          if (event !== 'notification.created' && event !== 'notification.read') return null;
+          return { event, data: JSON.parse(dataMatch[1]!) as { userId: number; [k: string]: unknown } };
+        })
+        .filter((item): item is { event: string; data: { userId: number; [k: string]: unknown } } => item !== null);
+
+    const admin1NotifEvents = parseNotifEvents(admin1Out.text);
+    const admin2NotifEvents = parseNotifEvents(admin2Out.text);
+    const aliceNotifEvents = parseNotifEvents(aliceOut.text);
+    const bobNotifEvents = parseNotifEvents(bobOut.text);
+
+    const admin1Id = (
+      runtime.db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'").get()!
+    ).id;
+
+    expect(admin1NotifEvents.map((e) => e.event)).toEqual(['notification.created']);
+    expect(admin1NotifEvents.every((e) => e.data.userId === admin1Id)).toBe(true);
+
+    expect(admin2NotifEvents.map((e) => e.event)).toEqual([
+      'notification.created',
+      'notification.read',
+    ]);
+    expect(admin2NotifEvents.every((e) => e.data.userId === admin2Id)).toBe(true);
+
+    expect(aliceNotifEvents.map((e) => e.event)).toEqual([
+      'notification.created',
+      'notification.read',
+    ]);
+    expect(aliceNotifEvents.every((e) => e.data.userId === aliceId)).toBe(true);
+    expect(aliceOut.text).toContain('Inception is now available');
+    expect(aliceNotifEvents[1]!.data.notificationId).toBe(aliceNotifId);
+
+    expect(bobNotifEvents).toHaveLength(0);
+
+    await Promise.all([
+      admin1Reader.cancel(),
+      admin2Reader.cancel(),
+      aliceReader.cancel(),
+      bobReader.cancel(),
+    ]);
+  });
 });

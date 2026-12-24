@@ -53,6 +53,8 @@ const REQUEST_EVENTS: readonly AppEventName[] = [
 
 const USER_SCOPED_EVENTS: readonly AppEventName[] = [
   'credits.updated',
+  'notification.created',
+  'notification.read',
 ];
 
 const BROADCAST_EVENTS: readonly AppEventName[] = [

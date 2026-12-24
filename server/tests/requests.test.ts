@@ -1728,4 +1728,63 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       expect(badRes.status).toBe(400);
     }
   });
+
+  test('validates notifyTargets in-tx and exposes persisted targets on RequestDTO without leaking to other users', async () => {
+    const { runtime, adminCookie, aliceCookie, bobCookie } = await setupRuntime();
+    const { app } = runtime;
+
+    await app.request('/api/me/notification-targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ channel: 'email', target: 'alice.alerts@example.com' }),
+    });
+
+    const invalidRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt1375666',
+        title: 'Inception',
+        notifyTargets: [{ channel: 'email', target: 'unknown@example.com' }],
+      }),
+    });
+    expect(invalidRes.status).toBe(400);
+    expect(((await invalidRes.json()) as { code: string }).code).toBe(
+      'INVALID_NOTIFICATION_TARGET',
+    );
+
+    const createdRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt1375666',
+        title: 'Inception',
+        notifyTargets: [{ channel: 'email', target: 'ALICE.ALERTS@EXAMPLE.COM' }],
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = ((await createdRes.json()) as { request: RequestDTO }).request;
+    expect(created.notifyTargets).toEqual([
+      { channel: 'email', target: 'alice.alerts@example.com' },
+    ]);
+
+    expect(
+      (
+        await app.request(`/api/requests/${created.id}`, {
+          headers: { Cookie: bobCookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    const adminView = (await (
+      await app.request(`/api/requests/${created.id}`, {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { request: RequestDTO };
+    expect(adminView.request.notifyTargets).toEqual([
+      { channel: 'email', target: 'alice.alerts@example.com' },
+    ]);
+  });
 });

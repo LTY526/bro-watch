@@ -2,10 +2,41 @@ import type { Database } from 'bun:sqlite';
 import {
   withImmediateTx,
   type FulfillmentMode,
+  type MediaType,
   type RequestItemRow,
   type RequestRow,
   type RequestStatus,
 } from '../db';
+
+export type TerminalRequestStatus =
+  | 'available'
+  | 'partial'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+
+export interface RequestRollupSnapshot {
+  requestId: number;
+  userId: number;
+  title: string;
+  mediaType: MediaType;
+  status: RequestStatus;
+  counts: RequestCounts;
+}
+
+export interface RequestResolvedEvent {
+  requestId: number;
+  userId: number;
+  title: string;
+  mediaType: MediaType;
+  status: TerminalRequestStatus;
+  previousStatus: RequestStatus;
+  counts: RequestCounts;
+  declineReason: string | null;
+  fulfillmentNote: string | null;
+  creditRefunded: boolean;
+  cancelledByAdmin: boolean;
+}
 
 export type RequestCounts = {
   total: number;
@@ -152,6 +183,104 @@ export function calculateRequestRollup(
     status,
     fulfillmentMode,
     counts,
+  };
+}
+
+export function snapshotRequestRollupInTx(
+  db: Database,
+  requestId: number,
+): RequestRollupSnapshot | null {
+  const reqRow = db
+    .query<Pick<RequestRow, 'id' | 'user_id' | 'title' | 'media_type' | 'status'>, [number]>(
+      'SELECT id, user_id, title, media_type, status FROM requests WHERE id = ?',
+    )
+    .get(requestId);
+  if (!reqRow) return null;
+
+  const items = db
+    .query<Pick<RequestItemRow, 'status' | 'fulfillment_method'>, [number]>(
+      'SELECT status, fulfillment_method FROM request_items WHERE request_id = ?',
+    )
+    .all(requestId);
+
+  const calculated = calculateRequestRollup(items, reqRow.status);
+  return {
+    requestId: reqRow.id,
+    userId: reqRow.user_id,
+    title: reqRow.title,
+    mediaType: reqRow.media_type,
+    status: reqRow.status,
+    counts: calculated.counts,
+  };
+}
+
+export function shouldEmitRequestResolved(
+  prev: {
+    status: RequestStatus;
+    counts: Pick<RequestCounts, 'pending' | 'downloading'>;
+  },
+  next: {
+    status: RequestStatus;
+    counts: Pick<RequestCounts, 'pending' | 'downloading'>;
+  },
+  options?: { cancelledByAdmin?: boolean },
+): boolean {
+  if (next.counts.pending !== 0 || next.counts.downloading !== 0) {
+    return false;
+  }
+  if (next.status === 'pending' || next.status === 'downloading') {
+    return false;
+  }
+  if (next.status === 'cancelled' && !options?.cancelledByAdmin) {
+    return false;
+  }
+  const wasUnresolved = prev.counts.pending + prev.counts.downloading > 0;
+  return wasUnresolved || prev.status !== next.status;
+}
+
+export function buildRequestResolvedEventInTx(
+  db: Database,
+  prev: RequestRollupSnapshot,
+  next: RequestRollup,
+  options?: { creditRefunded?: boolean; cancelledByAdmin?: boolean },
+): RequestResolvedEvent | null {
+  const cancelledByAdmin = options?.cancelledByAdmin === true;
+  if (!shouldEmitRequestResolved(prev, next, { cancelledByAdmin })) {
+    return null;
+  }
+
+  const reqMeta = db
+    .query<Pick<RequestRow, 'decline_reason' | 'fulfillment_note'>, [number]>(
+      'SELECT decline_reason, fulfillment_note FROM requests WHERE id = ?',
+    )
+    .get(next.requestId);
+
+  let declineReason = reqMeta?.decline_reason ?? null;
+  if (declineReason === null && next.counts.declined > 0) {
+    const itemDecline = db
+      .query<{ decline_reason: string }, [number]>(
+        `SELECT decline_reason
+         FROM request_items
+         WHERE request_id = ? AND status = 'declined' AND decline_reason IS NOT NULL
+         ORDER BY id ASC
+         LIMIT 1`,
+      )
+      .get(next.requestId);
+    declineReason = itemDecline?.decline_reason ?? null;
+  }
+
+  return {
+    requestId: next.requestId,
+    userId: next.userId,
+    title: prev.title,
+    mediaType: prev.mediaType,
+    status: next.status as TerminalRequestStatus,
+    previousStatus: prev.status,
+    counts: { ...next.counts },
+    declineReason,
+    fulfillmentNote: reqMeta?.fulfillment_note ?? null,
+    creditRefunded: options?.creditRefunded === true,
+    cancelledByAdmin,
   };
 }
 

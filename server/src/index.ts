@@ -32,6 +32,8 @@ import {
   createJellyfinTestRouter,
   createLibraryRouter,
 } from './routes/jellyfin';
+import { createNotificationTargetsRouter } from './routes/notification-targets';
+import { createNotificationsRouter } from './routes/notifications';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
@@ -47,6 +49,10 @@ import { CinemetaService, type FetchLike } from './services/cinemeta';
 import { CreditsService } from './services/credits';
 import { DownloadError, DownloadManager } from './services/downloader';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
+import {
+  NotificationsService,
+  type OnDeliveriesQueuedCallback,
+} from './services/notifications';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 
 export interface ReadinessCheckResult {
@@ -81,6 +87,7 @@ export interface AppRuntimeContext {
   cinemetaService: CinemetaService;
   aiostreamsService: AioStreamsService;
   creditsService: CreditsService;
+  notificationsService: NotificationsService;
   downloadManager: DownloadManager;
   requestsService: RequestsService;
   sseBroker: SseBroker;
@@ -103,6 +110,10 @@ export interface CreateAppOptions {
   cinemetaService?: CinemetaService;
   aiostreamsService?: AioStreamsService;
   creditsService?: CreditsService;
+  notificationsService?: NotificationsService;
+  isNotificationChannelEnabled?: (channel: string) => boolean;
+  getStaticAdminNotificationTargets?: (channel: string) => readonly string[];
+  onNotificationDeliveriesQueued?: OnDeliveriesQueuedCallback;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
   requestsService?: RequestsService;
@@ -259,6 +270,16 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
   const creditsService =
     options.creditsService ?? new CreditsService({ db, config, eventBus });
+  const notificationsService =
+    options.notificationsService ??
+    new NotificationsService({
+      db,
+      config,
+      eventBus,
+      isChannelEnabled: options.isNotificationChannelEnabled,
+      getStaticAdminTargets: options.getStaticAdminNotificationTargets,
+      onDeliveriesQueued: options.onNotificationDeliveriesQueued,
+    });
 
   const downloaderAdapter: DownloaderAdapter =
     options.downloaderAdapter ??
@@ -377,6 +398,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     cinemetaService,
     aiostreamsService,
     creditsService,
+    notificationsService,
     downloadManager,
     requestsService,
     sseBroker,
@@ -451,6 +473,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.route('/api/auth', createAuthRouter({ db, config, rateLimiter, eventBus }));
   app.route('/api/users', createUsersRouter({ db, eventBus, creditsService }));
   app.route('/api/credits', createCreditsRouter({ db, creditsService }));
+  app.route(
+    '/api/me/notification-targets',
+    createNotificationTargetsRouter({ db, notificationsService }),
+  );
+  app.route('/api/notifications', createNotificationsRouter({ db, notificationsService }));
   app.route(
     '/api/settings/test-jellyfin',
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
@@ -597,6 +624,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     closed = true;
     downloadManager.stop();
     sseBroker.close();
+    notificationsService.close();
     unregisterJellyfin();
     outboxWorker.stop();
     if (sessionCleanupTimer) {

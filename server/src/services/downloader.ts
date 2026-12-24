@@ -13,8 +13,12 @@ import {
 } from '../db';
 import { isSeasonFolderName } from './naming-detector';
 import {
+  buildRequestResolvedEventInTx,
   recomputeRequestSummary,
+  snapshotRequestRollupInTx,
+  type RequestResolvedEvent,
   type RequestRollup,
+  type RequestRollupSnapshot,
 } from './request-rollup';
 import type { DomainEventBus } from '../events/bus';
 import {
@@ -451,6 +455,38 @@ export class DownloadManager {
     return rollups;
   }
 
+  private snapshotRequestRollupsInTx(
+    requestIds: Iterable<number>,
+  ): Map<number, RequestRollupSnapshot> {
+    const snapshots = new Map<number, RequestRollupSnapshot>();
+    for (const reqId of new Set(requestIds)) {
+      const snap = snapshotRequestRollupInTx(this.db, reqId);
+      if (snap) {
+        snapshots.set(reqId, snap);
+      }
+    }
+    return snapshots;
+  }
+
+  private collectResolvedEventsInTx(
+    prevSnapshots: Map<number, RequestRollupSnapshot>,
+    rollups: readonly LinkedRequestRollup[],
+  ): RequestResolvedEvent[] {
+    const events: RequestResolvedEvent[] = [];
+    for (const rollup of rollups) {
+      const prev = prevSnapshots.get(rollup.requestId);
+      if (!prev) continue;
+      const evt = buildRequestResolvedEventInTx(this.db, prev, rollup, {
+        creditRefunded: false,
+        cancelledByAdmin: false,
+      });
+      if (evt) {
+        events.push(evt);
+      }
+    }
+    return events;
+  }
+
   private emitRequestRollups(rollups: readonly LinkedRequestRollup[]): void {
     for (const rollup of rollups) {
       this.eventBus.emit('request.updated', {
@@ -459,6 +495,12 @@ export class DownloadManager {
         status: rollup.status,
         counts: rollup.counts,
       });
+    }
+  }
+
+  private emitResolvedEvents(events: readonly RequestResolvedEvent[]): void {
+    for (const evt of events) {
+      this.eventBus.emit('request.resolved', evt);
     }
   }
 
@@ -1736,20 +1778,23 @@ export class DownloadManager {
           );
 
         const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
-        const affectedRequestIds = new Set<number>();
-        for (const item of linkedItems) {
-          if (item.status !== 'available' && item.status !== 'cancelled') {
-            this.db
-              .query(
-                `UPDATE request_items
-                 SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
-                 WHERE id = ?`,
-              )
-              .run(completedAt, completedAt, item.id);
-            affectedRequestIds.add(item.request_id);
-          }
+        const itemsToUpdate = linkedItems.filter(
+          (item) => item.status !== 'available' && item.status !== 'cancelled',
+        );
+        const affectedRequestIds = new Set<number>(itemsToUpdate.map((item) => item.request_id));
+        const prevSnapshots = this.snapshotRequestRollupsInTx(affectedRequestIds);
+
+        for (const item of itemsToUpdate) {
+          this.db
+            .query(
+              `UPDATE request_items
+               SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(completedAt, completedAt, item.id);
         }
         const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, completedAt);
+        const resolvedEvents = this.collectResolvedEventsInTx(prevSnapshots, requestRollups);
 
         const settings = getRawSettings(this.db);
         if (settings.jellyfinEnabled) {
@@ -1761,7 +1806,7 @@ export class DownloadManager {
           });
         }
 
-        return { requestRollups };
+        return { requestRollups, resolvedEvents };
       });
 
       this.lastSseBroadcastAt.delete(row.id);
@@ -1775,6 +1820,7 @@ export class DownloadManager {
       });
 
       this.emitRequestRollups(outcome.requestRollups);
+      this.emitResolvedEvents(outcome.resolvedEvents);
 
       return true;
     } finally {
@@ -1795,20 +1841,23 @@ export class DownloadManager {
         .run(completedAt, completedAt, row.id);
 
       const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
-      const affectedRequestIds = new Set<number>();
-      for (const item of linkedItems) {
-        if (item.status !== 'available' && item.status !== 'cancelled') {
-          this.db
-            .query(
-              `UPDATE request_items
-               SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
-               WHERE id = ?`,
-            )
-            .run(completedAt, completedAt, item.id);
-          affectedRequestIds.add(item.request_id);
-        }
+      const itemsToUpdate = linkedItems.filter(
+        (item) => item.status !== 'available' && item.status !== 'cancelled',
+      );
+      const affectedRequestIds = new Set<number>(itemsToUpdate.map((item) => item.request_id));
+      const prevSnapshots = this.snapshotRequestRollupsInTx(affectedRequestIds);
+
+      for (const item of itemsToUpdate) {
+        this.db
+          .query(
+            `UPDATE request_items
+             SET status = 'available', fulfillment_method = 'download', resolved_at = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(completedAt, completedAt, item.id);
       }
       const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, completedAt);
+      const resolvedEvents = this.collectResolvedEventsInTx(prevSnapshots, requestRollups);
 
       const settings = getRawSettings(this.db);
       if (settings.jellyfinEnabled) {
@@ -1820,7 +1869,7 @@ export class DownloadManager {
         });
       }
 
-      return { requestRollups };
+      return { requestRollups, resolvedEvents };
     });
 
     this.eventBus.emit('download.completed', {
@@ -1831,6 +1880,7 @@ export class DownloadManager {
     });
 
     this.emitRequestRollups(outcome.requestRollups);
+    this.emitResolvedEvents(outcome.resolvedEvents);
   }
 
   private markDownloadFailed(row: DownloadRow, redactedError: string): void {
@@ -1846,18 +1896,21 @@ export class DownloadManager {
         .run(redactedError, now, row.id);
 
       const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
-      const affectedRequestIds = new Set<number>();
-      for (const item of linkedItems) {
-        if (item.status === 'queued' || item.status === 'downloading') {
-          this.db
-            .query("UPDATE request_items SET status = 'failed', updated_at = ? WHERE id = ?")
-            .run(now, item.id);
-          affectedRequestIds.add(item.request_id);
-        }
+      const itemsToUpdate = linkedItems.filter(
+        (item) => item.status === 'queued' || item.status === 'downloading',
+      );
+      const affectedRequestIds = new Set<number>(itemsToUpdate.map((item) => item.request_id));
+      const prevSnapshots = this.snapshotRequestRollupsInTx(affectedRequestIds);
+
+      for (const item of itemsToUpdate) {
+        this.db
+          .query("UPDATE request_items SET status = 'failed', updated_at = ? WHERE id = ?")
+          .run(now, item.id);
       }
       const requestRollups = this.recomputeRequestIdsInTx(affectedRequestIds, now);
+      const resolvedEvents = this.collectResolvedEventsInTx(prevSnapshots, requestRollups);
 
-      return { requestRollups };
+      return { requestRollups, resolvedEvents };
     });
 
     this.lastSseBroadcastAt.delete(row.id);
@@ -1871,6 +1924,7 @@ export class DownloadManager {
     });
 
     this.emitRequestRollups(outcome.requestRollups);
+    this.emitResolvedEvents(outcome.resolvedEvents);
   }
 
   private cleanupStagingDir(stagingDir: string): void {

@@ -39,6 +39,9 @@ export type CreditLedgerReason =
   | 'request_spend'
   | 'request_refund'
   | 'admin_adjust';
+export type NotificationChannel = 'email';
+export type NotificationCategory = 'request_created' | 'request_resolved' | 'download_failed';
+export type NotificationDeliveryStatus = 'pending' | 'sent' | 'suppressed';
 
 export interface UserRow {
   id: number;
@@ -188,6 +191,54 @@ export interface CreditLedgerRow {
   actor_user_id: number | null;
   note: string | null;
   created_at: number;
+}
+
+export interface UserNotificationTargetRow {
+  id: number;
+  user_id: number;
+  channel: string;
+  target: string;
+  label: string | null;
+  is_default: number;
+  receive_admin_alerts: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RequestNotificationTargetRow {
+  id: number;
+  request_id: number;
+  channel: string;
+  target: string;
+  created_at: number;
+}
+
+export interface NotificationRow {
+  id: number;
+  user_id: number;
+  category: NotificationCategory;
+  request_id: number | null;
+  title: string;
+  body: string;
+  metadata_json: string;
+  read_at: number | null;
+  created_at: number;
+}
+
+export interface NotificationDeliveryRow {
+  id: number;
+  bucket_key: string;
+  channel: string;
+  recipient_user_id: number | null;
+  target: string;
+  notification_id: number | null;
+  request_id: number | null;
+  event_type: NotificationCategory;
+  payload_json: string;
+  status: NotificationDeliveryStatus;
+  suppression_reason: string | null;
+  created_at: number;
+  sent_at: number | null;
 }
 
 export interface Migration {
@@ -426,6 +477,75 @@ export const MIGRATIONS: readonly Migration[] = [
         CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_refund_once
           ON credit_ledger(request_id)
           WHERE reason = 'request_refund' AND request_id IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: 5,
+    name: '005_notifications_and_targets',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS user_notification_targets (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          channel TEXT NOT NULL CHECK (length(trim(channel)) > 0),
+          target TEXT NOT NULL COLLATE NOCASE,
+          label TEXT,
+          is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
+          receive_admin_alerts INTEGER NOT NULL DEFAULT 0 CHECK (receive_admin_alerts IN (0, 1)),
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (user_id, channel, target)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_notif_targets_user_channel
+          ON user_notification_targets(user_id, channel);
+
+        CREATE TABLE IF NOT EXISTS request_notification_targets (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+          channel TEXT NOT NULL CHECK (length(trim(channel)) > 0),
+          target TEXT NOT NULL COLLATE NOCASE,
+          created_at INTEGER NOT NULL,
+          UNIQUE (request_id, channel, target)
+        );
+        CREATE INDEX IF NOT EXISTS idx_request_notif_targets_request_id
+          ON request_notification_targets(request_id);
+
+        CREATE TABLE IF NOT EXISTS notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          category TEXT NOT NULL CHECK (category IN ('request_created', 'request_resolved', 'download_failed')),
+          request_id INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+          title TEXT NOT NULL,
+          body TEXT NOT NULL,
+          metadata_json TEXT NOT NULL DEFAULT '{}',
+          read_at INTEGER,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+          ON notifications(user_id, read_at, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_notifications_request_id
+          ON notifications(request_id) WHERE request_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS notification_deliveries (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          bucket_key TEXT NOT NULL,
+          channel TEXT NOT NULL CHECK (length(trim(channel)) > 0),
+          recipient_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+          target TEXT NOT NULL COLLATE NOCASE,
+          notification_id INTEGER REFERENCES notifications(id) ON DELETE SET NULL,
+          request_id INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+          event_type TEXT NOT NULL CHECK (event_type IN ('request_created', 'request_resolved', 'download_failed')),
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'suppressed')),
+          suppression_reason TEXT,
+          created_at INTEGER NOT NULL,
+          sent_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_notif_deliveries_bucket_channel_status
+          ON notification_deliveries(channel, bucket_key, status, created_at ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_notif_deliveries_notification_id
+          ON notification_deliveries(notification_id) WHERE notification_id IS NOT NULL;
       `);
     },
   },
