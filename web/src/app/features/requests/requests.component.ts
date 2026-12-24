@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  ElementRef,
   OnDestroy,
   OnInit,
   computed,
@@ -8,7 +9,7 @@ import {
   inject,
   signal,
 } from '@angular/core';
-import { RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertTriangle,
@@ -31,6 +32,7 @@ import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
 import { HlmSwitch } from '@spartan-ng/helm/switch';
+import type { Subscription } from 'rxjs';
 import { ApiError, ApiService } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
@@ -38,9 +40,14 @@ import type {
   CatalogMediaType,
   RequestDTO,
   RequestItemDTO,
+  RequestResponse,
   RequestStatusCounts,
   RequestsListResponse,
 } from '../../core/models';
+import {
+  mergeFocusedRequestIntoList,
+  parseFocusedRequestIdParam,
+} from '../../core/notifications.utils';
 import { ToastService } from '../../core/toast.service';
 import { PaginationComponent } from '../../shared/pagination.component';
 import { SourcePickerComponent, type SourcePickerContext } from '../title/source-picker.component';
@@ -159,14 +166,51 @@ import {
         </div>
       }
 
+      @if (focusedRequestMissing(); as missingId) {
+        <div
+          class="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <span>Request #{{ missingId }} could not be found or is no longer available.</span>
+          <button
+            hlmBtn
+            type="button"
+            variant="ghost"
+            size="xs"
+            (click)="clearFocusedRequest()"
+          >
+            Dismiss
+          </button>
+        </div>
+      }
+
       <!-- Requests List -->
       <div class="space-y-3">
-        @for (req of requests(); track req.id) {
+        @for (req of displayedRequests(); track req.id) {
           @let expandable = canExpand(req);
           @let isOpen = expandable && expandedIds().has(req.id);
+          @let isFocused = focusedRequestId() === req.id;
           @let timeline = requestTimeline(req);
           @let movieDetails = movieInlineDetails(req);
-          <section hlmCard class="gap-0 overflow-hidden py-0">
+          <section
+            hlmCard
+            [attr.data-request-id]="req.id"
+            class="gap-0 overflow-hidden py-0 transition-shadow"
+            [class.ring-2]="isFocused"
+            [class.ring-ring]="isFocused"
+            [class.border-ring]="isFocused"
+          >
+            @if (isFocused) {
+              <div class="accent-tint-bg flex items-center justify-between gap-2 border-b border-border px-4 py-1.5 text-[11px] font-medium accent-text">
+                <span>Highlighted request #{{ req.id }}</span>
+                <button
+                  type="button"
+                  class="rounded px-1.5 py-0.5 text-[11px] font-semibold hover:bg-background/40"
+                  (click)="clearFocusedRequest()"
+                >
+                  Clear highlight
+                </button>
+              </div>
+            }
             <div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
               <div class="flex min-w-0 flex-1 items-start gap-3.5">
                 <a
@@ -735,6 +779,9 @@ export class RequestsComponent implements OnInit, OnDestroy {
   protected readonly store = inject(DownloadsStoreService);
   private readonly api = inject(ApiService);
   private readonly toast = inject(ToastService);
+  private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
+  private readonly elementRef = inject(ElementRef<HTMLElement>);
 
   protected readonly Math = Math;
   protected readonly pageSize = 20;
@@ -767,10 +814,17 @@ export class RequestsComponent implements OnInit, OnDestroy {
     declined: 0,
   });
   protected readonly requests = signal<RequestDTO[]>([]);
+  protected readonly focusedRequestId = signal<number | null>(null);
+  protected readonly focusedExternalRequest = signal<RequestDTO | null>(null);
+  protected readonly focusedRequestMissing = signal<number | null>(null);
   protected readonly loading = signal<boolean>(false);
   protected readonly loadError = signal<string | null>(null);
   protected readonly expandedIds = signal<Set<number>>(new Set());
   protected readonly busyRequestId = signal<number | null>(null);
+
+  protected readonly displayedRequests = computed(() =>
+    mergeFocusedRequestIntoList(this.requests(), this.focusedExternalRequest()),
+  );
 
   protected readonly fulfillPickerContext = signal<SourcePickerContext | null>(null);
   protected readonly externalModalReq = signal<RequestDTO | null>(null);
@@ -782,6 +836,10 @@ export class RequestsComponent implements OnInit, OnDestroy {
   protected readonly modalError = signal<string | null>(null);
 
   private loadSeq = 0;
+  private focusSeq = 0;
+  private initialized = false;
+  private querySub: Subscription | null = null;
+  private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private liveReloadTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRequestsRevision = this.store.requestsRevision();
 
@@ -809,11 +867,28 @@ export class RequestsComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
-    void this.loadPage(1);
+    this.querySub = this.route.queryParamMap.subscribe((params) => {
+      const targetRequestId = parseFocusedRequestIdParam(params.get('requestId'));
+      if (targetRequestId !== null) {
+        void this.focusRequestFromQuery(targetRequestId);
+        return;
+      }
+      if (!this.initialized) {
+        this.initialized = true;
+        void this.loadPage(1);
+      }
+    });
   }
 
   ngOnDestroy(): void {
     this.loadSeq += 1;
+    this.focusSeq += 1;
+    this.querySub?.unsubscribe();
+    this.querySub = null;
+    if (this.scrollTimer) {
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = null;
+    }
     if (this.liveReloadTimer) {
       clearTimeout(this.liveReloadTimer);
       this.liveReloadTimer = null;
@@ -826,14 +901,90 @@ export class RequestsComponent implements OnInit, OnDestroy {
 
   protected selectTab(tab: RequestFilterTab): void {
     if (this.activeTab() === tab) return;
+    this.clearFocusedRequest();
     this.activeTab.set(tab);
     this.page.set(1);
     void this.loadPage(1);
   }
 
   protected onPageChange(nextPage: number): void {
+    this.clearFocusedRequest();
     this.page.set(nextPage);
     void this.loadPage(nextPage, { scrollTop: true });
+  }
+
+  protected clearFocusedRequest(): void {
+    this.focusSeq += 1;
+    this.focusedRequestId.set(null);
+    this.focusedExternalRequest.set(null);
+    this.focusedRequestMissing.set(null);
+    if (this.route.snapshot.queryParamMap.has('requestId')) {
+      void this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: { requestId: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true,
+      });
+    }
+  }
+
+  private async focusRequestFromQuery(requestId: number): Promise<void> {
+    const focusSeq = ++this.focusSeq;
+    this.initialized = true;
+    this.focusedRequestId.set(requestId);
+    this.focusedRequestMissing.set(null);
+    this.focusedExternalRequest.set(null);
+    this.activeTab.set('all');
+    this.page.set(1);
+
+    await this.loadPage(1);
+    if (focusSeq !== this.focusSeq) return;
+
+    if (this.requests().some((item) => item.id === requestId)) {
+      this.focusedExternalRequest.set(null);
+      this.scrollToRequestCard(requestId);
+      return;
+    }
+
+    try {
+      const res = await this.api.get<RequestResponse>(`/api/requests/${requestId}`);
+      if (focusSeq !== this.focusSeq) return;
+      this.focusedExternalRequest.set(res.request);
+      this.scrollToRequestCard(requestId);
+    } catch {
+      if (focusSeq !== this.focusSeq) return;
+      this.focusedRequestMissing.set(requestId);
+    }
+  }
+
+  private async refreshFocusedExternalRequestIfNeeded(currentPage: readonly RequestDTO[]): Promise<void> {
+    const pinned = this.focusedExternalRequest();
+    if (!pinned) return;
+    if (currentPage.some((item) => item.id === pinned.id)) {
+      this.focusedExternalRequest.set(null);
+      return;
+    }
+    const focusSeq = this.focusSeq;
+    try {
+      const res = await this.api.get<RequestResponse>(`/api/requests/${pinned.id}`);
+      if (focusSeq !== this.focusSeq) return;
+      this.focusedExternalRequest.set(res.request);
+    } catch {
+      if (focusSeq !== this.focusSeq) return;
+      this.focusedExternalRequest.set(null);
+    }
+  }
+
+  private scrollToRequestCard(requestId: number): void {
+    if (this.scrollTimer) {
+      clearTimeout(this.scrollTimer);
+    }
+    this.scrollTimer = setTimeout(() => {
+      this.scrollTimer = null;
+      const host = this.elementRef.nativeElement as HTMLElement | null;
+      const card = host?.querySelector?.(`[data-request-id="${requestId}"]`) as HTMLElement | null;
+      card?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }, 50);
   }
 
   protected refreshCurrentPage(): void {
@@ -900,6 +1051,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
       this.total.set(pagination.total);
       this.totalPages.set(pagination.totalPages);
       this.loadError.set(null);
+      void this.refreshFocusedExternalRequestIfNeeded(res.requests);
 
       if (options?.scrollTop && typeof globalThis.window?.scrollTo === 'function') {
         try {

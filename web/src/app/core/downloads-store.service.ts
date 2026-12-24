@@ -1,5 +1,5 @@
 import { Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
-import { ApiService, createIdempotencyKey } from './api.service';
+import { ApiError, ApiService, createIdempotencyKey } from './api.service';
 import { extractCreditSummary } from './credits.utils';
 import type {
   AuthUser,
@@ -10,7 +10,11 @@ import type {
   DownloadStatus,
   DownloadsListResponse,
   FulfillExternalPayload,
+  MarkAllNotificationsReadResponse,
+  MarkNotificationReadResponse,
   MyCreditsResponse,
+  NotificationDTO,
+  NotificationsListResponse,
   OkResponse,
   QueueSummaryItem,
   ReopenRequestPayload,
@@ -19,6 +23,11 @@ import type {
   RequestsListResponse,
   RetryDownloadPayload,
 } from './models';
+import {
+  MAX_INBOX_NOTIFICATIONS,
+  applyNotificationReadInList,
+  upsertNotificationInList,
+} from './notifications.utils';
 import { QueueStateService } from './queue-state.service';
 
 export interface EventSourceLike {
@@ -69,6 +78,20 @@ interface CreditsConfigUpdatedEventPayload {
   enabled?: boolean;
 }
 
+interface NotificationCreatedEventPayload {
+  userId?: number;
+  notification?: NotificationDTO;
+  unreadCount?: number;
+}
+
+interface NotificationReadEventPayload {
+  userId?: number;
+  notificationId?: number | null;
+  all?: boolean;
+  readAt?: number;
+  unreadCount?: number;
+}
+
 export function formatSpeedLabel(speedBytes: number): string | undefined {
   if (!Number.isFinite(speedBytes) || speedBytes <= 0) return undefined;
   const mbps = speedBytes / (1024 * 1024);
@@ -108,15 +131,20 @@ export class DownloadsStoreService {
   readonly downloads = signal<DownloadDTO[]>([]);
   readonly requests = signal<RequestDTO[]>([]);
   readonly creditSummary = signal<CreditSummaryDTO | null>(null);
+  readonly notifications = signal<NotificationDTO[]>([]);
+  readonly unreadNotificationCount = signal<number>(0);
   readonly pendingRequestCount = signal<number>(0);
   readonly requestsRevision = signal<number>(0);
   readonly downloadsHistoryRevision = signal<number>(0);
   readonly creditsRevision = signal<number>(0);
+  readonly notificationsRevision = signal<number>(0);
   readonly connected = signal<boolean>(false);
   readonly reconnecting = signal<boolean>(false);
   readonly loadingDownloads = signal<boolean>(false);
   readonly loadingRequests = signal<boolean>(false);
   readonly loadingCredits = signal<boolean>(false);
+  readonly loadingNotifications = signal<boolean>(false);
+  readonly notificationsError = signal<string | null>(null);
 
   readonly creditsEnabled = computed(() => this.creditSummary()?.enabled ?? false);
 
@@ -175,6 +203,10 @@ export class DownloadsStoreService {
       this.requests.set([]);
       this.creditSummary.set(null);
       this.loadingCredits.set(false);
+      this.notifications.set([]);
+      this.unreadNotificationCount.set(0);
+      this.loadingNotifications.set(false);
+      this.notificationsError.set(null);
       this.pendingRequestCount.set(0);
       this.queueState.reset();
     }
@@ -189,12 +221,88 @@ export class DownloadsStoreService {
         this.refreshDownloads(),
         this.refreshRequests(),
         this.refreshCredits(),
+        this.refreshNotifications(),
       ]);
     } else {
       this.downloads.set([]);
       this.queueState.reset();
-      await Promise.all([this.refreshRequests(), this.refreshCredits()]);
+      await Promise.all([
+        this.refreshRequests(),
+        this.refreshCredits(),
+        this.refreshNotifications(),
+      ]);
     }
+  }
+
+  async refreshNotifications(pageSize = MAX_INBOX_NOTIFICATIONS): Promise<NotificationDTO[]> {
+    const user = this.activeUser;
+    if (!user) {
+      return [];
+    }
+
+    const gen = this.connectionGeneration;
+    this.loadingNotifications.set(true);
+    try {
+      const res = await this.api.get<NotificationsListResponse>('/api/notifications', {
+        page: 1,
+        pageSize,
+      });
+      if (gen !== this.connectionGeneration) return [];
+      this.notifications.set(res.notifications);
+      this.unreadNotificationCount.set(
+        Math.max(0, Math.floor(Number.isFinite(res.unreadCount) ? res.unreadCount : 0)),
+      );
+      this.notificationsError.set(null);
+      return res.notifications;
+    } catch (err) {
+      if (gen === this.connectionGeneration) {
+        this.notificationsError.set(
+          err instanceof ApiError ? err.message : 'Unable to load notifications.',
+        );
+      }
+      return this.notifications();
+    } finally {
+      if (gen === this.connectionGeneration) {
+        this.loadingNotifications.set(false);
+      }
+    }
+  }
+
+  async markNotificationRead(notificationId: number): Promise<NotificationDTO | null> {
+    if (!this.activeUser) return null;
+    const gen = this.connectionGeneration;
+    const res = await this.api.post<MarkNotificationReadResponse>(
+      `/api/notifications/${notificationId}/read`,
+    );
+    if (gen !== this.connectionGeneration) return null;
+    this.notifications.update((list) => {
+      const exists = list.some((item) => item.id === res.notification.id);
+      if (!exists) return list;
+      return list.map((item) => (item.id === res.notification.id ? res.notification : item));
+    });
+    this.unreadNotificationCount.set(
+      Math.max(0, Math.floor(Number.isFinite(res.unreadCount) ? res.unreadCount : 0)),
+    );
+    this.notificationsRevision.update((v) => v + 1);
+    return res.notification;
+  }
+
+  async markAllNotificationsRead(): Promise<MarkAllNotificationsReadResponse | null> {
+    if (!this.activeUser) return null;
+    const gen = this.connectionGeneration;
+    const res = await this.api.post<MarkAllNotificationsReadResponse>(
+      '/api/notifications/read-all',
+    );
+    if (gen !== this.connectionGeneration) return null;
+    const readAt = Number.isFinite(res.readAt) ? res.readAt : Date.now();
+    this.notifications.update((list) =>
+      applyNotificationReadInList(list, { notificationId: null, all: true, readAt }),
+    );
+    this.unreadNotificationCount.set(
+      Math.max(0, Math.floor(Number.isFinite(res.unreadCount) ? res.unreadCount : 0)),
+    );
+    this.notificationsRevision.update((v) => v + 1);
+    return res;
   }
 
   async refreshCredits(): Promise<CreditSummaryDTO | null> {
@@ -422,6 +530,7 @@ export class DownloadsStoreService {
         void this.refreshAll();
         this.requestsRevision.update((v) => v + 1);
         this.creditsRevision.update((v) => v + 1);
+        this.notificationsRevision.update((v) => v + 1);
         if (user.role === 'admin') {
           this.downloadsHistoryRevision.update((v) => v + 1);
         }
@@ -496,6 +605,68 @@ export class DownloadsStoreService {
       if (gen !== this.connectionGeneration) return;
       this.handleCreditsConfigUpdated(event);
     });
+
+    es.addEventListener('notification.created', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleNotificationCreated(event, user);
+    });
+
+    es.addEventListener('notification.read', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleNotificationRead(event, user);
+    });
+  }
+
+  private handleNotificationCreated(event: MessageEvent, user: AuthUser): void {
+    let payload: NotificationCreatedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as NotificationCreatedEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload || !payload.notification) return;
+    if (typeof payload.userId === 'number' && payload.userId !== user.id) return;
+    if (
+      typeof payload.notification.id !== 'number' ||
+      typeof payload.notification.title !== 'string' ||
+      typeof payload.notification.body !== 'string'
+    ) {
+      return;
+    }
+    this.notifications.update((list) => upsertNotificationInList(list, payload!.notification!));
+    if (typeof payload.unreadCount === 'number' && Number.isFinite(payload.unreadCount)) {
+      this.unreadNotificationCount.set(Math.max(0, Math.floor(payload.unreadCount)));
+    }
+    this.notificationsRevision.update((v) => v + 1);
+  }
+
+  private handleNotificationRead(event: MessageEvent, user: AuthUser): void {
+    let payload: NotificationReadEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as NotificationReadEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload) return;
+    if (typeof payload.userId === 'number' && payload.userId !== user.id) return;
+
+    const all = payload.all === true;
+    const notificationId =
+      typeof payload.notificationId === 'number' ? payload.notificationId : null;
+    const readAt =
+      typeof payload.readAt === 'number' && Number.isFinite(payload.readAt)
+        ? payload.readAt
+        : Date.now();
+
+    if (all || notificationId !== null) {
+      this.notifications.update((list) =>
+        applyNotificationReadInList(list, { notificationId, all, readAt }),
+      );
+    }
+    if (typeof payload.unreadCount === 'number' && Number.isFinite(payload.unreadCount)) {
+      this.unreadNotificationCount.set(Math.max(0, Math.floor(payload.unreadCount)));
+    }
+    this.notificationsRevision.update((v) => v + 1);
   }
 
   private handleCreditsUpdated(event: MessageEvent, user: AuthUser): void {
