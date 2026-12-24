@@ -55,6 +55,13 @@ const episodeInputSchema = z
   })
   .strict();
 
+const notifyTargetInputSchema = z
+  .object({
+    channel: z.enum(['email']),
+    target: z.string().trim().min(1, 'Notification target is required').max(254),
+  })
+  .strict();
+
 const createRequestSchema = z
   .object({
     mediaType: z.enum(['movie', 'series']),
@@ -68,6 +75,7 @@ const createRequestSchema = z
     note: z.string().max(1000).nullable().optional(),
     episodes: z.array(episodeInputSchema).min(1).max(500).optional(),
     items: z.array(episodeInputSchema).min(1).max(500).optional(),
+    notifyTargets: z.array(notifyTargetInputSchema).max(50).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

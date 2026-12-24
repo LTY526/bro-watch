@@ -62,7 +62,10 @@ describe('SQLite database initialization and migrations', () => {
         'downloads',
         'event_jobs',
         'idempotency_keys',
+        'notification_deliveries',
+        'notifications',
         'request_items',
+        'request_notification_targets',
         'requests',
         'schema_migrations',
         'sessions',
@@ -70,6 +73,7 @@ describe('SQLite database initialization and migrations', () => {
         'title_download_preferences',
         'user_catalog_preferences',
         'user_credits',
+        'user_notification_targets',
         'users',
       ]);
 
@@ -92,6 +96,10 @@ describe('SQLite database initialization and migrations', () => {
       expect(migrationNames).toContainEqual({
         version: 4,
         name: '004_request_credits_ledger',
+      });
+      expect(migrationNames).toContainEqual({
+        version: 5,
+        name: '005_notifications_and_targets',
       });
 
       expect(checkDatabaseHealth(db)).toEqual({ ok: true });
@@ -379,7 +387,8 @@ describe('SQLite database initialization and migrations', () => {
     try {
       const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
       expect(backups.length).toBe(1);
-      expect(backups[0]).toContain('pre-v4');
+      const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+      expect(backups[0]).toContain(`pre-v${latestVersion}`);
 
       expect(() => {
         db.query(
@@ -466,6 +475,137 @@ describe('SQLite database initialization and migrations', () => {
       ).toBe(0);
       expect(
         db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM credit_ledger').get()?.count,
+      ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('migration 005 enforces channel-agnostic checks, NOCASE uniqueness, FK cascades, and upgrades v4 DBs with backup', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v4-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const v4Db = new Database(dbPath, { create: true });
+    v4Db.run('PRAGMA foreign_keys = ON;');
+    v4Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 4)) {
+      migration.up(v4Db);
+      v4Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+    const aliceId = Number(
+      v4Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+    );
+    v4Db.close();
+
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      expect(backups[0]).toContain('pre-v5');
+
+      expect(() => {
+        db.query(
+          `INSERT INTO user_notification_targets (user_id, channel, target, created_at, updated_at)
+           VALUES (?, '   ', 'alice@example.com', ?, ?)`,
+        ).run(aliceId, now, now);
+      }).toThrow();
+
+      db.query(
+        `INSERT INTO user_notification_targets (user_id, channel, target, is_default, receive_admin_alerts, created_at, updated_at)
+         VALUES (?, 'email', 'Alice@Example.com', 1, 0, ?, ?)`,
+      ).run(aliceId, now, now);
+
+      expect(() => {
+        db.query(
+          `INSERT INTO user_notification_targets (user_id, channel, target, created_at, updated_at)
+           VALUES (?, 'email', 'alice@example.com', ?, ?)`,
+        ).run(aliceId, now, now);
+      }).toThrow();
+
+      db.query(
+        `INSERT INTO user_notification_targets (user_id, channel, target, created_at, updated_at)
+         VALUES (?, 'telegram', '123456789', ?, ?)`,
+      ).run(aliceId, now, now);
+
+      const reqId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, 'movie', 'tt1375666', 'Inception', 'pending', 1, ?, ?)`,
+          )
+          .run(aliceId, now, now).lastInsertRowid,
+      );
+
+      db.query(
+        `INSERT INTO request_notification_targets (request_id, channel, target, created_at)
+         VALUES (?, 'email', 'Alice@Example.com', ?)`,
+      ).run(reqId, now);
+
+      expect(() => {
+        db.query(
+          `INSERT INTO request_notification_targets (request_id, channel, target, created_at)
+           VALUES (?, 'email', 'alice@example.com', ?)`,
+        ).run(reqId, now);
+      }).toThrow();
+
+      const notifId = Number(
+        db
+          .query(
+            `INSERT INTO notifications (user_id, category, request_id, title, body, metadata_json, created_at)
+             VALUES (?, 'request_resolved', ?, 'Ready', 'Inception is ready', '{}', ?)`,
+          )
+          .run(aliceId, reqId, now).lastInsertRowid,
+      );
+
+      db.query(
+        `INSERT INTO notification_deliveries (
+           bucket_key, channel, recipient_user_id, target, notification_id, request_id,
+           event_type, payload_json, status, created_at
+         ) VALUES (?, 'email', ?, 'alice@example.com', ?, ?, 'request_resolved', '{}', 'pending', ?)`,
+      ).run(`user:${aliceId}`, aliceId, notifId, reqId, now);
+
+      db.query('DELETE FROM requests WHERE id = ?').run(reqId);
+      expect(
+        db
+          .query<{ count: number }, []>(
+            'SELECT COUNT(*) AS count FROM request_notification_targets',
+          )
+          .get()?.count,
+      ).toBe(0);
+      const notifAfterReqDelete = db
+        .query<{ request_id: number | null }, [number]>(
+          'SELECT request_id FROM notifications WHERE id = ?',
+        )
+        .get(notifId);
+      expect(notifAfterReqDelete?.request_id).toBeNull();
+
+      db.query('DELETE FROM users WHERE id = ?').run(aliceId);
+      expect(
+        db
+          .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM user_notification_targets')
+          .get()?.count,
+      ).toBe(0);
+      expect(
+        db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM notifications').get()?.count,
+      ).toBe(0);
+      expect(
+        db
+          .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM notification_deliveries')
+          .get()?.count,
       ).toBe(0);
     } finally {
       db.close();

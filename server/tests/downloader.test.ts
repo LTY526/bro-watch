@@ -1371,4 +1371,128 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(legacyBody.lastDestination?.destinationBaseDir).toBe(legacyBase);
     expect(legacyBody.lastDestination?.useJellyfinNaming).toBe(true);
   });
+
+  test('emits request.resolved from finalizeDownload, completeAlreadyMovedRow, and markDownloadFailed only when settled', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const eventBus = new DomainEventBus();
+      const adapter = new MockDownloaderAdapter();
+      const downloadManager = new DownloadManager({
+        db,
+        config: loadConfig({ MEDIA_ROOTS: `${moviesRoot},${tvRoot}` }),
+        adapter,
+        eventBus,
+        minMediaBytes: 256,
+      });
+
+      const now = Date.now();
+      const userId = Number(
+        db
+          .query(
+            'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run('viewer', 'hash', 'user', now, now).lastInsertRowid,
+      );
+
+      const resolved: Array<{ requestId: number; status: string }> = [];
+      eventBus.on('request.resolved', (evt) => {
+        resolved.push({ requestId: evt.requestId, status: evt.status });
+      });
+
+      const reqMovedId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, 'movie', 'tt1375666', 'Inception', 'downloading', 1, ?, ?)`,
+          )
+          .run(userId, now, now).lastInsertRowid,
+      );
+      const itemMovedId = Number(
+        db
+          .query(
+            `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+             VALUES (?, -1, -1, 'downloading', ?, ?)`,
+          )
+          .run(reqMovedId, now, now).lastInsertRowid,
+      );
+      const finalDest = path.join(moviesRoot, 'Inception (2010)', 'Inception (2010).mkv');
+      mkdirSync(path.dirname(finalDest), { recursive: true });
+      writeFileSync(finalDest, makeMkvBuffer(512));
+      const dlMovedId = Number(
+        db
+          .query(
+            `INSERT INTO downloads (
+               request_id, request_item_id, media_type, imdb_id, title, season_key, episode_key,
+               status, aria2_gid, destination_root, destination_path, staging_dir,
+               collision_policy, jellyfin_naming, created_at, updated_at
+             ) VALUES (?, ?, 'movie', 'tt1375666', 'Inception', -1, -1, 'moving', NULL, ?, ?, ?, 'error', 1, ?, ?)`,
+          )
+          .run(
+            reqMovedId,
+            itemMovedId,
+            moviesRoot,
+            finalDest,
+            path.join(moviesRoot, '.incomplete', 'moved-dl'),
+            now,
+            now,
+          ).lastInsertRowid,
+      );
+      db.query('UPDATE request_items SET download_id = ? WHERE id = ?').run(dlMovedId, itemMovedId);
+
+      await downloadManager.reconcileOnStartup();
+      expect(resolved).toEqual([{ requestId: reqMovedId, status: 'available' }]);
+
+      const reqSeriesId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, 'series', 'tt11280740', 'Severance', 'pending', 1, ?, ?)`,
+          )
+          .run(userId, now, now).lastInsertRowid,
+      );
+      db.query(
+        `INSERT INTO request_items (request_id, season_key, episode_key, status, created_at, updated_at)
+         VALUES (?, 1, 1, 'pending', ?, ?), (?, 1, 2, 'pending', ?, ?)`,
+      ).run(reqSeriesId, now, now, reqSeriesId, now, now);
+
+      const dl1 = await downloadManager.enqueueDownload({
+        mediaType: 'series',
+        imdbId: 'tt11280740',
+        title: 'Severance',
+        year: '2022',
+        season: 1,
+        episode: 1,
+        sourceUrl: 'https://cdn.example.invalid/sev-e01.mkv',
+        destinationBaseDir: tvRoot,
+        originalFilename: 'sev-e01.mkv',
+      });
+      const dl2 = await downloadManager.enqueueDownload({
+        mediaType: 'series',
+        imdbId: 'tt11280740',
+        title: 'Severance',
+        year: '2022',
+        season: 1,
+        episode: 2,
+        sourceUrl: 'https://cdn.example.invalid/sev-e02.mkv',
+        destinationBaseDir: tvRoot,
+        originalFilename: 'sev-e02.mkv',
+      });
+
+      mkdirSync(dl1.stagingDir, { recursive: true });
+      writeFileSync(path.join(dl1.stagingDir, path.basename(dl1.destinationPath)), makeMkvBuffer(512));
+      adapter.tasks.get(dl1.aria2Gid!)!.status = 'complete';
+      await downloadManager.pollOnce();
+      expect(resolved).toHaveLength(1);
+
+      adapter.tasks.get(dl2.aria2Gid!)!.status = 'error';
+      adapter.tasks.get(dl2.aria2Gid!)!.errorMessage = 'Network error';
+      await downloadManager.pollOnce();
+      expect(resolved).toEqual([
+        { requestId: reqMovedId, status: 'available' },
+        { requestId: reqSeriesId, status: 'partial' },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
 });

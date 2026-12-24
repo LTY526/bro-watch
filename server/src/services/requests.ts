@@ -45,12 +45,23 @@ import {
   type JellyfinAvailabilityCache,
 } from './jellyfin';
 import {
+  NotificationError,
+  loadRequestNotificationTargetsMap,
+  persistRequestNotificationTargetsInTx,
+  validateSavedNotificationTargetsInTx,
+  type RequestNotificationTargetDTO,
+} from './notifications';
+import {
+  buildRequestResolvedEventInTx,
   calculateRequestRollup,
   recomputeRequestSummary,
   reconcileRequestsOnStartup,
+  snapshotRequestRollupInTx,
   type ReconcileRequestsSummary,
   type RequestCounts,
+  type RequestResolvedEvent,
   type RequestRollup,
+  type RequestRollupSnapshot,
 } from './request-rollup';
 
 export {
@@ -127,6 +138,7 @@ export interface RequestDTO {
   counts: RequestCounts;
   progress: number;
   items: RequestItemDTO[];
+  notifyTargets: RequestNotificationTargetDTO[];
   createdAt: number;
   updatedAt: number;
   hasOverlap?: boolean;
@@ -149,6 +161,7 @@ export interface CreateRequestInput {
   note?: string | null;
   episodes?: CreateRequestEpisodeInput[];
   items?: CreateRequestEpisodeInput[];
+  notifyTargets?: RequestNotificationTargetDTO[];
 }
 
 export interface CreateRequestResult {
@@ -535,6 +548,7 @@ export class RequestsService {
     rawItems: readonly RequestItemWithProgressRow[],
     isAdmin: boolean,
     overlaps?: RequestOverlapInfo[],
+    notifyTargets?: RequestNotificationTargetDTO[],
   ): RequestDTO {
     const items: RequestItemDTO[] = rawItems.map((row) => {
       const base: RequestItemDTO = {
@@ -579,6 +593,7 @@ export class RequestsService {
       counts: calculated.counts,
       progress,
       items,
+      notifyTargets: notifyTargets ?? [],
       createdAt: req.created_at,
       updatedAt: req.updated_at,
     };
@@ -606,11 +621,12 @@ export class RequestsService {
 
     const itemsByReq = this.loadItemsForRequestIds([requestId]);
     const rawItems = itemsByReq.get(requestId) ?? [];
+    const targetsByReq = loadRequestNotificationTargetsMap(this.db, [requestId]);
     const overlaps = isAdmin
       ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
       : undefined;
 
-    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps);
+    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps, targetsByReq.get(requestId));
   }
 
   async createRequest(
@@ -697,6 +713,20 @@ export class RequestsService {
             creditSummary: null as CreditSummaryDTO | null,
           };
         }
+      }
+
+      let validatedNotifyTargets: RequestNotificationTargetDTO[];
+      try {
+        validatedNotifyTargets = validateSavedNotificationTargetsInTx(
+          this.db,
+          actor.id,
+          input.notifyTargets,
+        );
+      } catch (err) {
+        if (err instanceof NotificationError) {
+          throw new RequestError(err.code, err.message, err.statusCode, err.details);
+        }
+        throw err;
       }
 
       // Re-check local available items inside the transaction so concurrent completions are seen,
@@ -845,6 +875,8 @@ export class RequestsService {
           now,
         );
       }
+
+      persistRequestNotificationTargetsInTx(this.db, requestId, validatedNotifyTargets, now);
 
       let spendOutcome;
       try {
@@ -1015,6 +1047,7 @@ export class RequestsService {
 
     const requestIds = rows.map((r) => r.id);
     const itemsByReq = this.loadItemsForRequestIds(requestIds);
+    const targetsByReq = loadRequestNotificationTargetsMap(this.db, requestIds);
     const overlapsByReq = isAdmin ? this.computeCrossUserOverlaps(rows, itemsByReq) : null;
 
     const requests = rows.map((row) =>
@@ -1023,6 +1056,7 @@ export class RequestsService {
         itemsByReq.get(row.id) ?? [],
         isAdmin,
         overlapsByReq?.get(row.id),
+        targetsByReq.get(row.id),
       ),
     );
 
@@ -1053,11 +1087,18 @@ export class RequestsService {
     }
 
     const itemsByReq = this.loadItemsForRequestIds([requestId]);
+    const targetsByReq = loadRequestNotificationTargetsMap(this.db, [requestId]);
     const overlaps = isAdmin
       ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
       : undefined;
 
-    return this.buildRequestDTO(req, itemsByReq.get(requestId) ?? [], isAdmin, overlaps);
+    return this.buildRequestDTO(
+      req,
+      itemsByReq.get(requestId) ?? [],
+      isAdmin,
+      overlaps,
+      targetsByReq.get(requestId),
+    );
   }
 
   private async executeAtomicFulfill(
@@ -1143,6 +1184,14 @@ export class RequestsService {
           'SELECT * FROM request_items WHERE request_id = ? ORDER BY season_key ASC, episode_key ASC, id ASC',
         )
         .all(requestId);
+      const prevSnapshot: RequestRollupSnapshot = {
+        requestId,
+        userId: reqRow.user_id,
+        title: reqRow.title,
+        mediaType: reqRow.media_type,
+        status: reqRow.status,
+        counts: calculateRequestRollup(allItems, reqRow.status).counts,
+      };
       const itemMap = new Map<number, RequestItemRow>(allItems.map((item) => [item.id, item]));
 
       const dispositions = options.resolveDispositions(reqRow, allItems);
@@ -1368,6 +1417,11 @@ export class RequestsService {
             )
           : { refunded: false, userId: null, summary: null };
 
+      const resolvedEvent = buildRequestResolvedEventInTx(this.db, prevSnapshot, rollup, {
+        creditRefunded: refundOutcome.refunded,
+        cancelledByAdmin: false,
+      });
+
       // Optional coalesced Jellyfin refresh outbox job inside the SAME transaction
       let jellyfinRefreshQueuedInTx = false;
       if (externalItemIds.length > 0 && options.triggerJellyfinRefresh === true) {
@@ -1415,6 +1469,7 @@ export class RequestsService {
         declineReasons,
         jellyfinRefreshQueuedInTx,
         refundOutcome,
+        resolvedEvent,
       };
     });
 
@@ -1506,6 +1561,10 @@ export class RequestsService {
       status: finalRequest.status,
       counts: { ...finalRequest.counts },
     });
+
+    if (txOutcome.resolvedEvent) {
+      this.eventBus.emit('request.resolved', txOutcome.resolvedEvent);
+    }
 
     if (
       txOutcome.refundOutcome.refunded &&
@@ -1894,6 +1953,8 @@ export class RequestsService {
         );
       }
 
+      const prevSnapshot = snapshotRequestRollupInTx(this.db, requestId)!;
+
       // Preserve already-available items and finished media files; mark non-available items cancelled
       this.db
         .query(
@@ -1915,8 +1976,18 @@ export class RequestsService {
               now,
             )
           : { refunded: false, userId: null, summary: null };
+      const cancelledByAdmin = actor.role === 'admin' && actor.id !== reqRow.user_id;
+      const resolvedEvent: RequestResolvedEvent | null = buildRequestResolvedEventInTx(
+        this.db,
+        prevSnapshot,
+        rollup,
+        {
+          creditRefunded: refundOutcome.refunded,
+          cancelledByAdmin,
+        },
+      );
       const dto = this.loadRequestDTOById(requestId, true)!;
-      return { dto, rollup, userId: reqRow.user_id, refundOutcome };
+      return { dto, rollup, userId: reqRow.user_id, refundOutcome, resolvedEvent };
     });
 
     this.eventBus.emit('request.updated', {
@@ -1925,6 +1996,10 @@ export class RequestsService {
       status: outcome.rollup.status,
       counts: { ...outcome.rollup.counts },
     });
+
+    if (outcome.resolvedEvent) {
+      this.eventBus.emit('request.resolved', outcome.resolvedEvent);
+    }
 
     if (
       outcome.refundOutcome.refunded &&

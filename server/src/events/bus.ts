@@ -1,5 +1,7 @@
 import { sanitizeErrorMessage } from '../security/redact';
 import type { CreditSummaryDTO } from '../services/credits';
+import type { NotificationDTO } from '../services/notifications';
+import type { RequestCounts } from '../services/request-rollup';
 
 export interface AppEventMap {
   'request.created': {
@@ -27,6 +29,19 @@ export interface AppEventMap {
     userId: number;
     itemIds: number[];
     reason?: string | null;
+  };
+  'request.resolved': {
+    requestId: number;
+    userId: number;
+    title: string;
+    mediaType: 'movie' | 'series';
+    status: 'available' | 'partial' | 'failed' | 'declined' | 'cancelled';
+    previousStatus: string;
+    counts: RequestCounts;
+    declineReason: string | null;
+    fulfillmentNote: string | null;
+    creditRefunded: boolean;
+    cancelledByAdmin: boolean;
   };
   'download.queued': {
     downloadId: number;
@@ -71,6 +86,18 @@ export interface AppEventMap {
   };
   'credits.config_updated': {
     enabled: boolean;
+  };
+  'notification.created': {
+    userId: number;
+    notification: NotificationDTO;
+    unreadCount: number;
+  };
+  'notification.read': {
+    userId: number;
+    notificationId: number | null;
+    all: boolean;
+    readAt: number;
+    unreadCount: number;
   };
 }
 
