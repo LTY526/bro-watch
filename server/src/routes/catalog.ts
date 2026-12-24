@@ -3,6 +3,12 @@ import { Hono } from 'hono';
 import { createRequireAuth, type AuthVariables } from '../auth';
 import { sanitizeErrorMessage } from '../security/redact';
 import {
+  CatalogPreferencesError,
+  getUserCatalogPreferences,
+  resetUserCatalogPreferences,
+  saveUserCatalogPreferences,
+} from '../services/catalog-preferences';
+import {
   CatalogError,
   CinemetaService,
   MAX_DISCOVER_SKIP,
@@ -25,6 +31,38 @@ export function createCatalogRouter(
   const requireAuth = createRequireAuth(db);
 
   router.use('*', requireAuth);
+
+  router.get('/preferences', (c) => {
+    const user = c.get('user');
+    const preferences = getUserCatalogPreferences(db, user.id);
+    return c.json({ preferences }, 200);
+  });
+
+  router.put('/preferences', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_PAYLOAD' }, 400);
+    }
+
+    try {
+      const user = c.get('user');
+      const preferences = saveUserCatalogPreferences(db, user.id, body);
+      return c.json({ preferences }, 200);
+    } catch (err) {
+      if (err instanceof CatalogPreferencesError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  router.delete('/preferences', (c) => {
+    const user = c.get('user');
+    const preferences = resetUserCatalogPreferences(db, user.id);
+    return c.json({ preferences }, 200);
+  });
 
   router.get('/discover/manifest', async (c) => {
     try {
