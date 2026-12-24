@@ -33,6 +33,12 @@ export type DownloadStatus =
   | 'cancelled';
 export type CollisionPolicy = 'error' | 'suffix' | 'overwrite';
 export type EventJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'dead';
+export type CreditLedgerReason =
+  | 'initial_grant'
+  | 'daily_refill'
+  | 'request_spend'
+  | 'request_refund'
+  | 'admin_adjust';
 
 export interface UserRow {
   id: number;
@@ -162,6 +168,26 @@ export interface EventJobRow {
   last_error: string | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface UserCreditsRow {
+  user_id: number;
+  balance: number;
+  daily_allowance_override: number | null;
+  last_refill_day: string | null;
+  updated_at: number;
+}
+
+export interface CreditLedgerRow {
+  id: number;
+  user_id: number;
+  delta: number;
+  balance_after: number;
+  reason: CreditLedgerReason;
+  request_id: number | null;
+  actor_user_id: number | null;
+  note: string | null;
+  created_at: number;
 }
 
 export interface Migration {
@@ -360,6 +386,46 @@ export const MIGRATIONS: readonly Migration[] = [
           shelves_json TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
+      `);
+    },
+  },
+  {
+    version: 4,
+    name: '004_request_credits_ledger',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS user_credits (
+          user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+          daily_allowance_override INTEGER CHECK (daily_allowance_override IS NULL OR daily_allowance_override >= 0),
+          last_refill_day TEXT,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS credit_ledger (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          delta INTEGER NOT NULL CHECK (delta != 0),
+          balance_after INTEGER NOT NULL CHECK (balance_after >= 0),
+          reason TEXT NOT NULL CHECK (reason IN (
+            'initial_grant', 'daily_refill', 'request_spend', 'request_refund', 'admin_adjust'
+          )),
+          request_id INTEGER REFERENCES requests(id) ON DELETE SET NULL,
+          actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+          note TEXT,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_credit_ledger_user_created
+          ON credit_ledger(user_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_credit_ledger_request_id
+          ON credit_ledger(request_id) WHERE request_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_spend_once
+          ON credit_ledger(request_id)
+          WHERE reason = 'request_spend' AND request_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_ledger_refund_once
+          ON credit_ledger(request_id)
+          WHERE reason = 'request_refund' AND request_id IS NOT NULL;
       `);
     },
   },

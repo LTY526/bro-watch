@@ -9,6 +9,7 @@ import {
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SettingRow } from '../db';
 import { maskManifestHost } from '../security/redact';
+import { isValidIanaTimeZone } from '../services/timezone';
 
 export interface LibraryRootSetting {
   id: string;
@@ -31,6 +32,9 @@ export interface RawSettings {
   downloadSpeedLimit: string;
   downloadPerFileSpeedLimit: string;
   cachedOnlyDefault: boolean;
+  creditsEnabled: boolean;
+  defaultDailyCredits: number;
+  serverTimezone: string;
 }
 
 export interface PublicSettings {
@@ -48,12 +52,16 @@ export interface PublicSettings {
   downloadSpeedLimit: string;
   downloadPerFileSpeedLimit: string;
   cachedOnlyDefault: boolean;
+  creditsEnabled: boolean;
+  defaultDailyCredits: number;
+  serverTimezone: string;
 }
 
 export interface SettingsRouterDeps {
   db: Database;
   onJellyfinSettingsChanged?: () => void;
   onDownloaderSettingsChanged?: () => void | Promise<void>;
+  onCreditsConfigChanged?: (enabled: boolean) => void;
 }
 
 export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
@@ -94,6 +102,9 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   downloadSpeedLimit: '0',
   downloadPerFileSpeedLimit: '0',
   cachedOnlyDefault: true,
+  creditsEnabled: true,
+  defaultDailyCredits: 5,
+  serverTimezone: 'UTC',
 };
 
 const httpUrlSchema = z
@@ -172,6 +183,17 @@ const putSettingsSchema = z
       )
       .optional(),
     cachedOnlyDefault: z.boolean().optional(),
+    creditsEnabled: z.boolean().optional(),
+    defaultDailyCredits: z.number().int().min(0).max(1000).optional(),
+    serverTimezone: z
+      .string()
+      .trim()
+      .min(1, 'serverTimezone must be a valid IANA timezone')
+      .max(100, 'serverTimezone must be at most 100 characters')
+      .refine((tz) => isValidIanaTimeZone(tz), {
+        message: 'serverTimezone must be a valid IANA timezone',
+      })
+      .optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -281,6 +303,26 @@ export function getRawSettings(db: Database): RawSettings {
       ? (stored.get('cachedOnlyDefault') as boolean)
       : DEFAULT_RAW_SETTINGS.cachedOnlyDefault;
 
+  const creditsEnabled =
+    typeof stored.get('creditsEnabled') === 'boolean'
+      ? (stored.get('creditsEnabled') as boolean)
+      : DEFAULT_RAW_SETTINGS.creditsEnabled;
+
+  const storedDefaultDailyCredits = stored.get('defaultDailyCredits');
+  const defaultDailyCredits =
+    typeof storedDefaultDailyCredits === 'number' &&
+    Number.isInteger(storedDefaultDailyCredits) &&
+    storedDefaultDailyCredits >= 0 &&
+    storedDefaultDailyCredits <= 1000
+      ? storedDefaultDailyCredits
+      : DEFAULT_RAW_SETTINGS.defaultDailyCredits;
+
+  const storedServerTimezone = stored.get('serverTimezone');
+  const serverTimezone =
+    typeof storedServerTimezone === 'string' && isValidIanaTimeZone(storedServerTimezone)
+      ? storedServerTimezone.trim()
+      : DEFAULT_RAW_SETTINGS.serverTimezone;
+
   return {
     aiostreamsManifestUrl,
     jellyfinEnabled,
@@ -295,6 +337,9 @@ export function getRawSettings(db: Database): RawSettings {
     downloadSpeedLimit,
     downloadPerFileSpeedLimit,
     cachedOnlyDefault,
+    creditsEnabled,
+    defaultDailyCredits,
+    serverTimezone,
   };
 }
 
@@ -314,6 +359,9 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     downloadSpeedLimit: raw.downloadSpeedLimit,
     downloadPerFileSpeedLimit: raw.downloadPerFileSpeedLimit,
     cachedOnlyDefault: raw.cachedOnlyDefault,
+    creditsEnabled: raw.creditsEnabled,
+    defaultDailyCredits: raw.defaultDailyCredits,
+    serverTimezone: raw.serverTimezone,
   };
 }
 
@@ -342,7 +390,12 @@ function upsertSetting(db: Database, key: string, value: unknown, now: number): 
 export function createSettingsRouter(
   deps: SettingsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, onJellyfinSettingsChanged, onDownloaderSettingsChanged } = deps;
+  const {
+    db,
+    onJellyfinSettingsChanged,
+    onDownloaderSettingsChanged,
+    onCreditsConfigChanged,
+  } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -373,7 +426,7 @@ export function createSettingsRouter(
     const input = parsed.data;
     const now = Date.now();
 
-    const updatedRaw = withImmediateTx(db, () => {
+    const { updatedRaw, creditsEnabledChanged } = withImmediateTx(db, () => {
       const current = getRawSettings(db);
 
       let nextManifestUrl = current.aiostreamsManifestUrl;
@@ -421,14 +474,24 @@ export function createSettingsRouter(
         downloadPerFileSpeedLimit:
           input.downloadPerFileSpeedLimit ?? current.downloadPerFileSpeedLimit,
         cachedOnlyDefault: input.cachedOnlyDefault ?? current.cachedOnlyDefault,
+        creditsEnabled: input.creditsEnabled ?? current.creditsEnabled,
+        defaultDailyCredits: input.defaultDailyCredits ?? current.defaultDailyCredits,
+        serverTimezone: input.serverTimezone ?? current.serverTimezone,
       };
 
       for (const [key, value] of Object.entries(next)) {
         upsertSetting(db, key, value, now);
       }
 
-      return next;
+      return {
+        updatedRaw: next,
+        creditsEnabledChanged: next.creditsEnabled !== current.creditsEnabled,
+      };
     });
+
+    if (creditsEnabledChanged) {
+      onCreditsConfigChanged?.(updatedRaw.creditsEnabled);
+    }
 
     const touchedJellyfinSettings =
       input.jellyfinEnabled !== undefined ||

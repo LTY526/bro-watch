@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  MIGRATIONS,
   backupDatabase,
   checkDatabaseHealth,
   openDatabase,
@@ -57,6 +58,7 @@ describe('SQLite database initialization and migrations', () => {
         .map((row) => row.name);
 
       expect(tables).toEqual([
+        'credit_ledger',
         'downloads',
         'event_jobs',
         'idempotency_keys',
@@ -67,6 +69,7 @@ describe('SQLite database initialization and migrations', () => {
         'settings',
         'title_download_preferences',
         'user_catalog_preferences',
+        'user_credits',
         'users',
       ]);
 
@@ -85,6 +88,10 @@ describe('SQLite database initialization and migrations', () => {
       expect(migrationNames).toContainEqual({
         version: 3,
         name: '003_user_catalog_preferences',
+      });
+      expect(migrationNames).toContainEqual({
+        version: 4,
+        name: '004_request_credits_ledger',
       });
 
       expect(checkDatabaseHealth(db)).toEqual({ ok: true });
@@ -328,6 +335,147 @@ describe('SQLite database initialization and migrations', () => {
       expect(row?.value_json).toBe('true');
     } finally {
       snap.close();
+    }
+  });
+
+  test('migration 004 enforces credit ledger constraints, single spend/refund unique partial indexes, FK cascades, and upgrades v3 DBs with backup', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v3-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    // Build a v3-only SQLite file first
+    const v3Db = new Database(dbPath, { create: true });
+    v3Db.run('PRAGMA foreign_keys = ON;');
+    v3Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 3)) {
+      migration.up(v3Db);
+      v3Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+    const adminId = Number(
+      v3Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('admin', 'hash', 'admin', now, now).lastInsertRowid,
+    );
+    const aliceId = Number(
+      v3Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+    );
+    v3Db.close();
+
+    // Open with full migrations -> upgrades v3 to v4 and creates VACUUM INTO backup
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      expect(backups[0]).toContain('pre-v4');
+
+      // CHECK (balance >= 0) and CHECK (daily_allowance_override >= 0)
+      expect(() => {
+        db.query(
+          'INSERT INTO user_credits (user_id, balance, daily_allowance_override, last_refill_day, updated_at) VALUES (?, -1, NULL, ?, ?)',
+        ).run(aliceId, '2026-12-24', now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          'INSERT INTO user_credits (user_id, balance, daily_allowance_override, last_refill_day, updated_at) VALUES (?, 5, -1, ?, ?)',
+        ).run(aliceId, '2026-12-24', now);
+      }).toThrow();
+
+      db.query(
+        'INSERT INTO user_credits (user_id, balance, daily_allowance_override, last_refill_day, updated_at) VALUES (?, 5, 0, ?, ?)',
+      ).run(aliceId, '2026-12-24', now);
+
+      // CHECK (delta != 0) and CHECK (balance_after >= 0)
+      expect(() => {
+        db.query(
+          `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, created_at)
+           VALUES (?, 0, 5, 'daily_refill', ?)`,
+        ).run(aliceId, now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, created_at)
+           VALUES (?, -6, -1, 'admin_adjust', ?)`,
+        ).run(aliceId, now);
+      }).toThrow();
+
+      const reqId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, 'movie', 'tt1375666', 'Inception', 'pending', 1, ?, ?)`,
+          )
+          .run(aliceId, now, now).lastInsertRowid,
+      );
+
+      // Single spend and single refund per request_id enforced by unique partial indexes
+      db.query(
+        `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, request_id, actor_user_id, created_at)
+         VALUES (?, -1, 4, 'request_spend', ?, ?, ?)`,
+      ).run(aliceId, reqId, aliceId, now);
+
+      expect(() => {
+        db.query(
+          `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, request_id, actor_user_id, created_at)
+           VALUES (?, -1, 3, 'request_spend', ?, ?, ?)`,
+        ).run(aliceId, reqId, aliceId, now);
+      }).toThrow();
+
+      db.query(
+        `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, request_id, actor_user_id, created_at)
+         VALUES (?, 1, 5, 'request_refund', ?, ?, ?)`,
+      ).run(aliceId, reqId, adminId, now);
+
+      expect(() => {
+        db.query(
+          `INSERT INTO credit_ledger (user_id, delta, balance_after, reason, request_id, actor_user_id, created_at)
+           VALUES (?, 1, 6, 'request_refund', ?, ?, ?)`,
+        ).run(aliceId, reqId, adminId, now);
+      }).toThrow();
+
+      // Deleting actor admin sets actor_user_id to NULL rather than failing FK constraint
+      db.query('DELETE FROM users WHERE id = ?').run(adminId);
+      const refundRow = db
+        .query<{ actor_user_id: number | null }, [number]>(
+          "SELECT actor_user_id FROM credit_ledger WHERE request_id = ? AND reason = 'request_refund'",
+        )
+        .get(reqId);
+      expect(refundRow?.actor_user_id).toBeNull();
+
+      // Deleting request sets request_id to NULL; deleting user cascades both tables
+      db.query('DELETE FROM requests WHERE id = ?').run(reqId);
+      const afterReqDelete = db
+        .query<{ count: number }, []>(
+          'SELECT COUNT(*) AS count FROM credit_ledger WHERE request_id IS NULL',
+        )
+        .get();
+      expect(afterReqDelete?.count).toBe(2);
+
+      db.query('DELETE FROM users WHERE id = ?').run(aliceId);
+      expect(
+        db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM user_credits').get()?.count,
+      ).toBe(0);
+      expect(
+        db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM credit_ledger').get()?.count,
+      ).toBe(0);
+    } finally {
+      db.close();
     }
   });
 });
