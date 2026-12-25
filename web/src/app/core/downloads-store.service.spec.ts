@@ -163,7 +163,9 @@ function makeNotification(overrides: Partial<NotificationDTO> = {}): Notificatio
 function createHarness(options: {
   downloadsResponses?: DownloadDTO[][];
   requestsResponses?: RequestDTO[][];
+  hiddenCounts?: number[];
   creditsResponses?: CreditSummaryDTO[];
+  emailEnabledResponses?: boolean[];
   notificationsResponses?: Array<{ notifications: NotificationDTO[]; unreadCount: number }>;
   requestStatusCounts?: Array<{
     all: number;
@@ -182,6 +184,7 @@ function createHarness(options: {
   let reqCallIdx = 0;
   let creditsCallIdx = 0;
   let notifCallIdx = 0;
+  let authMeCallIdx = 0;
 
   const mockApi: Partial<ApiService> = {
     async get<T>(path: string): Promise<T> {
@@ -201,8 +204,14 @@ function createHarness(options: {
           options.requestStatusCounts?.[
             Math.min(reqCallIdx, (options.requestStatusCounts?.length ?? 1) - 1)
           ];
+        const hiddenCount =
+          options.hiddenCounts?.[Math.min(reqCallIdx, (options.hiddenCounts?.length ?? 1) - 1)];
         reqCallIdx += 1;
-        return { requests: list, ...(counts ? { statusCounts: counts } : {}) } as T;
+        return {
+          requests: list,
+          ...(counts ? { statusCounts: counts } : {}),
+          ...(hiddenCount !== undefined ? { hiddenCount } : {}),
+        } as T;
       }
       if (path === '/api/credits/me') {
         const summary =
@@ -234,6 +243,17 @@ function createHarness(options: {
         };
         return response as T;
       }
+      if (path === '/api/auth/me') {
+        const enabled =
+          options.emailEnabledResponses?.[
+            Math.min(authMeCallIdx, (options.emailEnabledResponses?.length ?? 1) - 1)
+          ] ?? true;
+        authMeCallIdx += 1;
+        return {
+          user: { id: 1, username: 'admin', role: 'admin' },
+          emailEnabled: enabled,
+        } as T;
+      }
       throw new Error(`Unexpected GET ${path}`);
     },
     async post<T>(path: string): Promise<T> {
@@ -245,6 +265,14 @@ function createHarness(options: {
           readAt: 1_700_000_500_000,
         };
         return res as T;
+      }
+      const hideMatch = /^\/api\/requests\/(\d+)\/hide$/.exec(path);
+      if (hideMatch) {
+        return {
+          requestId: Number(hideMatch[1]),
+          hidden: true,
+          hiddenCount: 1,
+        } as T;
       }
       const match = /^\/api\/notifications\/(\d+)\/read$/.exec(path);
       if (match) {
@@ -259,6 +287,14 @@ function createHarness(options: {
     },
     async delete<T>(path: string): Promise<T> {
       deleteCalls.push(path);
+      const unhideMatch = /^\/api\/requests\/(\d+)\/hide$/.exec(path);
+      if (unhideMatch) {
+        return {
+          requestId: Number(unhideMatch[1]),
+          hidden: false,
+          hiddenCount: 0,
+        } as T;
+      }
       return { request: makeRequest({ status: 'cancelled' }) } as T;
     },
   };
@@ -316,6 +352,7 @@ describe('DownloadsStoreService', () => {
       '/api/requests',
       '/api/credits/me',
       '/api/notifications',
+      '/api/auth/me',
     ]);
     expect(store.activeDownloads().length).toBe(1);
     expect(store.historyDownloads().length).toBe(1);
@@ -359,7 +396,12 @@ describe('DownloadsStoreService', () => {
 
     expect(createdSources.length).toBe(1);
     expect(createdSources[0].url).toBe('/api/requests/events');
-    expect(getCalls).toEqual(['/api/requests', '/api/credits/me', '/api/notifications']);
+    expect(getCalls).toEqual([
+      '/api/requests',
+      '/api/credits/me',
+      '/api/notifications',
+      '/api/auth/me',
+    ]);
     expect(store.downloads()).toEqual([]);
     expect(store.requests().length).toBe(1);
     expect(queueState.activeCount()).toBe(0);
@@ -382,7 +424,7 @@ describe('DownloadsStoreService', () => {
 
     const es = createdSources[0];
     es.emitOpen();
-    expect(getCalls.length).toBe(4);
+    expect(getCalls.length).toBe(5);
     expect(queueState.activeCount()).toBe(1);
 
     // Simulate network drop -> reconnecting
@@ -397,7 +439,7 @@ describe('DownloadsStoreService', () => {
 
     expect(store.connected()).toBe(true);
     expect(store.reconnecting()).toBe(false);
-    expect(getCalls.length).toBe(8);
+    expect(getCalls.length).toBe(10);
     expect(store.activeDownloads().length).toBe(0);
     expect(store.historyDownloads().length).toBe(1);
     expect(store.requests()[0].status).toBe('available');
@@ -670,5 +712,117 @@ describe('DownloadsStoreService', () => {
     store.syncForUser(null);
     expect(store.notifications()).toEqual([]);
     expect(store.unreadNotificationCount()).toBe(0);
+  });
+
+  it('tracks emailEnabled via /api/auth/me, SSE email.config_updated, reconnect, and logout', async () => {
+    const { store, createdSources } = createHarness({
+      requestsResponses: [[]],
+      emailEnabledResponses: [false, true],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+    expect(store.emailEnabled()).toBe(false);
+
+    const es = createdSources[0];
+    es.emitOpen();
+
+    es.emitEvent('email.config_updated', { enabled: true });
+    expect(store.emailEnabled()).toBe(true);
+
+    es.emitEvent('email.config_updated', { enabled: false });
+    expect(store.emailEnabled()).toBe(false);
+
+    // Reconnect rehydrates emailEnabled from /api/auth/me
+    es.emitError(0);
+    es.emitOpen();
+    await flushMicrotasks();
+    expect(store.emailEnabled()).toBe(true);
+
+    store.syncForUser(null);
+    expect(store.emailEnabled()).toBe(false);
+  });
+
+  it('handles hide/unhide, user-scoped SSE request.visibility_updated, and never leaks hidden items into active cache', async () => {
+    const finishedReq = makeRequest({
+      id: 21,
+      status: 'available',
+      counts: {
+        total: 1,
+        available: 1,
+        downloading: 0,
+        pending: 0,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
+    });
+    const otherReq = makeRequest({ id: 22, status: 'available' });
+
+    const { store, createdSources, postCalls, deleteCalls } = createHarness({
+      requestsResponses: [
+        [finishedReq, otherReq],
+        [finishedReq, otherReq],
+        [finishedReq],
+      ],
+      hiddenCounts: [0, 0, 1],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+    expect(store.requests().map((r) => r.id)).toEqual([21, 22]);
+    expect(store.hiddenRequestCount()).toBe(0);
+
+    // Upserting a hidden item (e.g. deep-linked request) must NEVER inject it into active cache
+    store.upsertRequest(makeRequest({ id: 99, status: 'available', hidden: true }));
+    expect(store.requests().some((r) => r.id === 99)).toBe(false);
+
+    // Upserting an existing active item with hidden: true removes it from active cache
+    store.upsertRequest({ ...otherReq, hidden: true });
+    expect(store.requests().map((r) => r.id)).toEqual([21]);
+
+    // hideRequest calls POST /:id/hide, removes from active cache, updates hiddenCount
+    const hideRes = await store.hideRequest(21);
+    expect(postCalls).toEqual(['/api/requests/21/hide']);
+    expect(hideRes.hidden).toBe(true);
+    expect(store.requests()).toEqual([]);
+    expect(store.hiddenRequestCount()).toBe(1);
+
+    // unhideRequest calls DELETE /:id/hide, updates hiddenCount, refreshes active cache
+    const unhideRes = await store.unhideRequest(21);
+    await flushMicrotasks();
+    expect(deleteCalls).toEqual(['/api/requests/21/hide']);
+    expect(unhideRes.hidden).toBe(false);
+    expect(store.hiddenRequestCount()).toBe(0);
+
+    const es = createdSources[0];
+    es.emitOpen();
+    const revBeforeOther = store.requestsRevision();
+
+    // Events for another user are ignored
+    es.emitEvent('request.visibility_updated', {
+      userId: 999,
+      requestId: 22,
+      hidden: true,
+      hiddenCount: 99,
+    });
+    expect(store.hiddenRequestCount()).toBe(0);
+    expect(store.requestsRevision()).toBe(revBeforeOther);
+
+    // Events for current user remove item immediately, update hiddenCount, and schedule refresh
+    es.emitEvent('request.visibility_updated', {
+      userId: 2,
+      requestId: 22,
+      hidden: true,
+      hiddenCount: 1,
+    });
+    expect(store.hiddenRequestCount()).toBe(1);
+    expect(store.requests().some((r) => r.id === 22)).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(store.requestsRevision() > revBeforeOther).toBe(true);
+
+    store.syncForUser(null);
+    expect(store.hiddenRequestCount()).toBe(0);
   });
 });

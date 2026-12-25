@@ -29,6 +29,7 @@ import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { ApiError, ApiService, createIdempotencyKey } from '../../core/api.service';
+import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
   BatchMatchResponse,
@@ -46,7 +47,10 @@ import type {
   PreviewPathResponse,
   PublicSettings,
   SettingsResponse,
+  SourcePickerPreferencesResponse,
+  SourcePickerResolution,
   StreamsResponse,
+  UpdateSourcePickerPreferencesPayload,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import { formatBytes, formatEpisodeCode } from '../requests/requests.utils';
@@ -55,6 +59,8 @@ import {
   type BatchEpisodeSelection,
   type BatchReviewRow,
   SOURCE_PICKER_BATCH_SIZE,
+  SOURCE_PICKER_RESOLUTIONS,
+  type SourcePickerPreferenceField,
   type StreamSortOrder,
   applyAlternativeSelection,
   buildDirectDownloadPayloads,
@@ -67,9 +73,12 @@ import {
   formatUnsupportedReason,
   groupSelectionsBySeason,
   nextStreamBatchLimit,
+  readLocalSourcePickerPreferences,
   requiresUncachedConfirmation,
+  resolveSourcePickerPreferencesMerge,
   shouldShowAlternativeSelector,
   sliceVisibleStreams,
+  writeLocalSourcePickerPreferences,
 } from './source-picker.utils';
 
 export interface SourcePickerContext {
@@ -240,13 +249,13 @@ export interface SourcePickerContext {
                   Cached only
                 </label>
 
-                <div class="flex gap-1 overflow-x-auto no-scrollbar">
+                <div class="flex max-w-full gap-1 overflow-x-auto no-scrollbar">
                   @for (res of resolutionChoices; track res) {
                     <button
                       hlmBtn
                       type="button"
                       size="sm"
-                      class="h-7 rounded-full px-2.5 text-xs"
+                      class="h-7 shrink-0 rounded-full px-2.5 text-xs"
                       [variant]="resFilter() === res ? 'default' : 'outline'"
                       (click)="onResFilterChange(res)"
                     >
@@ -1011,6 +1020,7 @@ export interface SourcePickerContext {
 })
 export class SourcePickerComponent {
   private readonly api = inject(ApiService);
+  private readonly auth = inject(AuthService);
   private readonly store = inject(DownloadsStoreService);
   private readonly toast = inject(ToastService);
 
@@ -1018,7 +1028,7 @@ export class SourcePickerComponent {
   readonly closed = output<void>();
   readonly completed = output<void>();
 
-  protected readonly resolutionChoices = ['all', '2160p', '1080p', '720p'] as const;
+  protected readonly resolutionChoices = SOURCE_PICKER_RESOLUTIONS;
 
   protected readonly step = signal<'anchor' | 'review'>('anchor');
   protected readonly settings = signal<PublicSettings | null>(null);
@@ -1033,7 +1043,7 @@ export class SourcePickerComponent {
   protected readonly streamsError = signal<string | null>(null);
 
   protected readonly cachedOnly = signal<boolean>(true);
-  protected readonly resFilter = signal<string>('all');
+  protected readonly resFilter = signal<SourcePickerResolution>('all');
   protected readonly streamQuery = signal<string>('');
   protected readonly sortOrder = signal<StreamSortOrder>('addon');
   protected readonly streamVisibleLimit = signal<number>(SOURCE_PICKER_BATCH_SIZE);
@@ -1059,8 +1069,11 @@ export class SourcePickerComponent {
   protected readonly triggerJellyfinRefresh = signal<boolean>(false);
 
   private activeContextKey: string | null = null;
+  private contextInitSeq = 0;
   private streamsReqSeq = 0;
   private previewReqSeq = 0;
+  private prefsSaveSeq = 0;
+  private userEditedPrefFields = new Set<SourcePickerPreferenceField>();
 
   protected readonly seasonGroups = computed(() => {
     const ctx = this.context();
@@ -1222,6 +1235,7 @@ export class SourcePickerComponent {
       const ctx = this.context();
       if (!ctx) {
         this.activeContextKey = null;
+        this.contextInitSeq += 1;
         return;
       }
 
@@ -1283,18 +1297,24 @@ export class SourcePickerComponent {
   }
 
   protected onCachedOnlyChange(enabled: boolean): void {
+    this.userEditedPrefFields.add('cachedOnly');
     this.cachedOnly.set(enabled);
     this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+    this.persistSourcePickerPreferences();
   }
 
-  protected onResFilterChange(resolution: string): void {
+  protected onResFilterChange(resolution: SourcePickerResolution): void {
+    this.userEditedPrefFields.add('resolution');
     this.resFilter.set(resolution);
     this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+    this.persistSourcePickerPreferences();
   }
 
   protected onSortOrderChange(sort: StreamSortOrder): void {
+    this.userEditedPrefFields.add('sortOrder');
     this.sortOrder.set(sort);
     this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
+    this.persistSourcePickerPreferences();
   }
 
   protected showMoreStreams(): void {
@@ -1777,14 +1797,46 @@ export class SourcePickerComponent {
     });
   }
 
+  private currentPreferencesPayload(): UpdateSourcePickerPreferencesPayload {
+    return {
+      resolution: this.resFilter(),
+      sortOrder: this.sortOrder(),
+      cachedOnly: this.cachedOnly(),
+    };
+  }
+
+  private persistSourcePickerPreferences(): void {
+    const payload = this.currentPreferencesPayload();
+    const userId = this.auth.user()?.id ?? null;
+    writeLocalSourcePickerPreferences(userId, payload);
+
+    const saveSeq = ++this.prefsSaveSeq;
+    void this.api
+      .put<SourcePickerPreferencesResponse>('/api/me/source-picker-preferences', payload)
+      .then((res) => {
+        if (saveSeq !== this.prefsSaveSeq) return;
+        if (res?.preferences) {
+          writeLocalSourcePickerPreferences(userId, {
+            resolution: res.preferences.resolution,
+            sortOrder: res.preferences.sortOrder,
+            cachedOnly: res.preferences.cachedOnly,
+          });
+        }
+      })
+      .catch(() => {
+        // Persist quietly; keep local optimistic state on transient failure
+      });
+  }
+
   private async initializeForContext(ctx: SourcePickerContext): Promise<void> {
+    const initSeq = ++this.contextInitSeq;
+    this.userEditedPrefFields = new Set();
+
     this.step.set('anchor');
     this.allStreams.set([]);
     this.selectedStreamId.set(null);
     this.rawOpenId.set(null);
-    this.resFilter.set('all');
     this.streamQuery.set('');
-    this.sortOrder.set('addon');
     this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
     this.allowUncached.set(false);
     this.collisionPolicy.set('error');
@@ -1795,6 +1847,18 @@ export class SourcePickerComponent {
     this.pathPreview.set(null);
     this.rememberedDestinationDir.set(null);
     this.smartNaming.set(ctx.mediaType === 'series');
+
+    const userId = this.auth.user()?.id ?? null;
+    const localPrefs = readLocalSourcePickerPreferences(userId);
+    if (localPrefs) {
+      this.resFilter.set(localPrefs.resolution);
+      this.sortOrder.set(localPrefs.sortOrder);
+      this.cachedOnly.set(localPrefs.cachedOnly);
+    } else {
+      this.resFilter.set('all');
+      this.sortOrder.set('addon');
+      this.cachedOnly.set(this.settings()?.cachedOnlyDefault ?? true);
+    }
 
     const groups = groupSelectionsBySeason(ctx.episodes);
     const seasons = [...groups.keys()];
@@ -1807,13 +1871,18 @@ export class SourcePickerComponent {
       this.anchorEpisodeBySeason.set(anchors);
     }
 
-    await this.loadSettingsAndRoots(ctx);
+    await this.loadSettingsAndRoots(ctx, initSeq, localPrefs);
+    if (initSeq !== this.contextInitSeq) return;
     await this.loadAnchorStreams();
   }
 
-  private async loadSettingsAndRoots(ctx: SourcePickerContext): Promise<void> {
+  private async loadSettingsAndRoots(
+    ctx: SourcePickerContext,
+    initSeq: number,
+    localPrefs: UpdateSourcePickerPreferencesPayload | null,
+  ): Promise<void> {
     try {
-      const [settingsRes, rootsRes, lastDestRes] = await Promise.all([
+      const [settingsRes, rootsRes, lastDestRes, prefsRes] = await Promise.all([
         this.api.get<SettingsResponse>('/api/settings').catch(() => null),
         this.api.get<MediaRootsResponse>('/api/files/roots').catch(() => ({ roots: [] })),
         this.api
@@ -1822,16 +1891,49 @@ export class SourcePickerComponent {
             imdbId: ctx.imdbId,
           })
           .catch(() => null),
+        this.api
+          .get<SourcePickerPreferencesResponse>('/api/me/source-picker-preferences')
+          .catch(() => null),
       ]);
 
+      if (initSeq !== this.contextInitSeq) return;
+
+      const cachedOnlyDefault = settingsRes?.settings?.cachedOnlyDefault ?? true;
       if (settingsRes?.settings) {
         this.settings.set(settingsRes.settings);
-        this.cachedOnly.set(settingsRes.settings.cachedOnlyDefault ?? true);
         this.useJellyfinNaming.set(settingsRes.settings.jellyfinNamingEnabled ?? true);
         this.triggerJellyfinRefresh.set(settingsRes.settings.jellyfinEnabled ?? false);
       } else {
-        this.cachedOnly.set(true);
         this.useJellyfinNaming.set(true);
+      }
+
+      const prevPrefs = this.currentPreferencesPayload();
+      const mergedPrefs = resolveSourcePickerPreferencesMerge({
+        local: localPrefs,
+        remote: prefsRes?.preferences ?? null,
+        cachedOnlyDefault,
+        userEditedFields: this.userEditedPrefFields,
+        current: prevPrefs,
+      });
+      this.resFilter.set(mergedPrefs.resolution);
+      this.sortOrder.set(mergedPrefs.sortOrder);
+      this.cachedOnly.set(mergedPrefs.cachedOnly);
+
+      const userId = this.auth.user()?.id ?? null;
+      if (
+        (prefsRes?.preferences && !prefsRes.preferences.isDefault) ||
+        localPrefs ||
+        this.userEditedPrefFields.size > 0
+      ) {
+        writeLocalSourcePickerPreferences(userId, mergedPrefs);
+      }
+      if (
+        this.userEditedPrefFields.size > 0 &&
+        (prevPrefs.resolution !== mergedPrefs.resolution ||
+          prevPrefs.sortOrder !== mergedPrefs.sortOrder ||
+          prevPrefs.cachedOnly !== mergedPrefs.cachedOnly)
+      ) {
+        this.persistSourcePickerPreferences();
       }
 
       this.detectedRoots.set(rootsRes.roots);

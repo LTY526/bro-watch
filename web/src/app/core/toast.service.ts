@@ -1,5 +1,11 @@
 import { Injectable, signal } from '@angular/core';
-import type { ToastMessage, ToastVariant } from './models';
+import type { ToastAction, ToastMessage, ToastVariant } from './models';
+
+export interface ToastOptions {
+  detail?: string;
+  durationMs?: number;
+  action?: ToastAction;
+}
 
 @Injectable({ providedIn: 'root' })
 export class ToastService {
@@ -11,12 +17,22 @@ export class ToastService {
   show(
     message: string,
     variant: ToastVariant = 'default',
-    options?: { detail?: string; durationMs?: number },
+    options?: ToastOptions,
   ): number {
     const id = this.nextId++;
-    const durationMs = options?.durationMs ?? (variant === 'error' ? 5500 : 3800);
+    const defaultDuration = options?.action ? 5500 : variant === 'error' ? 5500 : 3800;
+    const durationMs = options?.durationMs ?? defaultDuration;
 
-    this.toasts.update((list) => [...list.slice(-3), { id, message, detail: options?.detail, variant }]);
+    this.toasts.update((list) => [
+      ...list.slice(-3),
+      {
+        id,
+        message,
+        detail: options?.detail,
+        variant,
+        ...(options?.action ? { action: options.action } : {}),
+      },
+    ]);
 
     if (durationMs > 0) {
       const timer = setTimeout(() => {
@@ -26,6 +42,14 @@ export class ToastService {
     }
 
     return id;
+  }
+
+  triggerAction(id: number): void {
+    const item = this.toasts().find((entry) => entry.id === id);
+    if (!item?.action) return;
+    const { onAction } = item.action;
+    this.dismiss(id);
+    onAction();
   }
 
   success(message: string, detail?: string): number {

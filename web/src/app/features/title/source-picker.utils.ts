@@ -8,10 +8,161 @@ import type {
   FulfillDispositionPayload,
   FulfillRequestPayload,
   ParsedStreamDTO,
+  SourcePickerPreferencesDTO,
+  SourcePickerResolution,
+  SourcePickerSortOrder,
   UnsupportedReason,
+  UpdateSourcePickerPreferencesPayload,
 } from '../../core/models';
 
-export type StreamSortOrder = 'addon' | 'size_desc' | 'size_asc';
+export type StreamSortOrder = SourcePickerSortOrder;
+export type SourcePickerPreferenceField = 'resolution' | 'sortOrder' | 'cachedOnly';
+
+export const SOURCE_PICKER_RESOLUTIONS: readonly SourcePickerResolution[] = [
+  'all',
+  '2160p',
+  '1080p',
+  '720p',
+  '480p',
+] as const;
+
+export const SOURCE_PICKER_SORT_ORDERS: readonly SourcePickerSortOrder[] = [
+  'addon',
+  'size_desc',
+  'size_asc',
+] as const;
+
+export const SOURCE_PICKER_PREFS_STORAGE_PREFIX = 'bro-watch:source-picker-prefs:';
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const VALID_RESOLUTIONS = new Set<string>(SOURCE_PICKER_RESOLUTIONS);
+const VALID_SORT_ORDERS = new Set<string>(SOURCE_PICKER_SORT_ORDERS);
+
+export function getSourcePickerPrefsStorageKey(userId: number | null | undefined): string | null {
+  if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId <= 0) {
+    return null;
+  }
+  return `${SOURCE_PICKER_PREFS_STORAGE_PREFIX}${userId}`;
+}
+
+export function parseStoredSourcePickerPreferences(
+  raw: string | null | undefined,
+): UpdateSourcePickerPreferencesPayload | null {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (
+    typeof record['resolution'] !== 'string' ||
+    !VALID_RESOLUTIONS.has(record['resolution']) ||
+    typeof record['sortOrder'] !== 'string' ||
+    !VALID_SORT_ORDERS.has(record['sortOrder']) ||
+    typeof record['cachedOnly'] !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    resolution: record['resolution'] as SourcePickerResolution,
+    sortOrder: record['sortOrder'] as SourcePickerSortOrder,
+    cachedOnly: record['cachedOnly'],
+  };
+}
+
+function resolveDefaultStorage(): StorageLike | null {
+  try {
+    return typeof globalThis.localStorage !== 'undefined' ? globalThis.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readLocalSourcePickerPreferences(
+  userId: number | null | undefined,
+  storage?: StorageLike | null,
+): UpdateSourcePickerPreferencesPayload | null {
+  const key = getSourcePickerPrefsStorageKey(userId);
+  if (!key) return null;
+  const targetStorage = storage === undefined ? resolveDefaultStorage() : storage;
+  if (!targetStorage) return null;
+  try {
+    return parseStoredSourcePickerPreferences(targetStorage.getItem(key));
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalSourcePickerPreferences(
+  userId: number | null | undefined,
+  prefs: UpdateSourcePickerPreferencesPayload,
+  storage?: StorageLike | null,
+): void {
+  const key = getSourcePickerPrefsStorageKey(userId);
+  if (!key) return;
+  const targetStorage = storage === undefined ? resolveDefaultStorage() : storage;
+  if (!targetStorage) return;
+  const payload: UpdateSourcePickerPreferencesPayload = {
+    resolution: VALID_RESOLUTIONS.has(prefs.resolution) ? prefs.resolution : 'all',
+    sortOrder: VALID_SORT_ORDERS.has(prefs.sortOrder) ? prefs.sortOrder : 'addon',
+    cachedOnly: Boolean(prefs.cachedOnly),
+  };
+  try {
+    targetStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+export function resolveSourcePickerPreferencesMerge(options: {
+  local: UpdateSourcePickerPreferencesPayload | null;
+  remote: SourcePickerPreferencesDTO | null;
+  cachedOnlyDefault: boolean;
+  userEditedFields: ReadonlySet<SourcePickerPreferenceField>;
+  current: UpdateSourcePickerPreferencesPayload;
+}): UpdateSourcePickerPreferencesPayload {
+  let base: UpdateSourcePickerPreferencesPayload;
+
+  if (
+    options.remote &&
+    VALID_RESOLUTIONS.has(options.remote.resolution) &&
+    VALID_SORT_ORDERS.has(options.remote.sortOrder) &&
+    typeof options.remote.cachedOnly === 'boolean'
+  ) {
+    base = {
+      resolution: options.remote.resolution,
+      sortOrder: options.remote.sortOrder,
+      cachedOnly: options.remote.cachedOnly,
+    };
+  } else if (options.local) {
+    base = { ...options.local };
+  } else {
+    base = {
+      resolution: 'all',
+      sortOrder: 'addon',
+      cachedOnly: options.cachedOnlyDefault,
+    };
+  }
+
+  return {
+    resolution: options.userEditedFields.has('resolution')
+      ? options.current.resolution
+      : base.resolution,
+    sortOrder: options.userEditedFields.has('sortOrder')
+      ? options.current.sortOrder
+      : base.sortOrder,
+    cachedOnly: options.userEditedFields.has('cachedOnly')
+      ? options.current.cachedOnly
+      : base.cachedOnly,
+  };
+}
 
 export const SOURCE_PICKER_BATCH_SIZE = 25;
 

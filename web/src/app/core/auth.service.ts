@@ -8,6 +8,7 @@ export class AuthService {
   private bootstrapPromise: Promise<void> | null = null;
 
   readonly user = signal<AuthUser | null>(null);
+  readonly emailEnabled = signal<boolean>(false);
   readonly needsSetup = signal<boolean>(false);
   readonly initialized = signal<boolean>(false);
   readonly loading = signal<boolean>(false);
@@ -31,21 +32,26 @@ export class AuthService {
 
         if (status.needsSetup) {
           this.user.set(null);
+          this.emailEnabled.set(false);
           return;
         }
 
         try {
           const me = await this.api.get<AuthUserResponse>('/api/auth/me');
           this.user.set(me.user);
+          this.emailEnabled.set(me.emailEnabled ?? false);
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             this.user.set(null);
+            this.emailEnabled.set(false);
           } else {
             this.user.set(null);
+            this.emailEnabled.set(false);
           }
         }
       } catch {
         this.user.set(null);
+        this.emailEnabled.set(false);
       } finally {
         this.initialized.set(true);
         this.loading.set(false);
@@ -65,6 +71,7 @@ export class AuthService {
         password,
       });
       this.user.set(res.user);
+      this.emailEnabled.set(res.emailEnabled ?? false);
       this.needsSetup.set(false);
       this.initialized.set(true);
       return res.user;
@@ -81,6 +88,7 @@ export class AuthService {
         password,
       });
       this.user.set(res.user);
+      this.emailEnabled.set(res.emailEnabled ?? false);
       this.needsSetup.set(false);
       this.initialized.set(true);
       return res.user;
@@ -97,11 +105,17 @@ export class AuthService {
       // Clear local session state even if cookie was already expired or server unreachable
     } finally {
       this.user.set(null);
+      this.emailEnabled.set(false);
       this.loading.set(false);
     }
   }
 
+  setEmailEnabled(enabled: boolean): void {
+    this.emailEnabled.set(enabled);
+  }
+
   clearSession(): void {
     this.user.set(null);
+    this.emailEnabled.set(false);
   }
 }

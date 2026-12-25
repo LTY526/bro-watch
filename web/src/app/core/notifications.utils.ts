@@ -88,8 +88,9 @@ export function buildCreateRequestNotifyTargets(
   enabled: boolean,
   selectedEmails: readonly string[],
   savedTargets: readonly NotificationTargetDTO[],
+  emailEnabled = true,
 ): RequestNotificationTargetDTO[] | undefined {
-  if (!enabled || selectedEmails.length === 0) {
+  if (!emailEnabled || !enabled || selectedEmails.length === 0) {
     return undefined;
   }
 
@@ -111,6 +112,24 @@ export function buildCreateRequestNotifyTargets(
   }
 
   return result.length > 0 ? result : undefined;
+}
+
+export function isRequestSubmitBlockedByEmail(options: {
+  emailEnabled: boolean;
+  loadingTargets: boolean;
+  notifyByEmail: boolean;
+  notifyTargets: readonly RequestNotificationTargetDTO[] | undefined;
+}): boolean {
+  if (!options.emailEnabled) {
+    return false;
+  }
+  if (options.loadingTargets) {
+    return true;
+  }
+  return (
+    options.notifyByEmail &&
+    (!options.notifyTargets || options.notifyTargets.length === 0)
+  );
 }
 
 export function formatUnreadBadgeCount(count: number): string {

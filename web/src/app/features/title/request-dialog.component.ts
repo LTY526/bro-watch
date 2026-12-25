@@ -43,6 +43,7 @@ import {
   MAX_NOTIFICATION_TARGETS_PER_CHANNEL,
   buildCreateRequestNotifyTargets,
   computeInitialNotifySelection,
+  isRequestSubmitBlockedByEmail,
   isTargetEmailSelected,
   toggleSelectedTargetEmail,
   validateEmailTargetInput,
@@ -83,7 +84,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
         (click)="close()"
       >
         <div
-          class="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
+          class="flex max-h-[min(92dvh,calc(100dvh-env(safe-area-inset-top,0px)-1rem))] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:max-h-[88vh] sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           [attr.aria-label]="'Request ' + meta().title"
@@ -207,142 +208,144 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
               ></textarea>
             </div>
 
-            <div class="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5">
-              <div class="flex items-center justify-between gap-3">
-                <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
-                  <ng-icon name="lucideMail" size="15" class="shrink-0 accent-text" />
-                  <span>Notify me by email when ready</span>
-                </label>
-                <hlm-switch
-                  [checked]="notifyByEmail()"
-                  [disabled]="submitting()"
-                  (checkedChange)="onNotifyToggle($event)"
-                />
-              </div>
+            @if (emailEnabled()) {
+              <div class="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5">
+                <div class="flex items-center justify-between gap-3">
+                  <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground">
+                    <ng-icon name="lucideMail" size="15" class="shrink-0 accent-text" />
+                    <span>Notify me by email when ready</span>
+                  </label>
+                  <hlm-switch
+                    [checked]="notifyByEmail()"
+                    [disabled]="submitting()"
+                    (checkedChange)="onNotifyToggle($event)"
+                  />
+                </div>
 
-              @if (notifyByEmail()) {
-                @if (loadingTargets()) {
-                  <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <ng-icon name="lucideRefreshCw" size="13" class="animate-spin" />
-                    Loading saved emails…
-                  </div>
-                } @else {
-                  @if (targetsError()) {
-                    <p class="text-xs text-destructive">{{ targetsError() }}</p>
-                  }
-
-                  @if (savedTargets().length > 0) {
-                    <div class="space-y-1.5">
-                      <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-                        <span>Select email addresses ({{ selectedTargetEmails().length }} selected)</span>
-                        <span class="font-mono">
-                          {{ savedTargets().length }} / {{ maxTargetsPerChannel() }} saved
-                        </span>
-                      </div>
-
-                      <div class="flex flex-wrap gap-1.5">
-                        @for (target of savedTargets(); track target.id) {
-                          @let selected = isTargetSelected(target.target);
-                          <button
-                            type="button"
-                            class="inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            [class]="
-                              selected
-                                ? 'border-ring accent-tint-bg accent-text font-semibold'
-                                : 'border-border bg-card text-foreground hover:bg-muted/60'
-                            "
-                            [attr.aria-pressed]="selected"
-                            [disabled]="submitting()"
-                            (click)="toggleTargetSelection(target.target)"
-                          >
-                            @if (selected) {
-                              <ng-icon name="lucideCheck" size="12" class="shrink-0" />
-                            }
-                            <span class="truncate">{{ target.target }}</span>
-                            @if (target.label) {
-                              <span class="truncate text-[10px] opacity-75">({{ target.label }})</span>
-                            }
-                          </button>
-                        }
-                      </div>
+                @if (notifyByEmail()) {
+                  @if (loadingTargets()) {
+                    <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <ng-icon name="lucideRefreshCw" size="13" class="animate-spin" />
+                      Loading saved emails…
                     </div>
                   } @else {
-                    <p class="text-xs text-muted-foreground">
-                      No saved email addresses yet. Add one below to receive an email when this request finishes.
-                    </p>
-                  }
+                    @if (targetsError()) {
+                      <p class="text-xs text-destructive">{{ targetsError() }}</p>
+                    }
 
-                  @if (!atTargetLimit()) {
-                    @if (inlineAddOpen() || savedTargets().length === 0) {
-                      <div class="space-y-1.5 pt-0.5">
-                        <div class="flex items-center gap-1.5">
-                          <input
-                            hlmInput
-                            type="email"
-                            autocomplete="email"
-                            placeholder="Add email address..."
-                            class="h-8 flex-1 text-xs"
-                            [disabled]="addingInlineTarget() || submitting()"
-                            [value]="inlineEmailInput()"
-                            (input)="inlineEmailInput.set($any($event.target).value); inlineAddError.set(null)"
-                            (keydown.enter)="$event.preventDefault(); saveInlineEmailTarget()"
-                          />
-                          <button
-                            hlmBtn
-                            type="button"
-                            size="sm"
-                            class="h-8 shrink-0 px-2.5 text-xs"
-                            [disabled]="addingInlineTarget() || submitting() || inlineEmailInput().trim().length === 0"
-                            (click)="saveInlineEmailTarget()"
-                          >
-                            {{ addingInlineTarget() ? 'Saving…' : 'Save' }}
-                          </button>
-                          @if (savedTargets().length > 0) {
+                    @if (savedTargets().length > 0) {
+                      <div class="space-y-1.5">
+                        <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+                          <span>Select email addresses ({{ selectedTargetEmails().length }} selected)</span>
+                          <span class="font-mono">
+                            {{ savedTargets().length }} / {{ maxTargetsPerChannel() }} saved
+                          </span>
+                        </div>
+
+                        <div class="flex flex-wrap gap-1.5">
+                          @for (target of savedTargets(); track target.id) {
+                            @let selected = isTargetSelected(target.target);
                             <button
-                              hlmBtn
                               type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label="Cancel add email"
-                              [disabled]="addingInlineTarget()"
-                              (click)="cancelInlineAdd()"
+                              class="inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              [class]="
+                                selected
+                                  ? 'border-ring accent-tint-bg accent-text font-semibold'
+                                  : 'border-border bg-card text-foreground hover:bg-muted/60'
+                              "
+                              [attr.aria-pressed]="selected"
+                              [disabled]="submitting()"
+                              (click)="toggleTargetSelection(target.target)"
                             >
-                              <ng-icon name="lucideX" size="13" />
+                              @if (selected) {
+                                <ng-icon name="lucideCheck" size="12" class="shrink-0" />
+                              }
+                              <span class="truncate">{{ target.target }}</span>
+                              @if (target.label) {
+                                <span class="truncate text-[10px] opacity-75">({{ target.label }})</span>
+                              }
                             </button>
                           }
                         </div>
-                        @if (inlineAddError()) {
-                          <p class="text-[11px] text-destructive">{{ inlineAddError() }}</p>
-                        }
                       </div>
                     } @else {
-                      <button
-                        type="button"
-                        class="inline-flex items-center gap-1 text-xs font-medium accent-text hover:underline"
-                        [disabled]="submitting()"
-                        (click)="openInlineAdd()"
-                      >
-                        <ng-icon name="lucidePlus" size="13" />
-                        Add email
-                      </button>
+                      <p class="text-xs text-muted-foreground">
+                        No saved email addresses yet. Add one below to receive an email when this request finishes.
+                      </p>
                     }
-                  } @else {
-                    <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>Saved email limit reached.</span>
-                      <span hlmBadge variant="outline" class="font-mono text-[10px]">
-                        {{ savedTargets().length }} / {{ maxTargetsPerChannel() }}
-                      </span>
-                    </div>
-                  }
 
-                  @if (notifyNeedsSelection()) {
-                    <p class="text-[11px] text-amber-600 dark:text-amber-400">
-                      Select at least one saved email above, or turn off email notifications.
-                    </p>
+                    @if (!atTargetLimit()) {
+                      @if (inlineAddOpen() || savedTargets().length === 0) {
+                        <div class="space-y-1.5 pt-0.5">
+                          <div class="flex items-center gap-1.5">
+                            <input
+                              hlmInput
+                              type="email"
+                              autocomplete="email"
+                              placeholder="Add email address..."
+                              class="h-8 flex-1 text-xs"
+                              [disabled]="addingInlineTarget() || submitting()"
+                              [value]="inlineEmailInput()"
+                              (input)="inlineEmailInput.set($any($event.target).value); inlineAddError.set(null)"
+                              (keydown.enter)="$event.preventDefault(); saveInlineEmailTarget()"
+                            />
+                            <button
+                              hlmBtn
+                              type="button"
+                              size="sm"
+                              class="h-8 shrink-0 px-2.5 text-xs"
+                              [disabled]="addingInlineTarget() || submitting() || inlineEmailInput().trim().length === 0"
+                              (click)="saveInlineEmailTarget()"
+                            >
+                              {{ addingInlineTarget() ? 'Saving…' : 'Save' }}
+                            </button>
+                            @if (savedTargets().length > 0) {
+                              <button
+                                hlmBtn
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                aria-label="Cancel add email"
+                                [disabled]="addingInlineTarget()"
+                                (click)="cancelInlineAdd()"
+                              >
+                                <ng-icon name="lucideX" size="13" />
+                              </button>
+                            }
+                          </div>
+                          @if (inlineAddError()) {
+                            <p class="text-[11px] text-destructive">{{ inlineAddError() }}</p>
+                          }
+                        </div>
+                      } @else {
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-1 text-xs font-medium accent-text hover:underline"
+                          [disabled]="submitting()"
+                          (click)="openInlineAdd()"
+                        >
+                          <ng-icon name="lucidePlus" size="13" />
+                          Add email
+                        </button>
+                      }
+                    } @else {
+                      <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+                        <span>Saved email limit reached.</span>
+                        <span hlmBadge variant="outline" class="font-mono text-[10px]">
+                          {{ savedTargets().length }} / {{ maxTargetsPerChannel() }}
+                        </span>
+                      </div>
+                    }
+
+                    @if (notifyNeedsSelection()) {
+                      <p class="text-[11px] text-amber-600 dark:text-amber-400">
+                        Select at least one saved email above, or turn off email notifications.
+                      </p>
+                    }
                   }
                 }
-              }
-            </div>
+              </div>
+            }
 
             @if (insufficientCreditsError(); as creditErr) {
               <div hlmAlert variant="destructive">
@@ -413,6 +416,7 @@ export class RequestDialogComponent {
 
   protected readonly creditSummary = this.store.creditSummary;
   protected readonly creditsEnabled = this.store.creditsEnabled;
+  protected readonly emailEnabled = this.store.emailEnabled;
 
   protected readonly blockedByCredits = computed(() =>
     isRequestBlockedByCredits(this.creditSummary()),
@@ -427,11 +431,13 @@ export class RequestDialogComponent {
       this.notifyByEmail(),
       this.selectedTargetEmails(),
       this.savedTargets(),
+      this.emailEnabled(),
     ),
   );
 
   protected readonly notifyNeedsSelection = computed(
     () =>
+      this.emailEnabled() &&
       this.notifyByEmail() &&
       !this.loadingTargets() &&
       this.selectedNotifyTargetsPayload() === undefined,
@@ -446,9 +452,13 @@ export class RequestDialogComponent {
     () =>
       this.submitting() ||
       this.addingInlineTarget() ||
-      this.loadingTargets() ||
       this.blockedByCredits() ||
-      this.notifyNeedsSelection() ||
+      isRequestSubmitBlockedByEmail({
+        emailEnabled: this.emailEnabled(),
+        loadingTargets: this.loadingTargets(),
+        notifyByEmail: this.notifyByEmail(),
+        notifyTargets: this.selectedNotifyTargetsPayload(),
+      }) ||
       (this.meta().mediaType === 'series' && this.selectedEpisodes().length === 0),
   );
 
@@ -471,10 +481,29 @@ export class RequestDialogComponent {
         this.inlineEmailInput.set('');
         this.inlineAddError.set(null);
         void this.store.refreshCredits();
-        void this.loadNotificationTargets();
-      } else {
-        this.targetsLoadSeq += 1;
       }
+    });
+
+    effect(() => {
+      const isOpen = this.open();
+      const enabled = this.emailEnabled();
+      if (!isOpen) {
+        this.targetsLoadSeq += 1;
+        this.loadingTargets.set(false);
+        return;
+      }
+      if (!enabled) {
+        this.targetsLoadSeq += 1;
+        this.loadingTargets.set(false);
+        this.targetsError.set(null);
+        this.notifyByEmail.set(false);
+        this.selectedTargetEmails.set([]);
+        this.inlineAddOpen.set(false);
+        this.inlineEmailInput.set('');
+        this.inlineAddError.set(null);
+        return;
+      }
+      void this.loadNotificationTargets();
     });
 
     effect(() => {
@@ -485,6 +514,7 @@ export class RequestDialogComponent {
   }
 
   protected onNotifyToggle(checked: boolean): void {
+    if (!this.emailEnabled()) return;
     this.notifyByEmail.set(checked);
     this.inlineAddError.set(null);
     if (checked && this.selectedTargetEmails().length === 0) {
@@ -515,7 +545,7 @@ export class RequestDialogComponent {
   }
 
   protected async saveInlineEmailTarget(): Promise<void> {
-    if (this.addingInlineTarget() || this.atTargetLimit()) return;
+    if (!this.emailEnabled() || this.addingInlineTarget() || this.atTargetLimit()) return;
 
     const validation = validateEmailTargetInput(
       this.inlineEmailInput(),
@@ -563,6 +593,14 @@ export class RequestDialogComponent {
         { channel: 'email' },
       );
       if (seq !== this.targetsLoadSeq) return;
+      if (typeof res.emailEnabled === 'boolean') {
+        this.store.applyEmailConfigEnabled(res.emailEnabled);
+        if (!res.emailEnabled) {
+          this.notifyByEmail.set(false);
+          this.selectedTargetEmails.set([]);
+          return;
+        }
+      }
       this.savedTargets.set(res.targets);
       if (typeof res.maxPerChannel === 'number' && res.maxPerChannel > 0) {
         this.maxTargetsPerChannel.set(res.maxPerChannel);

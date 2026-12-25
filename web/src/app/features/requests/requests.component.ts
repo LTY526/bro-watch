@@ -19,6 +19,7 @@ import {
   lucideClock,
   lucideDownload,
   lucideExternalLink,
+  lucideEyeOff,
   lucideInbox,
   lucideRefreshCw,
   lucideRotateCcw,
@@ -55,15 +56,18 @@ import {
   type MovieInlineDetails,
   type RequestFilterTab,
   type RequestTimelineEvent,
+  type RequestVisibilityMode,
   buildEpisodeTimestamp,
   buildRequestTimeline,
+  buildRequestsListParams,
+  canHideRequest,
   formatEpisodeCode,
   formatMediaTypeLabel,
   formatRequestSummaryCounts,
   formatStatusLabel,
   getMovieInlineDetails,
   getRequestTabCount,
-  getRequestTabStatusQuery,
+  shouldReturnToActiveAfterHiddenLoad,
   shouldShowExpandToggle,
 } from './requests.utils';
 
@@ -98,6 +102,7 @@ import {
       lucideChevronUp,
       lucideClock,
       lucideExternalLink,
+      lucideEyeOff,
       lucideX,
     }),
   ],
@@ -143,22 +148,43 @@ import {
         </div>
       </div>
 
-      <!-- Status Filter Tabs -->
-      <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
-        @for (tab of filterTabs; track tab.key) {
+      <!-- Status Filter Tabs (bypassed in Hidden view) -->
+      @if (visibilityMode() === 'active') {
+        <div class="flex gap-1.5 overflow-x-auto no-scrollbar">
+          @for (tab of filterTabs; track tab.key) {
+            <button
+              hlmBtn
+              type="button"
+              size="sm"
+              class="shrink-0 rounded-full"
+              [variant]="activeTab() === tab.key ? 'default' : 'outline'"
+              (click)="selectTab(tab.key)"
+            >
+              {{ tab.label }}
+              <span class="ml-1 font-mono text-[10px] opacity-75">({{ tabCount(tab.key) }})</span>
+            </button>
+          }
+        </div>
+      } @else {
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/30 px-4 py-2.5">
+          <div class="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <ng-icon name="lucideEyeOff" size="14" class="shrink-0" />
+            <span>
+              Viewing hidden requests (<strong class="font-mono text-foreground">{{ hiddenCount() }}</strong>)
+            </span>
+          </div>
           <button
             hlmBtn
             type="button"
+            variant="outline"
             size="sm"
-            class="shrink-0 rounded-full"
-            [variant]="activeTab() === tab.key ? 'default' : 'outline'"
-            (click)="selectTab(tab.key)"
+            [disabled]="loading()"
+            (click)="toggleVisibilityMode()"
           >
-            {{ tab.label }}
-            <span class="ml-1 font-mono text-[10px] opacity-75">({{ tabCount(tab.key) }})</span>
+            Back to Active
           </button>
-        }
-      </div>
+        </div>
+      }
 
       @if (loadError()) {
         <div hlmAlert variant="destructive">
@@ -271,6 +297,16 @@ import {
                       @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
                     </span>
 
+                    @if (req.hidden) {
+                      <span
+                        hlmBadge
+                        variant="outline"
+                        class="font-mono text-[10px] text-muted-foreground"
+                      >
+                        HIDDEN
+                      </span>
+                    }
+
                     @if (auth.isAdmin() && req.hasOverlap) {
                       <span
                         hlmBadge
@@ -381,7 +417,7 @@ import {
                       (click)="toggleExpanded(req.id)"
                     >
                       <ng-icon [name]="isOpen ? 'lucideChevronUp' : 'lucideChevronDown'" size="14" />
-                      {{ isOpen ? 'Hide' : 'Episodes (' + req.items.length + ')' }}
+                      {{ isOpen ? 'Hide Episodes' : 'Episodes (' + req.items.length + ')' }}
                     </button>
                   }
 
@@ -462,6 +498,32 @@ import {
                       (click)="cancelRequest(req)"
                     >
                       Cancel
+                    </button>
+                  }
+
+                  @if (req.hidden) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="restoreRequest(req)"
+                    >
+                      <ng-icon name="lucideRotateCcw" size="13" />
+                      Restore
+                    </button>
+                  } @else if (canHide(req)) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      [disabled]="busyRequestId() === req.id"
+                      (click)="hideRequest(req)"
+                    >
+                      <ng-icon name="lucideEyeOff" size="13" />
+                      Hide
                     </button>
                   }
                 </div>
@@ -549,18 +611,28 @@ import {
           } @else {
             <div class="rounded-2xl border border-dashed border-border bg-muted/20 px-6 py-12 text-center">
               <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-muted text-muted-foreground">
-                <ng-icon name="lucideInbox" size="20" />
+                <ng-icon [name]="visibilityMode() === 'hidden' ? 'lucideEyeOff' : 'lucideInbox'" size="20" />
               </div>
-              <h2 class="mt-3 text-sm font-semibold text-foreground">No requests in this view</h2>
+              <h2 class="mt-3 text-sm font-semibold text-foreground">
+                {{ visibilityMode() === 'hidden' ? 'No hidden requests' : 'No requests in this view' }}
+              </h2>
               <p class="mt-1 text-xs text-muted-foreground">
-                @if (auth.isAdmin()) {
+                @if (visibilityMode() === 'hidden') {
+                  Finished requests you hide will appear here so you can restore them anytime.
+                } @else if (auth.isAdmin()) {
                   User media requests will appear here automatically via live updates.
                 } @else {
                   Search the catalog to request movies or TV episodes for your library.
                 }
               </p>
               <div class="mt-4">
-                <a hlmBtn routerLink="/search" size="sm">Browse Catalog</a>
+                @if (visibilityMode() === 'hidden') {
+                  <button hlmBtn type="button" variant="outline" size="sm" (click)="toggleVisibilityMode()">
+                    Back to Active
+                  </button>
+                } @else {
+                  <a hlmBtn routerLink="/search" size="sm">Browse Catalog</a>
+                }
               </div>
             </div>
           }
@@ -575,6 +647,41 @@ import {
         [disabled]="loading()"
         (pageChange)="onPageChange($event)"
       />
+
+      <!-- Bottom Hidden (N) / Back to Active Toggle (D04, D10) -->
+      @if (visibilityMode() === 'hidden' || hiddenCount() > 0) {
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card/60 px-4 py-3">
+          <div class="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <ng-icon
+              [name]="visibilityMode() === 'hidden' ? 'lucideInbox' : 'lucideEyeOff'"
+              size="14"
+              class="shrink-0"
+            />
+            @if (visibilityMode() === 'hidden') {
+              <span class="truncate">Showing hidden requests ({{ hiddenCount() }})</span>
+            } @else {
+              <span class="truncate">
+                {{ hiddenCount() }} hidden request{{ hiddenCount() === 1 ? '' : 's' }} archived from your active list
+              </span>
+            }
+          </div>
+          <button
+            hlmBtn
+            type="button"
+            variant="outline"
+            size="sm"
+            class="shrink-0"
+            [disabled]="loading()"
+            (click)="toggleVisibilityMode()"
+          >
+            @if (visibilityMode() === 'hidden') {
+              Back to Active
+            } @else {
+              Hidden ({{ hiddenCount() }})
+            }
+          </button>
+        </div>
+      }
     </div>
 
     <!-- Admin: Mark Fulfilled Externally Modal -->
@@ -801,6 +908,8 @@ export class RequestsComponent implements OnInit, OnDestroy {
     'Requested quality unavailable',
   ];
 
+  protected readonly visibilityMode = signal<RequestVisibilityMode>('active');
+  protected readonly hiddenCount = this.store.hiddenRequestCount;
   protected readonly activeTab = signal<RequestFilterTab>('all');
   protected readonly page = signal<number>(1);
   protected readonly total = signal<number>(0);
@@ -838,6 +947,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
   private loadSeq = 0;
   private focusSeq = 0;
   private initialized = false;
+  private destroyed = false;
   private querySub: Subscription | null = null;
   private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private liveReloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -881,6 +991,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.loadSeq += 1;
     this.focusSeq += 1;
     this.querySub?.unsubscribe();
@@ -900,11 +1011,20 @@ export class RequestsComponent implements OnInit, OnDestroy {
   }
 
   protected selectTab(tab: RequestFilterTab): void {
-    if (this.activeTab() === tab) return;
+    if (this.visibilityMode() === 'active' && this.activeTab() === tab) return;
     this.clearFocusedRequest();
+    this.visibilityMode.set('active');
     this.activeTab.set(tab);
     this.page.set(1);
     void this.loadPage(1);
+  }
+
+  protected toggleVisibilityMode(): void {
+    this.clearFocusedRequest();
+    const next: RequestVisibilityMode = this.visibilityMode() === 'hidden' ? 'active' : 'hidden';
+    this.visibilityMode.set(next);
+    this.page.set(1);
+    void this.loadPage(1, { scrollTop: true });
   }
 
   protected onPageChange(nextPage: number): void {
@@ -934,6 +1054,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
     this.focusedRequestId.set(requestId);
     this.focusedRequestMissing.set(null);
     this.focusedExternalRequest.set(null);
+    this.visibilityMode.set('active');
     this.activeTab.set('all');
     this.page.set(1);
 
@@ -1007,20 +1128,19 @@ export class RequestsComponent implements OnInit, OnDestroy {
     const seq = ++this.loadSeq;
     const silent = options?.silent ?? false;
     const allowClamp = options?.allowClamp ?? true;
-    const statusQuery = getRequestTabStatusQuery(this.activeTab());
+    const currentVisibility = this.visibilityMode();
 
     if (!silent) {
       this.loading.set(true);
     }
 
     try {
-      const params: Record<string, string | number> = {
+      const params = buildRequestsListParams({
+        visibility: currentVisibility,
+        activeTab: this.activeTab(),
         page: targetPage,
         pageSize: this.pageSize,
-      };
-      if (statusQuery) {
-        params['status'] = statusQuery;
-      }
+      });
 
       const res = await this.api.get<RequestsListResponse>('/api/requests', params);
       if (seq !== this.loadSeq) return;
@@ -1028,6 +1148,22 @@ export class RequestsComponent implements OnInit, OnDestroy {
       if (res.statusCounts) {
         this.statusCounts.set(res.statusCounts);
         this.store.setPendingRequestCount(res.statusCounts.pending);
+      }
+      if (typeof res.hiddenCount === 'number' && Number.isFinite(res.hiddenCount)) {
+        this.store.setHiddenRequestCount(res.hiddenCount);
+      }
+
+      if (
+        shouldReturnToActiveAfterHiddenLoad(
+          currentVisibility,
+          res.hiddenCount ?? this.hiddenCount(),
+          res.requests.length,
+        )
+      ) {
+        this.visibilityMode.set('active');
+        this.page.set(1);
+        await this.loadPage(1, { silent, allowClamp: false });
+        return;
       }
 
       const pagination = res.pagination ?? {
@@ -1094,8 +1230,13 @@ export class RequestsComponent implements OnInit, OnDestroy {
     return buildEpisodeTimestamp(item);
   }
 
+  protected canHide(req: RequestDTO): boolean {
+    return canHideRequest(req);
+  }
+
   protected hasActionButtons(req: RequestDTO): boolean {
     if (this.canExpand(req)) return true;
+    if (Boolean(req.hidden) || this.canHide(req)) return true;
     if (this.auth.isAdmin()) {
       return (
         req.counts.pending > 0 ||
@@ -1283,6 +1424,84 @@ export class RequestsComponent implements OnInit, OnDestroy {
         void this.loadPage(this.page(), { silent: true });
         void this.store.refreshRequests();
       }
+    } finally {
+      this.busyRequestId.set(null);
+    }
+  }
+
+  protected async hideRequest(req: RequestDTO): Promise<void> {
+    if (this.busyRequestId() !== null || !this.canHide(req)) return;
+    this.busyRequestId.set(req.id);
+    try {
+      await this.store.hideRequest(req.id);
+      if (this.focusedExternalRequest()?.id === req.id) {
+        this.focusedExternalRequest.set({ ...req, hidden: true });
+      } else {
+        this.requests.update((list) => list.filter((item) => item.id !== req.id));
+      }
+      this.toast.show(`Hid "${req.title}"`, 'default', {
+        durationMs: 6000,
+        action: {
+          label: 'Undo',
+          onAction: () => {
+            void this.undoHideRequest(req);
+          },
+        },
+      });
+      void this.loadPage(this.page(), { silent: true });
+    } catch (err) {
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to hide request.');
+      if (err instanceof ApiError && err.status === 409) {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } finally {
+      this.busyRequestId.set(null);
+    }
+  }
+
+  protected async undoHideRequest(req: RequestDTO): Promise<void> {
+    try {
+      const res = await this.store.unhideRequest(req.id);
+      if (this.focusedExternalRequest()?.id === req.id) {
+        this.focusedExternalRequest.set({ ...req, hidden: false });
+      } else if (this.visibilityMode() === 'hidden') {
+        this.requests.update((list) => list.filter((item) => item.id !== req.id));
+      }
+      this.toast.success(`Restored "${req.title}"`);
+      if (this.destroyed) return;
+      if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
+        this.visibilityMode.set('active');
+        this.page.set(1);
+        void this.loadPage(1, { silent: true });
+      } else {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } catch (err) {
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to restore request.');
+    }
+  }
+
+  protected async restoreRequest(req: RequestDTO): Promise<void> {
+    if (this.busyRequestId() !== null) return;
+    this.busyRequestId.set(req.id);
+    try {
+      const res = await this.store.unhideRequest(req.id);
+      if (this.focusedExternalRequest()?.id === req.id) {
+        this.focusedExternalRequest.set({ ...req, hidden: false });
+      } else if (this.visibilityMode() === 'hidden') {
+        this.requests.update((list) => list.filter((item) => item.id !== req.id));
+      }
+      this.toast.success(`Restored "${req.title}"`);
+      if (this.destroyed) return;
+      if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
+        this.visibilityMode.set('active');
+        this.page.set(1);
+        void this.loadPage(1, { silent: true });
+      } else {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } catch (err) {
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to restore request.');
     } finally {
       this.busyRequestId.set(null);
     }

@@ -2981,6 +2981,7 @@ export class SettingsComponent implements OnInit {
       const payload = buildNotificationsSettingsUpdatePayload(draft);
       const res = await this.api.put<SettingsResponse>('/api/settings', payload);
       this.hydrateFromPublicSettings(res.settings);
+      this.downloadsStore.applyEmailConfigEnabled(res.settings.emailEnabled ?? false);
       this.toast.success('Notification and email settings saved');
     } catch (err) {
       const msg =
