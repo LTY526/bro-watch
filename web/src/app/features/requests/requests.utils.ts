@@ -9,6 +9,8 @@ import type {
   RequestStatusCounts,
 } from '../../core/models';
 
+export type RequestVisibilityMode = 'active' | 'hidden';
+
 export type RequestFilterTab =
   | 'all'
   | 'pending'
@@ -235,6 +237,38 @@ export function getRequestTabCount(
     case 'declined':
       return counts.declined;
   }
+}
+
+export function canHideRequest(req: Pick<RequestDTO, 'counts'>): boolean {
+  return req.counts.pending === 0 && req.counts.downloading === 0;
+}
+
+export function buildRequestsListParams(options: {
+  visibility: RequestVisibilityMode;
+  activeTab: RequestFilterTab;
+  page: number;
+  pageSize: number;
+}): Record<string, string | number> {
+  const params: Record<string, string | number> = {
+    page: options.page,
+    pageSize: options.pageSize,
+    visibility: options.visibility,
+  };
+  if (options.visibility === 'active') {
+    const statusQuery = getRequestTabStatusQuery(options.activeTab);
+    if (statusQuery) {
+      params['status'] = statusQuery;
+    }
+  }
+  return params;
+}
+
+export function shouldReturnToActiveAfterHiddenLoad(
+  visibility: RequestVisibilityMode,
+  hiddenCount: number,
+  loadedCount: number,
+): boolean {
+  return visibility === 'hidden' && hiddenCount === 0 && loadedCount === 0;
 }
 
 export function formatMediaTypeLabel(mediaType: CatalogMediaType): 'MOVIE' | 'SERIES' {

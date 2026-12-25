@@ -44,22 +44,36 @@ import { ToastService } from '../core/toast.service';
               [class]="variantIconClass(item.variant)"
             />
             <div class="min-w-0 flex-1">
-              <div class="text-sm font-medium leading-snug">{{ item.message }}</div>
+              <div class="text-sm font-medium leading-snug break-words">{{ item.message }}</div>
               @if (item.detail) {
                 <div class="mt-0.5 text-xs text-muted-foreground break-words">{{ item.detail }}</div>
               }
             </div>
-            <button
-              hlmBtn
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              class="shrink-0 text-muted-foreground"
-              aria-label="Dismiss notification"
-              (click)="toast.dismiss(item.id)"
-            >
-              <ng-icon name="lucideX" size="14" />
-            </button>
+            <div class="flex shrink-0 items-center gap-1">
+              @if (item.action; as action) {
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  class="shrink-0 font-semibold"
+                  (click)="toast.triggerAction(item.id)"
+                >
+                  {{ action.label }}
+                </button>
+              }
+              <button
+                hlmBtn
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                class="shrink-0 text-muted-foreground"
+                aria-label="Dismiss notification"
+                (click)="toast.dismiss(item.id)"
+              >
+                <ng-icon name="lucideX" size="14" />
+              </button>
+            </div>
           </div>
         }
       </div>

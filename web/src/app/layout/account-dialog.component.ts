@@ -12,6 +12,7 @@ import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
   lucideCoins,
+  lucideInfo,
   lucideLogOut,
   lucideMail,
   lucideMoon,
@@ -65,6 +66,7 @@ type AccountDialogTab = 'emails' | 'credits';
     provideIcons({
       lucideAlertCircle,
       lucideCoins,
+      lucideInfo,
       lucideLogOut,
       lucideMail,
       lucideMoon,
@@ -87,7 +89,7 @@ type AccountDialogTab = 'emails' | 'credits';
         (click)="close()"
       >
         <div
-          class="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
+          class="flex max-h-[min(92dvh,calc(100dvh-env(safe-area-inset-top,0px)-1rem))] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:max-h-[88vh] sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
           aria-label="Account"
@@ -206,6 +208,18 @@ type AccountDialogTab = 'emails' | 'credits';
                   </div>
                 </div>
 
+                @if (!emailEnabled()) {
+                  <div
+                    hlmAlert
+                    class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                  >
+                    <ng-icon name="lucideInfo" size="15" class="shrink-0" />
+                    <p hlmAlertDescription class="text-xs leading-relaxed">
+                      Email notifications are currently disabled by your administrator. Existing saved addresses remain visible and can be deleted, while adding or editing preferences is disabled.
+                    </p>
+                  </div>
+                }
+
                 @if (loadError()) {
                   <div hlmAlert variant="destructive">
                     <ng-icon name="lucideAlertCircle" size="15" />
@@ -221,7 +235,11 @@ type AccountDialogTab = 'emails' | 'credits';
                   <div class="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-7 text-center">
                     <div class="text-sm font-medium text-foreground">No saved email addresses</div>
                     <p class="mt-1 text-xs text-muted-foreground">
-                      Add up to {{ maxPerChannel() }} email addresses below to receive request outcome notifications.
+                      @if (emailEnabled()) {
+                        Add up to {{ maxPerChannel() }} email addresses below to receive request outcome notifications.
+                      } @else {
+                        Outbound email notifications are currently disabled by your administrator.
+                      }
                     </p>
                   </div>
                 } @else {
@@ -259,20 +277,28 @@ type AccountDialogTab = 'emails' | 'credits';
                           </div>
 
                           <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-0.5">
-                            <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <label
+                              class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground"
+                              [class.cursor-pointer]="emailEnabled()"
+                              [class.opacity-60]="!emailEnabled()"
+                            >
                               <hlm-switch
                                 [checked]="item.isDefault"
-                                [disabled]="busyTargetId() === item.id"
+                                [disabled]="!emailEnabled() || busyTargetId() === item.id"
                                 (checkedChange)="toggleDefault(item, $event)"
                               />
                               <span>Default</span>
                             </label>
 
                             @if (auth.isAdmin()) {
-                              <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                              <label
+                                class="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground"
+                                [class.cursor-pointer]="emailEnabled()"
+                                [class.opacity-60]="!emailEnabled()"
+                              >
                                 <hlm-switch
                                   [checked]="item.receiveAdminAlerts"
-                                  [disabled]="busyTargetId() === item.id"
+                                  [disabled]="!emailEnabled() || busyTargetId() === item.id"
                                   (checkedChange)="toggleAdminAlerts(item, $event)"
                                 />
                                 <span class="inline-flex items-center gap-1">
@@ -304,17 +330,24 @@ type AccountDialogTab = 'emails' | 'credits';
                   </div>
                 }
 
-                <div class="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5">
+                <div
+                  class="space-y-3 rounded-xl border border-border bg-muted/25 p-3.5"
+                  [class.opacity-65]="!emailEnabled()"
+                >
                   <div class="flex items-center justify-between gap-2">
                     <div class="text-xs font-semibold text-foreground">Add email address</div>
-                    @if (atLimit()) {
+                    @if (!emailEnabled()) {
+                      <span hlmBadge variant="outline" class="font-mono text-[10px] text-muted-foreground">
+                        DISABLED
+                      </span>
+                    } @else if (atLimit()) {
                       <span class="font-mono text-[11px] text-destructive">
                         {{ targets().length }} / {{ maxPerChannel() }} limit reached
                       </span>
                     }
                   </div>
 
-                  @if (atLimit()) {
+                  @if (atLimit() && emailEnabled()) {
                     <p class="text-xs text-muted-foreground">
                       You have reached the maximum of {{ maxPerChannel() }} saved email targets. Delete an existing address to add a new one.
                     </p>
@@ -330,7 +363,7 @@ type AccountDialogTab = 'emails' | 'credits';
                           type="email"
                           autocomplete="email"
                           placeholder="you@example.com"
-                          [disabled]="adding()"
+                          [disabled]="!emailEnabled() || adding()"
                           [value]="emailInput()"
                           (input)="emailInput.set($any($event.target).value); formError.set(null)"
                           (keydown.enter)="addTarget()"
@@ -347,7 +380,7 @@ type AccountDialogTab = 'emails' | 'credits';
                           type="text"
                           maxlength="100"
                           placeholder="e.g. Personal, Work"
-                          [disabled]="adding()"
+                          [disabled]="!emailEnabled() || adding()"
                           [value]="labelInput()"
                           (input)="labelInput.set($any($event.target).value)"
                           (keydown.enter)="addTarget()"
@@ -357,20 +390,26 @@ type AccountDialogTab = 'emails' | 'credits';
 
                     <div class="flex flex-wrap items-center justify-between gap-3">
                       <div class="flex flex-wrap items-center gap-4">
-                        <label class="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                        <label
+                          class="inline-flex items-center gap-2 text-xs text-muted-foreground"
+                          [class.cursor-pointer]="emailEnabled()"
+                        >
                           <hlm-switch
                             [checked]="newIsDefault()"
-                            [disabled]="adding()"
+                            [disabled]="!emailEnabled() || adding()"
                             (checkedChange)="newIsDefault.set($event)"
                           />
                           <span>Default for requests</span>
                         </label>
 
                         @if (auth.isAdmin()) {
-                          <label class="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                          <label
+                            class="inline-flex items-center gap-2 text-xs text-muted-foreground"
+                            [class.cursor-pointer]="emailEnabled()"
+                          >
                             <hlm-switch
                               [checked]="newReceiveAdminAlerts()"
-                              [disabled]="adding()"
+                              [disabled]="!emailEnabled() || adding()"
                               (checkedChange)="newReceiveAdminAlerts.set($event)"
                             />
                             <span>Receive admin alerts</span>
@@ -382,7 +421,7 @@ type AccountDialogTab = 'emails' | 'credits';
                         hlmBtn
                         type="button"
                         size="sm"
-                        [disabled]="adding() || atLimit() || emailInput().trim().length === 0"
+                        [disabled]="!emailEnabled() || adding() || atLimit() || emailInput().trim().length === 0"
                         (click)="addTarget()"
                       >
                         <ng-icon name="lucidePlus" size="14" />
@@ -436,6 +475,7 @@ export class AccountDialogComponent {
   readonly closed = output<void>();
   readonly logoutRequested = output<void>();
 
+  protected readonly emailEnabled = this.downloadsStore.emailEnabled;
   protected readonly activeTab = signal<AccountDialogTab>('emails');
   protected readonly targets = signal<NotificationTargetDTO[]>([]);
   protected readonly maxPerChannel = signal<number>(MAX_NOTIFICATION_TARGETS_PER_CHANNEL);
@@ -501,6 +541,9 @@ export class AccountDialogComponent {
         { channel: 'email' },
       );
       if (seq !== this.loadSeq) return;
+      if (typeof res.emailEnabled === 'boolean') {
+        this.downloadsStore.applyEmailConfigEnabled(res.emailEnabled);
+      }
       this.targets.set(res.targets);
       if (typeof res.maxPerChannel === 'number' && res.maxPerChannel > 0) {
         this.maxPerChannel.set(res.maxPerChannel);
@@ -518,7 +561,7 @@ export class AccountDialogComponent {
   }
 
   protected async addTarget(): Promise<void> {
-    if (this.adding() || this.atLimit()) return;
+    if (!this.emailEnabled() || this.adding() || this.atLimit()) return;
 
     const validation = validateEmailTargetInput(
       this.emailInput(),
@@ -561,11 +604,12 @@ export class AccountDialogComponent {
   }
 
   protected async toggleDefault(item: NotificationTargetDTO, checked: boolean): Promise<void> {
+    if (!this.emailEnabled()) return;
     await this.patchTarget(item, { isDefault: checked });
   }
 
   protected async toggleAdminAlerts(item: NotificationTargetDTO, checked: boolean): Promise<void> {
-    if (!this.auth.isAdmin()) return;
+    if (!this.emailEnabled() || !this.auth.isAdmin()) return;
     await this.patchTarget(item, { receiveAdminAlerts: checked });
   }
 

@@ -86,6 +86,7 @@ export interface AuthStatusResponse {
 
 export interface AuthUserResponse {
   user: AuthUser;
+  emailEnabled?: boolean;
 }
 
 export interface OkResponse {
@@ -293,11 +294,17 @@ export type ThemeMode = 'dark' | 'light';
 
 export type ToastVariant = 'default' | 'success' | 'warning' | 'error';
 
+export interface ToastAction {
+  label: string;
+  onAction: () => void;
+}
+
 export interface ToastMessage {
   id: number;
   message: string;
   detail?: string;
   variant: ToastVariant;
+  action?: ToastAction;
 }
 
 export interface QueueSummaryItem {
@@ -509,6 +516,27 @@ export interface BatchMatchEpisodeResult {
   matchedStream: ParsedStreamDTO | null;
   alternatives: ParsedStreamDTO[];
   error?: string;
+}
+
+export type SourcePickerResolution = 'all' | '2160p' | '1080p' | '720p' | '480p';
+export type SourcePickerSortOrder = 'addon' | 'size_desc' | 'size_asc';
+
+export interface SourcePickerPreferencesDTO {
+  resolution: SourcePickerResolution;
+  sortOrder: SourcePickerSortOrder;
+  cachedOnly: boolean;
+  isDefault: boolean;
+  updatedAt: number | null;
+}
+
+export interface SourcePickerPreferencesResponse {
+  preferences: SourcePickerPreferencesDTO;
+}
+
+export interface UpdateSourcePickerPreferencesPayload {
+  resolution: SourcePickerResolution;
+  sortOrder: SourcePickerSortOrder;
+  cachedOnly: boolean;
 }
 
 export interface BatchMatchResponse {
@@ -774,6 +802,7 @@ export interface NotificationTargetDTO {
 export interface NotificationTargetsListResponse {
   targets: NotificationTargetDTO[];
   maxPerChannel: number;
+  emailEnabled?: boolean;
 }
 
 export interface NotificationTargetResponse {
@@ -849,6 +878,7 @@ export interface RequestDTO {
   notifyTargets?: Array<{ channel: string; target: string }>;
   createdAt: number;
   updatedAt: number;
+  hidden?: boolean;
   hasOverlap?: boolean;
   overlappingRequests?: RequestOverlapInfo[];
 }
@@ -857,6 +887,13 @@ export interface RequestsListResponse {
   requests: RequestDTO[];
   pagination?: PaginationMeta;
   statusCounts?: RequestStatusCounts;
+  hiddenCount?: number;
+}
+
+export interface RequestVisibilityResponse {
+  requestId: number;
+  hidden: boolean;
+  hiddenCount: number;
 }
 
 export interface RequestResponse {

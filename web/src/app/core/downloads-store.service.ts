@@ -1,8 +1,10 @@
 import { Injectable, InjectionToken, computed, inject, signal } from '@angular/core';
 import { ApiError, ApiService, createIdempotencyKey } from './api.service';
+import { AuthService } from './auth.service';
 import { extractCreditSummary } from './credits.utils';
 import type {
   AuthUser,
+  AuthUserResponse,
   CreditSummaryDTO,
   DeclineRequestPayload,
   DownloadDTO,
@@ -20,6 +22,7 @@ import type {
   ReopenRequestPayload,
   RequestDTO,
   RequestResponse,
+  RequestVisibilityResponse,
   RequestsListResponse,
   RetryDownloadPayload,
 } from './models';
@@ -78,6 +81,17 @@ interface CreditsConfigUpdatedEventPayload {
   enabled?: boolean;
 }
 
+interface EmailConfigUpdatedEventPayload {
+  enabled?: boolean;
+}
+
+interface RequestVisibilityUpdatedEventPayload {
+  userId?: number;
+  requestId?: number;
+  hidden?: boolean;
+  hiddenCount?: number;
+}
+
 interface NotificationCreatedEventPayload {
   userId?: number;
   notification?: NotificationDTO;
@@ -116,6 +130,7 @@ export function formatEpisodeTag(season: number, episode: number): string {
 @Injectable({ providedIn: 'root' })
 export class DownloadsStoreService {
   private readonly api = inject(ApiService);
+  private readonly auth = inject(AuthService, { optional: true });
   private readonly queueState = inject(QueueStateService);
   private readonly createEventSource = inject(EVENT_SOURCE_FACTORY);
 
@@ -131,9 +146,11 @@ export class DownloadsStoreService {
   readonly downloads = signal<DownloadDTO[]>([]);
   readonly requests = signal<RequestDTO[]>([]);
   readonly creditSummary = signal<CreditSummaryDTO | null>(null);
+  readonly emailEnabled = signal<boolean>(false);
   readonly notifications = signal<NotificationDTO[]>([]);
   readonly unreadNotificationCount = signal<number>(0);
   readonly pendingRequestCount = signal<number>(0);
+  readonly hiddenRequestCount = signal<number>(0);
   readonly requestsRevision = signal<number>(0);
   readonly downloadsHistoryRevision = signal<number>(0);
   readonly creditsRevision = signal<number>(0);
@@ -173,6 +190,9 @@ export class DownloadsStoreService {
 
     this.disconnect(false);
     this.activeUser = user;
+    if (this.auth) {
+      this.emailEnabled.set(this.auth.emailEnabled());
+    }
     this.needsReconnectSnapshot = false;
     this.openEventStream(user);
     void this.refreshAll();
@@ -202,12 +222,14 @@ export class DownloadsStoreService {
       this.downloads.set([]);
       this.requests.set([]);
       this.creditSummary.set(null);
+      this.emailEnabled.set(false);
       this.loadingCredits.set(false);
       this.notifications.set([]);
       this.unreadNotificationCount.set(0);
       this.loadingNotifications.set(false);
       this.notificationsError.set(null);
       this.pendingRequestCount.set(0);
+      this.hiddenRequestCount.set(0);
       this.queueState.reset();
     }
   }
@@ -222,6 +244,7 @@ export class DownloadsStoreService {
         this.refreshRequests(),
         this.refreshCredits(),
         this.refreshNotifications(),
+        this.refreshEmailConfig(),
       ]);
     } else {
       this.downloads.set([]);
@@ -230,8 +253,33 @@ export class DownloadsStoreService {
         this.refreshRequests(),
         this.refreshCredits(),
         this.refreshNotifications(),
+        this.refreshEmailConfig(),
       ]);
     }
+  }
+
+  async refreshEmailConfig(): Promise<boolean> {
+    const user = this.activeUser;
+    if (!user) {
+      return this.emailEnabled();
+    }
+
+    const gen = this.connectionGeneration;
+    try {
+      const res = await this.api.get<AuthUserResponse>('/api/auth/me');
+      if (gen !== this.connectionGeneration) return this.emailEnabled();
+      if (typeof res.emailEnabled === 'boolean') {
+        this.applyEmailConfigEnabled(res.emailEnabled);
+      }
+      return this.emailEnabled();
+    } catch {
+      return this.emailEnabled();
+    }
+  }
+
+  applyEmailConfigEnabled(enabled: boolean): void {
+    this.emailEnabled.set(enabled);
+    this.auth?.setEmailEnabled(enabled);
   }
 
   async refreshNotifications(pageSize = MAX_INBOX_NOTIFICATIONS): Promise<NotificationDTO[]> {
@@ -389,6 +437,9 @@ export class DownloadsStoreService {
           res.requests.filter((item) => item.status === 'pending').length,
         );
       }
+      if (typeof res.hiddenCount === 'number' && Number.isFinite(res.hiddenCount)) {
+        this.hiddenRequestCount.set(Math.max(0, Math.floor(res.hiddenCount)));
+      }
       return res.requests;
     } catch {
       return this.requests();
@@ -464,11 +515,36 @@ export class DownloadsStoreService {
     return res.request;
   }
 
+  async hideRequest(id: number): Promise<RequestVisibilityResponse> {
+    const res = await this.api.post<RequestVisibilityResponse>(`/api/requests/${id}/hide`);
+    this.removeRequestFromActiveCache(id);
+    this.setHiddenRequestCount(res.hiddenCount);
+    this.requestsRevision.update((v) => v + 1);
+    return res;
+  }
+
+  async unhideRequest(id: number): Promise<RequestVisibilityResponse> {
+    const res = await this.api.delete<RequestVisibilityResponse>(`/api/requests/${id}/hide`);
+    this.setHiddenRequestCount(res.hiddenCount);
+    this.requestsRevision.update((v) => v + 1);
+    void this.refreshRequests();
+    return res;
+  }
+
   setPendingRequestCount(count: number): void {
     this.pendingRequestCount.set(Math.max(0, Math.floor(Number.isFinite(count) ? count : 0)));
   }
 
+  setHiddenRequestCount(count: number): void {
+    this.hiddenRequestCount.set(Math.max(0, Math.floor(Number.isFinite(count) ? count : 0)));
+  }
+
   upsertRequest(updated: RequestDTO): void {
+    if (updated.hidden) {
+      this.removeRequestFromActiveCache(updated.id);
+      return;
+    }
+
     const prev = this.requests().find((item) => item.id === updated.id);
     const wasPending = prev?.status === 'pending';
     const isPending = updated.status === 'pending';
@@ -484,6 +560,15 @@ export class DownloadsStoreService {
     if (!wasPending && isPending) {
       this.pendingRequestCount.update((c) => c + 1);
     } else if (wasPending && !isPending) {
+      this.pendingRequestCount.update((c) => Math.max(0, c - 1));
+    }
+  }
+
+  private removeRequestFromActiveCache(requestId: number): void {
+    const prev = this.requests().find((item) => item.id === requestId);
+    if (!prev) return;
+    this.requests.update((list) => list.filter((item) => item.id !== requestId));
+    if (prev.status === 'pending') {
       this.pendingRequestCount.update((c) => Math.max(0, c - 1));
     }
   }
@@ -606,6 +691,16 @@ export class DownloadsStoreService {
       this.handleCreditsConfigUpdated(event);
     });
 
+    es.addEventListener('email.config_updated', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleEmailConfigUpdated(event);
+    });
+
+    es.addEventListener('request.visibility_updated', (event) => {
+      if (gen !== this.connectionGeneration) return;
+      this.handleRequestVisibilityUpdated(event, user);
+    });
+
     es.addEventListener('notification.created', (event) => {
       if (gen !== this.connectionGeneration) return;
       this.handleNotificationCreated(event, user);
@@ -691,6 +786,36 @@ export class DownloadsStoreService {
     }
     if (!payload || typeof payload.enabled !== 'boolean') return;
     this.applyCreditsConfigEnabled(payload.enabled);
+  }
+
+  private handleEmailConfigUpdated(event: MessageEvent): void {
+    let payload: EmailConfigUpdatedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as EmailConfigUpdatedEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload.enabled !== 'boolean') return;
+    this.applyEmailConfigEnabled(payload.enabled);
+  }
+
+  private handleRequestVisibilityUpdated(event: MessageEvent, user: AuthUser): void {
+    let payload: RequestVisibilityUpdatedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as RequestVisibilityUpdatedEventPayload;
+    } catch {
+      return;
+    }
+    if (!payload) return;
+    if (typeof payload.userId === 'number' && payload.userId !== user.id) return;
+
+    if (typeof payload.hiddenCount === 'number' && Number.isFinite(payload.hiddenCount)) {
+      this.setHiddenRequestCount(payload.hiddenCount);
+    }
+    if (payload.hidden === true && typeof payload.requestId === 'number') {
+      this.removeRequestFromActiveCache(payload.requestId);
+    }
+    this.scheduleRequestsRefresh();
   }
 
   private handleDownloadProgress(event: MessageEvent): void {

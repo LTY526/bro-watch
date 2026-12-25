@@ -132,4 +132,43 @@ describe('AuthService', () => {
     expect(auth.isAuthenticated()).toBe(true);
     expect(auth.isAdmin()).toBe(false);
   });
+
+  it('hydrates and resets emailEnabled across bootstrap, setup, login, and logout', async () => {
+    const auth = createAuthService({
+      get: async (path) => {
+        if (path === '/api/auth/status') return { needsSetup: false };
+        if (path === '/api/auth/me') {
+          return { user: { id: 1, username: 'alex', role: 'admin' }, emailEnabled: false };
+        }
+        throw new Error(`Unexpected GET ${path}`);
+      },
+      post: async (path) => {
+        if (path === '/api/auth/setup') {
+          return { user: { id: 1, username: 'alex', role: 'admin' }, emailEnabled: true };
+        }
+        if (path === '/api/auth/login') {
+          return { user: { id: 2, username: 'maya', role: 'user' }, emailEnabled: false };
+        }
+        if (path === '/api/auth/logout') {
+          return { ok: true };
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    await auth.bootstrap();
+    expect(auth.emailEnabled()).toBe(false);
+
+    await auth.setup('alex', 'password123');
+    expect(auth.emailEnabled()).toBe(true);
+
+    await auth.login('maya', 'password123');
+    expect(auth.emailEnabled()).toBe(false);
+
+    auth.setEmailEnabled(true);
+    expect(auth.emailEnabled()).toBe(true);
+
+    await auth.logout();
+    expect(auth.emailEnabled()).toBe(false);
+  });
 });

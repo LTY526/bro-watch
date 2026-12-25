@@ -2,17 +2,25 @@ import { describe, expect, it } from 'bun:test';
 import type { BatchMatchEpisodeResult, ParsedStreamDTO } from '../../core/models';
 import {
   SOURCE_PICKER_BATCH_SIZE,
+  SOURCE_PICKER_RESOLUTIONS,
+  type SourcePickerPreferenceField,
+  type StorageLike,
   applyAlternativeSelection,
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
   formatStreamAudioSummary,
   formatStreamMetadataSummary,
+  getSourcePickerPrefsStorageKey,
   groupSelectionsBySeason,
   nextStreamBatchLimit,
+  parseStoredSourcePickerPreferences,
+  readLocalSourcePickerPreferences,
   requiresUncachedConfirmation,
+  resolveSourcePickerPreferencesMerge,
   shouldShowAlternativeSelector,
   sliceVisibleStreams,
+  writeLocalSourcePickerPreferences,
 } from './source-picker.utils';
 
 function makeStream(overrides: Partial<ParsedStreamDTO> = {}): ParsedStreamDTO {
@@ -328,5 +336,146 @@ describe('source-picker.utils', () => {
       sort: 'addon',
     });
     expect(byLang.map((s) => s.id)).toEqual(['fr-1']);
+  });
+
+  it('includes 480p in SOURCE_PICKER_RESOLUTIONS and filters 480p/SD streams cleanly', () => {
+    expect(SOURCE_PICKER_RESOLUTIONS).toEqual(['all', '2160p', '1080p', '720p', '480p']);
+
+    const sdStream = makeStream({ id: 'sd-1', resolution: 'SD', filename: 'Show.S01E01.SD.mkv' });
+    const res480Stream = makeStream({ id: 'sd-2', resolution: '480p', filename: 'Show.S01E01.480p.mkv' });
+    const hdStream = makeStream({ id: 'hd-1', resolution: '1080p', filename: 'Show.S01E01.1080p.mkv' });
+
+    const matched = filterAndSortStreams([sdStream, res480Stream, hdStream], {
+      resolution: '480p',
+      cachedOnly: false,
+      query: '',
+      sort: 'addon',
+    });
+    expect(matched.map((s) => s.id)).toEqual(['sd-1', 'sd-2']);
+  });
+
+  it('scopes Source Picker localStorage preferences by userId and validates stored JSON safely', () => {
+    const backing = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (key) => backing.get(key) ?? null,
+      setItem: (key, value) => {
+        backing.set(key, value);
+      },
+    };
+
+    expect(getSourcePickerPrefsStorageKey(null)).toBeNull();
+    expect(getSourcePickerPrefsStorageKey(0)).toBeNull();
+    expect(getSourcePickerPrefsStorageKey(7)).toBe('bro-watch:source-picker-prefs:7');
+
+    writeLocalSourcePickerPreferences(
+      7,
+      { resolution: '480p', sortOrder: 'size_desc', cachedOnly: false },
+      storage,
+    );
+    writeLocalSourcePickerPreferences(
+      8,
+      { resolution: '2160p', sortOrder: 'size_asc', cachedOnly: true },
+      storage,
+    );
+
+    expect(readLocalSourcePickerPreferences(7, storage)).toEqual({
+      resolution: '480p',
+      sortOrder: 'size_desc',
+      cachedOnly: false,
+    });
+    expect(readLocalSourcePickerPreferences(8, storage)).toEqual({
+      resolution: '2160p',
+      sortOrder: 'size_asc',
+      cachedOnly: true,
+    });
+    expect(readLocalSourcePickerPreferences(99, storage)).toBeNull();
+
+    // Corrupt or invalid values fail cleanly to null
+    expect(parseStoredSourcePickerPreferences('not-json')).toBeNull();
+    expect(
+      parseStoredSourcePickerPreferences(
+        JSON.stringify({ resolution: '360p', sortOrder: 'addon', cachedOnly: true }),
+      ),
+    ).toBeNull();
+    expect(
+      parseStoredSourcePickerPreferences(
+        JSON.stringify({ resolution: '1080p', sortOrder: 'invalid', cachedOnly: true }),
+      ),
+    ).toBeNull();
+  });
+
+  it('merges remote/local/default preferences without cachedOnlyDefault or in-flight GETs clobbering saved or clicked state', () => {
+    // 1. Remote saved preferences win over cachedOnlyDefault (no clobber)
+    expect(
+      resolveSourcePickerPreferencesMerge({
+        local: null,
+        remote: {
+          resolution: '1080p',
+          sortOrder: 'size_desc',
+          cachedOnly: false,
+          isDefault: false,
+          updatedAt: 1_700_000_000_000,
+        },
+        cachedOnlyDefault: true,
+        userEditedFields: new Set(),
+        current: { resolution: 'all', sortOrder: 'addon', cachedOnly: true },
+      }),
+    ).toEqual({
+      resolution: '1080p',
+      sortOrder: 'size_desc',
+      cachedOnly: false,
+    });
+
+    // 2. When remote GET fails, local saved preferences win over cachedOnlyDefault
+    expect(
+      resolveSourcePickerPreferencesMerge({
+        local: { resolution: '480p', sortOrder: 'size_asc', cachedOnly: false },
+        remote: null,
+        cachedOnlyDefault: true,
+        userEditedFields: new Set(),
+        current: { resolution: '480p', sortOrder: 'size_asc', cachedOnly: false },
+      }),
+    ).toEqual({
+      resolution: '480p',
+      sortOrder: 'size_asc',
+      cachedOnly: false,
+    });
+
+    // 3. When both remote and local are absent, falls back to cachedOnlyDefault
+    expect(
+      resolveSourcePickerPreferencesMerge({
+        local: null,
+        remote: null,
+        cachedOnlyDefault: false,
+        userEditedFields: new Set(),
+        current: { resolution: 'all', sortOrder: 'addon', cachedOnly: true },
+      }),
+    ).toEqual({
+      resolution: 'all',
+      sortOrder: 'addon',
+      cachedOnly: false,
+    });
+
+    // 4. Fresh user clicks during an in-flight GET are never overwritten by the stale GET response
+    const edited = new Set<SourcePickerPreferenceField>(['resolution', 'cachedOnly']);
+    expect(
+      resolveSourcePickerPreferencesMerge({
+        local: { resolution: '720p', sortOrder: 'addon', cachedOnly: true },
+        remote: {
+          resolution: '1080p',
+          sortOrder: 'size_desc',
+          cachedOnly: true,
+          isDefault: false,
+          updatedAt: 1_700_000_000_000,
+        },
+        cachedOnlyDefault: true,
+        userEditedFields: edited,
+        current: { resolution: '480p', sortOrder: 'addon', cachedOnly: false },
+      }),
+    ).toEqual({
+      resolution: '480p',
+      sortOrder: 'size_desc',
+      cachedOnly: false,
+    });
   });
 });

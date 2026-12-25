@@ -3,6 +3,8 @@ import type { RequestDTO, RequestItemDTO } from '../../core/models';
 import {
   buildEpisodeTimestamp,
   buildRequestTimeline,
+  buildRequestsListParams,
+  canHideRequest,
   formatBytes,
   formatDedupeRequestSummary,
   formatEpisodeCode,
@@ -16,6 +18,7 @@ import {
   getRequestTabCount,
   getRequestTabStatusQuery,
   matchesRequestTab,
+  shouldReturnToActiveAfterHiddenLoad,
   shouldShowExpandToggle,
   type TimestampFormatOptions,
 } from './requests.utils';
@@ -455,5 +458,103 @@ describe('requests.utils', () => {
     expect(getRequestTabCount(counts, 'completed')).toBe(10);
     expect(getRequestTabCount(counts, 'declined')).toBe(3);
     expect(getRequestTabCount(null, 'pending')).toBe(0);
+  });
+
+  it('enforces D01 hide eligibility strictly on counts.pending === 0 && counts.downloading === 0', () => {
+    expect(
+      canHideRequest(
+        makeRequest({
+          status: 'pending',
+          counts: { total: 1, available: 0, downloading: 0, pending: 1, failed: 0, declined: 0, cancelled: 0 },
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      canHideRequest(
+        makeRequest({
+          status: 'downloading',
+          counts: { total: 1, available: 0, downloading: 1, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+        }),
+      ),
+    ).toBe(false);
+
+    // Partial series with pending item cannot be hidden (D01)
+    expect(
+      canHideRequest(
+        makeRequest({
+          mediaType: 'series',
+          status: 'partial',
+          counts: { total: 3, available: 1, downloading: 0, pending: 1, failed: 0, declined: 1, cancelled: 0 },
+        }),
+      ),
+    ).toBe(false);
+
+    // Partial series with downloading item cannot be hidden (D01)
+    expect(
+      canHideRequest(
+        makeRequest({
+          mediaType: 'series',
+          status: 'partial',
+          counts: { total: 3, available: 1, downloading: 1, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+        }),
+      ),
+    ).toBe(false);
+
+    // Finished partial (available + declined, zero pending/downloading) IS hideable
+    expect(
+      canHideRequest(
+        makeRequest({
+          mediaType: 'series',
+          status: 'partial',
+          counts: { total: 2, available: 1, downloading: 0, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+        }),
+      ),
+    ).toBe(true);
+
+    // Terminal states: available, declined, failed, cancelled are all hideable
+    for (const status of ['available', 'declined', 'failed', 'cancelled'] as const) {
+      expect(
+        canHideRequest(
+          makeRequest({
+            status,
+            counts: { total: 1, available: status === 'available' ? 1 : 0, downloading: 0, pending: 0, failed: status === 'failed' ? 1 : 0, declined: status === 'declined' ? 1 : 0, cancelled: status === 'cancelled' ? 1 : 0 },
+          }),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('builds requests query params bypassing status tabs in hidden mode and detects return-to-active condition', () => {
+    expect(
+      buildRequestsListParams({
+        visibility: 'active',
+        activeTab: 'pending',
+        page: 2,
+        pageSize: 20,
+      }),
+    ).toEqual({
+      page: 2,
+      pageSize: 20,
+      visibility: 'active',
+      status: 'pending',
+    });
+
+    expect(
+      buildRequestsListParams({
+        visibility: 'hidden',
+        activeTab: 'pending',
+        page: 1,
+        pageSize: 20,
+      }),
+    ).toEqual({
+      page: 1,
+      pageSize: 20,
+      visibility: 'hidden',
+    });
+
+    expect(shouldReturnToActiveAfterHiddenLoad('hidden', 0, 0)).toBe(true);
+    expect(shouldReturnToActiveAfterHiddenLoad('hidden', 1, 0)).toBe(false);
+    expect(shouldReturnToActiveAfterHiddenLoad('active', 0, 0)).toBe(false);
   });
 });

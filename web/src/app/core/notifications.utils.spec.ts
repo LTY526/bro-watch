@@ -6,6 +6,7 @@ import {
   computeInitialNotifySelection,
   formatRelativeNotificationTime,
   formatUnreadBadgeCount,
+  isRequestSubmitBlockedByEmail,
   isTargetEmailSelected,
   mergeFocusedRequestIntoList,
   parseFocusedRequestIdParam,
@@ -155,6 +156,45 @@ describe('notifications.utils', () => {
       { channel: 'email', target: 'alex@example.com' },
       { channel: 'email', target: 'work@example.com' },
     ]);
+
+    // Strips notifyTargets completely when outbound email is disabled globally
+    expect(
+      buildCreateRequestNotifyTargets(true, ['alex@example.com'], saved, false),
+    ).toBeUndefined();
+
+    // Submit blocking helper respects emailEnabled=false regardless of target loading or toggle state
+    expect(
+      isRequestSubmitBlockedByEmail({
+        emailEnabled: false,
+        loadingTargets: true,
+        notifyByEmail: true,
+        notifyTargets: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      isRequestSubmitBlockedByEmail({
+        emailEnabled: true,
+        loadingTargets: true,
+        notifyByEmail: false,
+        notifyTargets: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      isRequestSubmitBlockedByEmail({
+        emailEnabled: true,
+        loadingTargets: false,
+        notifyByEmail: true,
+        notifyTargets: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      isRequestSubmitBlockedByEmail({
+        emailEnabled: true,
+        loadingTargets: false,
+        notifyByEmail: true,
+        notifyTargets: [{ channel: 'email', target: 'alex@example.com' }],
+      }),
+    ).toBe(false);
   });
 
   it('formats unread badge counts and relative notification timestamps cleanly', () => {
