@@ -54,10 +54,12 @@ const USER_SCOPED_EVENTS: readonly AppEventName[] = [
   'credits.updated',
   'notification.created',
   'notification.read',
+  'request.visibility_updated',
 ];
 
 const BROADCAST_EVENTS: readonly AppEventName[] = [
   'credits.config_updated',
+  'email.config_updated',
 ];
 
 const textEncoder = new TextEncoder();

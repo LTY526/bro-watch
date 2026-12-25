@@ -14,6 +14,7 @@ import {
 import { isSeasonFolderName } from './naming-detector';
 import {
   buildRequestResolvedEventInTx,
+  emitAutoUnhideEvents,
   recomputeRequestSummary,
   snapshotRequestRollupInTx,
   type RequestResolvedEvent,
@@ -487,7 +488,10 @@ export class DownloadManager {
     return events;
   }
 
-  private emitRequestRollups(rollups: readonly LinkedRequestRollup[]): void {
+  private emitRequestRollups(
+    rollups: readonly LinkedRequestRollup[],
+    options?: { emitAutoUnhide?: boolean },
+  ): void {
     for (const rollup of rollups) {
       this.eventBus.emit('request.updated', {
         requestId: rollup.requestId,
@@ -495,6 +499,9 @@ export class DownloadManager {
         status: rollup.status,
         counts: rollup.counts,
       });
+    }
+    if (options?.emitAutoUnhide !== false) {
+      emitAutoUnhideEvents(this.db, this.eventBus, rollups);
     }
   }
 
@@ -846,6 +853,11 @@ export class DownloadManager {
 
   async enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadDTO> {
     const prepared = this.createDownloadRecordInTx(input);
+    emitAutoUnhideEvents(
+      this.db,
+      this.eventBus,
+      prepared.linkedRequestUpdates.map((u) => u.rollup),
+    );
     const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
       url: prepared.sourceUrl,
       headers: prepared.headers,
@@ -857,6 +869,11 @@ export class DownloadManager {
   async enqueueBatch(inputs: EnqueueDownloadInput[]): Promise<DownloadDTO[]> {
     const preparedList = withImmediateTx(this.db, () =>
       inputs.map((input) => this.createDownloadRecordInTx(input)),
+    );
+    emitAutoUnhideEvents(
+      this.db,
+      this.eventBus,
+      preparedList.flatMap((p) => p.linkedRequestUpdates.map((u) => u.rollup)),
     );
 
     const results: DownloadDTO[] = [];
@@ -1372,11 +1389,13 @@ export class DownloadManager {
       return this.recomputeRequestIdsInTx(affectedRequestIds, now);
     });
 
+    emitAutoUnhideEvents(this.db, this.eventBus, retryLinkedRollups);
+
     const dispatched = await this.dispatchPreparedDownload(downloadId, {
       url: freshUrl,
       headers: freshHeaders,
     });
-    this.emitRequestRollups(retryLinkedRollups);
+    this.emitRequestRollups(retryLinkedRollups, { emitAutoUnhide: false });
     return dispatched;
   }
 

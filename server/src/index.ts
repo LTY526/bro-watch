@@ -40,6 +40,7 @@ import { createNotificationsRouter } from './routes/notifications';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
+import { createSourcePickerPreferencesRouter } from './routes/source-picker-preferences';
 import { createUsersRouter } from './routes/users';
 import { redactSecrets, sanitizeErrorMessage } from './security/redact';
 import { AioStreamsError, AioStreamsService, type SourceFingerprint } from './services/aiostreams';
@@ -538,6 +539,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     '/api/me/notification-targets',
     createNotificationTargetsRouter({ db, notificationsService }),
   );
+  app.route(
+    '/api/me/source-picker-preferences',
+    createSourcePickerPreferencesRouter({ db }),
+  );
   app.route('/api/notifications', createNotificationsRouter({ db, notificationsService }));
   app.route(
     '/api/settings/test-jellyfin',
@@ -556,6 +561,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
       onCreditsConfigChanged: (enabled) =>
         eventBus.emit('credits.config_updated', { enabled }),
+      onEmailConfigChanged: (enabled) =>
+        eventBus.emit('email.config_updated', { enabled }),
       onDigestSettingsChanged: (changed) =>
         notificationDigestService.recalculatePendingJobs(changed),
     }),

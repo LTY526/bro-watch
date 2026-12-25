@@ -209,6 +209,7 @@ describe('Auth setup, startup seed, and session security', () => {
     expect(meRes.status).toBe(200);
     expect(await meRes.json()).toEqual({
       user: { id: 1, username: 'admin', role: 'admin' },
+      emailEnabled: false,
     });
 
     // Logout removes session from DB and clears cookie
@@ -771,6 +772,7 @@ describe('Server info API, mobile Bearer auth, and sliding sessions', () => {
       expect(webLogin.status).toBe(200);
       expect(await webLogin.json()).toEqual({
         user: { id: 1, username: 'admin', role: 'admin' },
+        emailEnabled: false,
       });
       const cookieHeader = webLogin.headers.get('set-cookie');
       expect(cookieHeader).toContain('HttpOnly');
@@ -945,6 +947,7 @@ describe('Server info API, mobile Bearer auth, and sliding sessions', () => {
     expect(meUpper.status).toBe(200);
     expect(await meUpper.json()).toEqual({
       user: { id: 1, username: 'admin', role: 'admin' },
+      emailEnabled: false,
     });
 
     // Normal user Bearer token enforces RBAC (200 on /api/auth/me, 403 on admin /api/users)
@@ -1204,5 +1207,88 @@ describe('Server info API, mobile Bearer auth, and sliding sessions', () => {
     expect(dbAfterMobileSlide!.expires_at).toBeGreaterThan(
       agedMobileExpiry + SLIDING_RENEWAL_THRESHOLD_MS,
     );
+  });
+
+  test('propagates emailEnabled across setup, login, and /api/auth/me for web and mobile clients', async () => {
+    const { app } = makeRuntime();
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123!' }),
+    });
+    expect(setupRes.status).toBe(201);
+    const setupBody = (await setupRes.json()) as {
+      user: { id: number; username: string; role: string };
+      emailEnabled: boolean;
+    };
+    expect(setupBody.emailEnabled).toBe(false);
+    const adminCookie = `${SESSION_COOKIE_NAME}=${extractCookieToken(setupRes.headers.get('set-cookie'))}`;
+
+    const createAlice = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!', role: 'user' }),
+    });
+    expect(createAlice.status).toBe(201);
+
+    const enableRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableRes.status).toBe(200);
+
+    const adminMe = (await (
+      await app.request('/api/auth/me', { headers: { Cookie: adminCookie } })
+    ).json()) as { emailEnabled: boolean };
+    expect(adminMe.emailEnabled).toBe(true);
+
+    const aliceWebLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!' }),
+    });
+    expect(aliceWebLogin.status).toBe(200);
+    expect(((await aliceWebLogin.json()) as { emailEnabled: boolean }).emailEnabled).toBe(true);
+
+    const aliceMobileLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'alice',
+        password: 'AlicePassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    expect(aliceMobileLogin.status).toBe(200);
+    const mobileBody = (await aliceMobileLogin.json()) as {
+      token: string;
+      emailEnabled: boolean;
+    };
+    expect(mobileBody.emailEnabled).toBe(true);
+
+    const aliceMe = (await (
+      await app.request('/api/auth/me', {
+        headers: { Authorization: `Bearer ${mobileBody.token}` },
+      })
+    ).json()) as { emailEnabled: boolean };
+    expect(aliceMe.emailEnabled).toBe(true);
+
+    const mobileRuntime = makeRuntime();
+    const mobileSetupRes = await mobileRuntime.app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'mobileadmin',
+        password: 'StrongPassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    expect(mobileSetupRes.status).toBe(201);
+    expect(((await mobileSetupRes.json()) as { emailEnabled: boolean }).emailEnabled).toBe(false);
   });
 });

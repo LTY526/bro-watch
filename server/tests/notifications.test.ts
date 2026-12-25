@@ -216,6 +216,16 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
   test('POST /api/requests validates notifyTargets strictly against caller saved targets and stores deduplicated targets atomically', async () => {
     const { runtime, app, aliceCookie, bobCookie, adminCookie } = await setupEnv();
 
+    const enableEmailRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableEmailRes.status).toBe(200);
+
     await app.request('/api/me/notification-targets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
@@ -492,6 +502,16 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
       adminCookie,
       aliceCookie,
     } = await setupEnv({ enabledChannels });
+
+    const enableEmailRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableEmailRes.status).toBe(200);
 
     await app.request('/api/me/notification-targets', {
       method: 'POST',

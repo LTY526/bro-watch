@@ -151,8 +151,10 @@ describe('T03: /api/me/notification-targets CRUD, 5-per-channel cap, and RBAC', 
     const listBody = (await listRes.json()) as {
       targets: NotificationTargetDTO[];
       maxPerChannel: number;
+      emailEnabled: boolean;
     };
     expect(listBody.maxPerChannel).toBe(5);
+    expect(listBody.emailEnabled).toBe(false);
     expect(listBody.targets).toHaveLength(5);
     expect(listBody.targets[0]!.target).toBe('alice2@example.com');
     expect(listBody.targets[0]!.isDefault).toBe(true);
@@ -278,5 +280,55 @@ describe('T03: /api/me/notification-targets CRUD, 5-per-channel cap, and RBAC', 
     expect(((await adminPatchRes.json()) as { target: NotificationTargetDTO }).target.receiveAdminAlerts).toBe(
       false,
     );
+  });
+
+  test('propagates emailEnabled on GET /api/me/notification-targets while keeping CRUD routes valid when disabled', async () => {
+    const { app, adminCookie, aliceCookie } = await setupRuntime();
+
+    const beforeRes = await app.request('/api/me/notification-targets', {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(beforeRes.status).toBe(200);
+    expect(((await beforeRes.json()) as { emailEnabled: boolean }).emailEnabled).toBe(false);
+
+    const addWhileDisabled = await app.request('/api/me/notification-targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        channel: 'email',
+        target: 'preconfigured@example.com',
+        receiveAdminAlerts: true,
+      }),
+    });
+    expect(addWhileDisabled.status).toBe(201);
+
+    const enableRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableRes.status).toBe(200);
+
+    const afterEnable = await app.request('/api/me/notification-targets', {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(afterEnable.status).toBe(200);
+    expect(((await afterEnable.json()) as { emailEnabled: boolean }).emailEnabled).toBe(true);
+
+    const disableRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ emailEnabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+
+    const afterDisable = await app.request('/api/me/notification-targets', {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(afterDisable.status).toBe(200);
+    expect(((await afterDisable.json()) as { emailEnabled: boolean }).emailEnabled).toBe(false);
   });
 });

@@ -6,7 +6,9 @@ import {
   type RequestItemRow,
   type RequestRow,
   type RequestStatus,
+  type UserRole,
 } from '../db';
+import type { DomainEventBus } from '../events/bus';
 
 export type TerminalRequestStatus =
   | 'available'
@@ -55,6 +57,67 @@ export interface RequestRollup {
   fulfillmentMode: FulfillmentMode | null;
   version: number;
   counts: RequestCounts;
+  unhiddenUserIds: number[];
+}
+
+export function canHideRequest(counts: Pick<RequestCounts, 'pending' | 'downloading'>): boolean {
+  return counts.pending === 0 && counts.downloading === 0;
+}
+
+export function countHiddenRequestsForUser(
+  db: Database,
+  userId: number,
+  role?: UserRole,
+): number {
+  const effectiveRole =
+    role ??
+    db.query<{ role: UserRole }, [number]>('SELECT role FROM users WHERE id = ?').get(userId)?.role;
+  if (!effectiveRole) return 0;
+
+  if (effectiveRole === 'admin') {
+    const row = db
+      .query<{ count: number }, [number]>(
+        `SELECT COUNT(*) AS count
+         FROM user_hidden_requests uhr
+         INNER JOIN requests r ON r.id = uhr.request_id
+         WHERE uhr.user_id = ?`,
+      )
+      .get(userId);
+    return Number(row?.count ?? 0);
+  }
+
+  const row = db
+    .query<{ count: number }, [number, number]>(
+      `SELECT COUNT(*) AS count
+       FROM user_hidden_requests uhr
+       INNER JOIN requests r ON r.id = uhr.request_id
+       WHERE uhr.user_id = ? AND r.user_id = ?`,
+    )
+    .get(userId, userId);
+  return Number(row?.count ?? 0);
+}
+
+export function emitAutoUnhideEvents(
+  db: Database,
+  eventBus: DomainEventBus,
+  rollups: readonly Pick<RequestRollup, 'requestId' | 'unhiddenUserIds'>[],
+): void {
+  const emitted = new Set<string>();
+  for (const rollup of rollups) {
+    if (rollup.unhiddenUserIds.length === 0) continue;
+    for (const userId of rollup.unhiddenUserIds) {
+      const key = `${rollup.requestId}:${userId}`;
+      if (emitted.has(key)) continue;
+      emitted.add(key);
+      const hiddenCount = countHiddenRequestsForUser(db, userId);
+      eventBus.emit('request.visibility_updated', {
+        userId,
+        requestId: rollup.requestId,
+        hidden: false,
+        hiddenCount,
+      });
+    }
+  }
 }
 
 export interface RecomputeRequestOptions {
@@ -309,6 +372,19 @@ export function recomputeRequestSummary(
     forceCancelled: options.forceCancelled,
   });
 
+  let unhiddenUserIds: number[] = [];
+  if (!canHideRequest(calculated.counts)) {
+    const hiddenRows = db
+      .query<{ user_id: number }, [number]>(
+        'SELECT user_id FROM user_hidden_requests WHERE request_id = ? ORDER BY user_id ASC',
+      )
+      .all(requestId);
+    if (hiddenRows.length > 0) {
+      db.query('DELETE FROM user_hidden_requests WHERE request_id = ?').run(requestId);
+      unhiddenUserIds = hiddenRows.map((row) => row.user_id);
+    }
+  }
+
   const changed =
     reqRow.status !== calculated.status ||
     reqRow.fulfillment_mode !== calculated.fulfillmentMode;
@@ -321,6 +397,7 @@ export function recomputeRequestSummary(
       fulfillmentMode: reqRow.fulfillment_mode,
       version: reqRow.version,
       counts: calculated.counts,
+      unhiddenUserIds,
     };
   }
 
@@ -340,6 +417,7 @@ export function recomputeRequestSummary(
     fulfillmentMode: calculated.fulfillmentMode,
     version: nextVersion,
     counts: calculated.counts,
+    unhiddenUserIds,
   };
 }
 
@@ -368,6 +446,10 @@ export function reconcileRequestsOnStartup(
         .all(req.id);
 
       const calculated = calculateRequestRollup(items, req.status);
+
+      if (!canHideRequest(calculated.counts)) {
+        db.query('DELETE FROM user_hidden_requests WHERE request_id = ?').run(req.id);
+      }
 
       if (
         req.status !== calculated.status ||

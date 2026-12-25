@@ -1733,6 +1733,16 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     const { runtime, adminCookie, aliceCookie, bobCookie } = await setupRuntime();
     const { app } = runtime;
 
+    const enableEmailRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableEmailRes.status).toBe(200);
+
     await app.request('/api/me/notification-targets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
@@ -1786,5 +1796,614 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     expect(adminView.request.notifyTargets).toEqual([
       { channel: 'email', target: 'alice.alerts@example.com' },
     ]);
+  });
+
+  test('skips validation and persistence of notifyTargets in POST /api/requests when emailEnabled is false', async () => {
+    const { runtime, aliceCookie } = await setupRuntime();
+    const { app, db } = runtime;
+
+    await app.request('/api/me/notification-targets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ channel: 'email', target: 'alice.saved@example.com' }),
+    });
+
+    const staleInvalidRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt1375666',
+        title: 'Inception',
+        notifyTargets: [{ channel: 'email', target: 'unsaved.stale@example.com' }],
+      }),
+    });
+    expect(staleInvalidRes.status).toBe(201);
+    const req1 = ((await staleInvalidRes.json()) as { request: RequestDTO }).request;
+    expect(req1.notifyTargets).toEqual([]);
+
+    const savedTargetRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt0816692',
+        title: 'Interstellar',
+        notifyTargets: [{ channel: 'email', target: 'alice.saved@example.com' }],
+      }),
+    });
+    expect(savedTargetRes.status).toBe(201);
+    const req2 = ((await savedTargetRes.json()) as { request: RequestDTO }).request;
+    expect(req2.notifyTargets).toEqual([]);
+
+    const persistedRows = db
+      .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM request_notification_targets')
+      .get();
+    expect(persistedRows?.count).toBe(0);
+  });
+
+  test('supports per-user request hiding/restoring, D01 eligibility guard, visibility filtering, active statusCounts, and deep-link reads', async () => {
+    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId } = await setupRuntime();
+    const { app, db, eventBus } = runtime;
+
+    const visibilityEvents: Array<{
+      userId: number;
+      requestId: number;
+      hidden: boolean;
+      hiddenCount: number;
+    }> = [];
+    const unsubVis = eventBus.on('request.visibility_updated', (payload) => {
+      visibilityEvents.push(payload);
+    });
+
+    try {
+      const pendingMovieRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt1000001', title: 'Pending Movie' }),
+      });
+      const pendingMovie = ((await pendingMovieRes.json()) as { request: RequestDTO }).request;
+
+      const hidePending = await app.request(`/api/requests/${pendingMovie.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(hidePending.status).toBe(409);
+      expect(((await hidePending.json()) as { code: string }).code).toBe('REQUEST_NOT_HIDEABLE');
+
+      const dlMovieRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt1000002', title: 'Active Movie' }),
+      });
+      const dlMovie = ((await dlMovieRes.json()) as { request: RequestDTO }).request;
+      const fulfillDl = await app.request(`/api/requests/${dlMovie.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [
+            {
+              requestItemId: dlMovie.items[0]!.id,
+              action: 'download',
+              stream: {
+                url: 'https://cdn.example.invalid/active.mkv',
+                originalFilename: 'active.mkv',
+              },
+              destination: { dir: moviesRoot, useJellyfinNaming: true },
+            },
+          ],
+        }),
+      });
+      expect(fulfillDl.status).toBe(200);
+
+      expect(
+        (
+          await app.request(`/api/requests/${dlMovie.id}/hide`, {
+            method: 'POST',
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(409);
+
+      const partialSeriesRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({
+          mediaType: 'series',
+          imdbId: 'tt1000003',
+          title: 'Partial Show',
+          episodes: [
+            { season: 1, episode: 1 },
+            { season: 1, episode: 2 },
+          ],
+        }),
+      });
+      const partialSeries = ((await partialSeriesRes.json()) as { request: RequestDTO }).request;
+
+      const fulfillEp1 = await app.request(`/api/requests/${partialSeries.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [
+            { requestItemId: partialSeries.items[0]!.id, action: 'external' },
+          ],
+        }),
+      });
+      expect(fulfillEp1.status).toBe(200);
+      const afterEp1 = ((await fulfillEp1.json()) as { request: RequestDTO }).request;
+      expect(afterEp1.status).toBe('partial');
+      expect(afterEp1.counts.pending).toBe(1);
+
+      expect(
+        (
+          await app.request(`/api/requests/${partialSeries.id}/hide`, {
+            method: 'POST',
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(409);
+
+      const declineEp2 = await app.request(`/api/requests/${partialSeries.id}/decline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          requestItemIds: [partialSeries.items[1]!.id],
+          reason: 'Not released',
+        }),
+      });
+      expect(declineEp2.status).toBe(200);
+      const partialFinished = ((await declineEp2.json()) as { request: RequestDTO }).request;
+      expect(partialFinished.status).toBe('partial');
+      expect(partialFinished.counts.pending).toBe(0);
+      expect(partialFinished.counts.downloading).toBe(0);
+
+      const availMovieRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt1000004', title: 'Done Movie' }),
+      });
+      const availMovie = ((await availMovieRes.json()) as { request: RequestDTO }).request;
+      await app.request(`/api/requests/${availMovie.id}/fulfill-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+
+      expect(
+        (
+          await app.request(`/api/requests/${availMovie.id}/hide`, {
+            method: 'POST',
+            headers: { Cookie: bobCookie },
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request(`/api/requests/${availMovie.id}/hide`, {
+            method: 'DELETE',
+            headers: { Cookie: bobCookie },
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request('/api/requests/999999/hide', {
+            method: 'POST',
+            headers: { Cookie: adminCookie },
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await app.request('/api/requests/not-a-number/hide', {
+            method: 'POST',
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await app.request('/api/requests?visibility=archived', {
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(400);
+
+      const rowBeforeHide = db
+        .query<Pick<RequestRow, 'version' | 'updated_at'>, [number]>(
+          'SELECT version, updated_at FROM requests WHERE id = ?',
+        )
+        .get(partialSeries.id)!;
+
+      const hidePartialRes = await app.request(`/api/requests/${partialSeries.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(hidePartialRes.status).toBe(200);
+      expect(await hidePartialRes.json()).toEqual({
+        requestId: partialSeries.id,
+        hidden: true,
+        hiddenCount: 1,
+      });
+
+      const rowAfterHide = db
+        .query<Pick<RequestRow, 'version' | 'updated_at'>, [number]>(
+          'SELECT version, updated_at FROM requests WHERE id = ?',
+        )
+        .get(partialSeries.id)!;
+      expect(rowAfterHide).toEqual(rowBeforeHide);
+
+      const eventsBeforeDupHide = visibilityEvents.length;
+      const hidePartialAgain = await app.request(`/api/requests/${partialSeries.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(hidePartialAgain.status).toBe(200);
+      expect(await hidePartialAgain.json()).toEqual({
+        requestId: partialSeries.id,
+        hidden: true,
+        hiddenCount: 1,
+      });
+      expect(visibilityEvents.length).toBe(eventsBeforeDupHide);
+
+      const hideAvailRes = await app.request(`/api/requests/${availMovie.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(hideAvailRes.status).toBe(200);
+      expect(await hideAvailRes.json()).toEqual({
+        requestId: availMovie.id,
+        hidden: true,
+        hiddenCount: 2,
+      });
+
+      const aliceActive = (await (
+        await app.request('/api/requests', { headers: { Cookie: aliceCookie } })
+      ).json()) as {
+        requests: RequestDTO[];
+        statusCounts: { all: number; pending: number; active: number; partialFailed: number; completed: number; declined: number };
+        hiddenCount: number;
+      };
+      expect(aliceActive.requests.map((r) => r.id).sort((a, b) => a - b)).toEqual(
+        [pendingMovie.id, dlMovie.id].sort((a, b) => a - b),
+      );
+      expect(aliceActive.requests.every((r) => r.hidden === false)).toBe(true);
+      expect(aliceActive.hiddenCount).toBe(2);
+      expect(aliceActive.statusCounts).toEqual({
+        all: 2,
+        pending: 1,
+        active: 1,
+        partialFailed: 0,
+        completed: 0,
+        declined: 0,
+      });
+
+      const aliceHidden = (await (
+        await app.request('/api/requests?visibility=hidden&status=pending', {
+          headers: { Cookie: aliceCookie },
+        })
+      ).json()) as {
+        requests: RequestDTO[];
+        statusCounts: { all: number; pending: number; active: number; partialFailed: number; completed: number; declined: number };
+        hiddenCount: number;
+      };
+      expect(aliceHidden.requests.map((r) => r.id)).toEqual([availMovie.id, partialSeries.id]);
+      expect(aliceHidden.requests.every((r) => r.hidden === true)).toBe(true);
+      expect(aliceHidden.hiddenCount).toBe(2);
+      expect(aliceHidden.statusCounts).toEqual(aliceActive.statusCounts);
+
+      const adminActive = (await (
+        await app.request('/api/requests', { headers: { Cookie: adminCookie } })
+      ).json()) as { requests: RequestDTO[]; hiddenCount: number };
+      expect(adminActive.requests).toHaveLength(4);
+      expect(adminActive.hiddenCount).toBe(0);
+
+      const aliceDeepLink = await app.request(`/api/requests/${availMovie.id}`, {
+        headers: { Cookie: aliceCookie },
+      });
+      expect(aliceDeepLink.status).toBe(200);
+      expect(((await aliceDeepLink.json()) as { request: RequestDTO }).request.hidden).toBe(true);
+
+      const adminDeepLink = await app.request(`/api/requests/${availMovie.id}`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(adminDeepLink.status).toBe(200);
+      expect(((await adminDeepLink.json()) as { request: RequestDTO }).request.hidden).toBe(false);
+
+      const adminHideRes = await app.request(`/api/requests/${availMovie.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+      });
+      expect(adminHideRes.status).toBe(200);
+      expect(await adminHideRes.json()).toEqual({
+        requestId: availMovie.id,
+        hidden: true,
+        hiddenCount: 1,
+      });
+
+      const aliceRestoreRes = await app.request(`/api/requests/${availMovie.id}/hide`, {
+        method: 'DELETE',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(aliceRestoreRes.status).toBe(200);
+      expect(await aliceRestoreRes.json()).toEqual({
+        requestId: availMovie.id,
+        hidden: false,
+        hiddenCount: 1,
+      });
+
+      const eventsBeforeDupUnhide = visibilityEvents.length;
+      const aliceRestoreAgain = await app.request(`/api/requests/${availMovie.id}/hide`, {
+        method: 'DELETE',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(aliceRestoreAgain.status).toBe(200);
+      expect(await aliceRestoreAgain.json()).toEqual({
+        requestId: availMovie.id,
+        hidden: false,
+        hiddenCount: 1,
+      });
+      expect(visibilityEvents.length).toBe(eventsBeforeDupUnhide);
+
+      const adminStillHidden = (await (
+        await app.request('/api/requests?visibility=hidden', { headers: { Cookie: adminCookie } })
+      ).json()) as { requests: RequestDTO[]; hiddenCount: number };
+      expect(adminStillHidden.requests.map((r) => r.id)).toEqual([availMovie.id]);
+      expect(adminStillHidden.hiddenCount).toBe(1);
+
+      expect(visibilityEvents.filter((e) => e.userId === aliceId)).toEqual([
+        { userId: aliceId, requestId: partialSeries.id, hidden: true, hiddenCount: 1 },
+        { userId: aliceId, requestId: availMovie.id, hidden: true, hiddenCount: 2 },
+        { userId: aliceId, requestId: availMovie.id, hidden: false, hiddenCount: 1 },
+      ]);
+    } finally {
+      unsubVis();
+    }
+  });
+
+  test('centralized auto-unhide in recomputeRequestSummary unhides on reopen, retry, overlapping auto-link, fulfill, cancel, and pollOnce removed', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId } = await setupRuntime({
+      adapter,
+    });
+    const { app, db, eventBus } = runtime;
+    const adminId = db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'")
+      .get()!.id;
+
+    const visibilityEvents: Array<{
+      userId: number;
+      requestId: number;
+      hidden: boolean;
+      hiddenCount: number;
+    }> = [];
+    const unsub = eventBus.on('request.visibility_updated', (payload) => {
+      visibilityEvents.push(payload);
+    });
+
+    try {
+      const partialRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({
+          mediaType: 'series',
+          imdbId: 'tt2000001',
+          title: 'Reopen Show',
+          episodes: [
+            { season: 1, episode: 1 },
+            { season: 1, episode: 2 },
+          ],
+        }),
+      });
+      const partialReq = ((await partialRes.json()) as { request: RequestDTO }).request;
+      await app.request(`/api/requests/${partialReq.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [
+            { requestItemId: partialReq.items[0]!.id, action: 'external' },
+            { requestItemId: partialReq.items[1]!.id, action: 'decline', reason: 'Missing' },
+          ],
+        }),
+      });
+
+      await app.request(`/api/requests/${partialReq.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      await app.request(`/api/requests/${partialReq.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+      });
+      visibilityEvents.length = 0;
+
+      const reopenRes = await app.request(`/api/requests/${partialReq.id}/reopen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ requestItemIds: [partialReq.items[1]!.id] }),
+      });
+      expect(reopenRes.status).toBe(200);
+      expect(
+        db
+          .query<{ count: number }, [number]>(
+            'SELECT COUNT(*) AS count FROM user_hidden_requests WHERE request_id = ?',
+          )
+          .get(partialReq.id)?.count,
+      ).toBe(0);
+      expect(visibilityEvents).toEqual([
+        { userId: adminId, requestId: partialReq.id, hidden: false, hiddenCount: 0 },
+        { userId: aliceId, requestId: partialReq.id, hidden: false, hiddenCount: 0 },
+      ]);
+
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(aliceId, partialReq.id, Date.now());
+      const rollupOnlyIfChanged = recomputeRequestSummary(db, partialReq.id, Date.now(), {
+        onlyIfChanged: true,
+      })!;
+      expect(rollupOnlyIfChanged.unhiddenUserIds).toEqual([aliceId]);
+
+      const failedMovieRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt2000002', title: 'Retry Movie' }),
+      });
+      const failedMovie = ((await failedMovieRes.json()) as { request: RequestDTO }).request;
+      const dlStart = await app.request(`/api/requests/${failedMovie.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [
+            {
+              requestItemId: failedMovie.items[0]!.id,
+              action: 'download',
+              stream: {
+                url: 'https://cdn.example.invalid/retry-1.mkv',
+                originalFilename: 'retry-1.mkv',
+              },
+              destination: { dir: moviesRoot, useJellyfinNaming: true },
+            },
+          ],
+        }),
+      });
+      const failedDownloadId = (
+        (await dlStart.json()) as { queuedDownloads: Array<{ id: number }> }
+      ).queuedDownloads[0]!.id;
+      const firstGid = adapter.addedInputs[adapter.addedInputs.length - 1]!.gid;
+      adapter.tasks.get(firstGid)!.status = 'error';
+      adapter.tasks.get(firstGid)!.errorMessage = 'Connection reset';
+      await runtime.downloadManager.pollOnce();
+
+      expect(
+        (
+          await app.request(`/api/requests/${failedMovie.id}/hide`, {
+            method: 'POST',
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(200);
+      visibilityEvents.length = 0;
+
+      const retryRes = await app.request(`/api/downloads/${failedDownloadId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ url: 'https://cdn.example.invalid/retry-2.mkv' }),
+      });
+      expect(retryRes.status).toBe(200);
+      expect(visibilityEvents).toEqual([
+        { userId: aliceId, requestId: failedMovie.id, hidden: false, hiddenCount: 0 },
+      ]);
+
+      const overlapRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt2000003', title: 'Overlap Movie' }),
+      });
+      const overlapReq = ((await overlapRes.json()) as { request: RequestDTO }).request;
+      const bobOverlapRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt2000003', title: 'Overlap Movie' }),
+      });
+      const bobOverlapReq = ((await bobOverlapRes.json()) as { request: RequestDTO }).request;
+
+      db.query("UPDATE request_items SET status = 'failed' WHERE request_id = ?").run(
+        overlapReq.id,
+      );
+      recomputeRequestSummary(db, overlapReq.id, Date.now());
+      expect(
+        (
+          await app.request(`/api/requests/${overlapReq.id}/hide`, {
+            method: 'POST',
+            headers: { Cookie: aliceCookie },
+          })
+        ).status,
+      ).toBe(200);
+      visibilityEvents.length = 0;
+
+      const bobFulfill = await app.request(`/api/requests/${bobOverlapReq.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [
+            {
+              requestItemId: bobOverlapReq.items[0]!.id,
+              action: 'download',
+              stream: {
+                url: 'https://cdn.example.invalid/overlap.mkv',
+                originalFilename: 'overlap.mkv',
+              },
+              destination: { dir: moviesRoot, useJellyfinNaming: true },
+            },
+          ],
+        }),
+      });
+      expect(bobFulfill.status).toBe(200);
+      expect(visibilityEvents).toEqual([
+        { userId: aliceId, requestId: overlapReq.id, hidden: false, hiddenCount: 0 },
+      ]);
+
+      const declinedMovieRes = await app.request('/api/requests', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt2000004', title: 'Pending Flip' }),
+      });
+      const declinedMovie = ((await declinedMovieRes.json()) as { request: RequestDTO }).request;
+      await app.request(`/api/requests/${declinedMovie.id}/decline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ reason: 'Later' }),
+      });
+      await app.request(`/api/requests/${declinedMovie.id}/hide`, {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      visibilityEvents.length = 0;
+
+      const flipPending = await app.request(`/api/requests/${declinedMovie.id}/fulfill`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          dispositions: [{ requestItemId: declinedMovie.items[0]!.id, action: 'pending' }],
+        }),
+      });
+      expect(flipPending.status).toBe(200);
+      expect(visibilityEvents).toEqual([
+        { userId: aliceId, requestId: declinedMovie.id, hidden: false, hiddenCount: 0 },
+      ]);
+
+      const activeDlId = (
+        db
+          .query<Pick<DownloadRow, 'id'>, [number]>(
+            'SELECT id FROM downloads WHERE request_id = ? ORDER BY id DESC LIMIT 1',
+          )
+          .get(bobOverlapReq.id)!
+      ).id;
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(aliceId, overlapReq.id, Date.now());
+      visibilityEvents.length = 0;
+
+      await runtime.downloadManager.cancelDownload(activeDlId);
+      expect(visibilityEvents).toEqual([
+        { userId: aliceId, requestId: overlapReq.id, hidden: false, hiddenCount: 0 },
+      ]);
+
+      const retryGid = db
+        .query<{ aria2_gid: string }, [number]>('SELECT aria2_gid FROM downloads WHERE id = ?')
+        .get(failedDownloadId)!.aria2_gid;
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(aliceId, failedMovie.id, Date.now());
+      visibilityEvents.length = 0;
+
+      adapter.tasks.get(retryGid)!.status = 'removed';
+      await runtime.downloadManager.pollOnce();
+      expect(visibilityEvents).toEqual([
+        { userId: aliceId, requestId: failedMovie.id, hidden: false, hiddenCount: 0 },
+      ]);
+    } finally {
+      unsub();
+    }
   });
 });

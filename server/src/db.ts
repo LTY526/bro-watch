@@ -43,6 +43,8 @@ export type CreditLedgerReason =
 export type NotificationChannel = 'email';
 export type NotificationCategory = 'request_created' | 'request_resolved' | 'download_failed';
 export type NotificationDeliveryStatus = 'pending' | 'sent' | 'suppressed';
+export type SourcePickerResolution = 'all' | '2160p' | '1080p' | '720p' | '480p';
+export type SourcePickerSortOrder = 'addon' | 'size_desc' | 'size_asc';
 
 export interface UserRow {
   id: number;
@@ -146,6 +148,20 @@ export interface TitleDownloadPreferenceRow {
 export interface UserCatalogPreferenceRow {
   user_id: number;
   shelves_json: string;
+  updated_at: number;
+}
+
+export interface UserHiddenRequestRow {
+  user_id: number;
+  request_id: number;
+  hidden_at: number;
+}
+
+export interface UserSourcePickerPreferenceRow {
+  user_id: number;
+  resolution: SourcePickerResolution;
+  sort_order: SourcePickerSortOrder;
+  cached_only: number;
   updated_at: number;
 }
 
@@ -564,6 +580,34 @@ export const MIGRATIONS: readonly Migration[] = [
           "ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'web' CHECK (client_type IN ('web', 'mobile'));",
         );
       }
+    },
+  },
+  {
+    version: 7,
+    name: '007_request_hiding_and_source_prefs',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS user_hidden_requests (
+          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          request_id INTEGER NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+          hidden_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, request_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_hidden_requests_user
+          ON user_hidden_requests(user_id, hidden_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_user_hidden_requests_request
+          ON user_hidden_requests(request_id);
+
+        CREATE TABLE IF NOT EXISTS user_source_picker_preferences (
+          user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          resolution TEXT NOT NULL DEFAULT 'all'
+            CHECK (resolution IN ('all', '2160p', '1080p', '720p', '480p')),
+          sort_order TEXT NOT NULL DEFAULT 'addon'
+            CHECK (sort_order IN ('addon', 'size_desc', 'size_asc')),
+          cached_only INTEGER NOT NULL DEFAULT 1 CHECK (cached_only IN (0, 1)),
+          updated_at INTEGER NOT NULL
+        );
+      `);
     },
   },
 ];

@@ -8,6 +8,7 @@ import {
   SUPPORTED_NOTIFICATION_CHANNELS,
   type NotificationsService,
 } from '../services/notifications';
+import { getRawSettings } from './settings';
 
 export interface NotificationTargetsRouterDeps {
   db: Database;
@@ -96,6 +97,7 @@ export function createNotificationTargetsRouter(
       {
         targets,
         maxPerChannel: MAX_NOTIFICATION_TARGETS_PER_CHANNEL,
+        emailEnabled: getRawSettings(db).emailEnabled,
       },
       200,
     );

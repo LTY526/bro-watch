@@ -8,7 +8,11 @@ import {
 } from '../auth';
 import type { RequestStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
-import { RequestError, type RequestsService } from '../services/requests';
+import {
+  RequestError,
+  type RequestVisibility,
+  type RequestsService,
+} from '../services/requests';
 import { parsePaginationQuery } from './pagination';
 
 export interface RequestsRouterDeps {
@@ -276,6 +280,16 @@ export function createRequestsRouter(
       statuses = requested as RequestStatus[];
     }
 
+    const rawVisibility = c.req.query('visibility');
+    let visibility: RequestVisibility = 'active';
+    if (rawVisibility !== undefined && rawVisibility.trim().length > 0) {
+      const normalized = rawVisibility.trim().toLowerCase();
+      if (normalized !== 'active' && normalized !== 'hidden') {
+        return c.json({ error: `Invalid request visibility "${rawVisibility}"` }, 400);
+      }
+      visibility = normalized;
+    }
+
     const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
     if (!parsedPagination.ok) {
       return c.json({ error: parsedPagination.error }, 400);
@@ -284,6 +298,7 @@ export function createRequestsRouter(
     const user = c.get('user');
     const result = requestsService.listRequestsPaginated(user, {
       statuses,
+      visibility,
       page: parsedPagination.value.page,
       pageSize: parsedPagination.value.pageSize,
       offset: parsedPagination.value.offset,
@@ -434,6 +449,34 @@ export function createRequestsRouter(
     try {
       const request = requestsService.reopenRequestItems(c.get('user'), id, parsed.data);
       return c.json({ request }, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/:id/hide', (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    try {
+      const result = requestsService.hideRequest(c.get('user'), id);
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.delete('/:id/hide', (c) => {
+    const id = parseRequestId(c.req.param('id'));
+    if (id === null) return c.json({ error: 'Invalid request ID' }, 400);
+
+    try {
+      const result = requestsService.unhideRequest(c.get('user'), id);
+      return c.json(result, 200);
     } catch (err) {
       const mapped = handleRequestError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
