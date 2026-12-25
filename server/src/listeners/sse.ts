@@ -1,9 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import type { Context } from 'hono';
 import {
-  SESSION_COOKIE_NAME,
+  extractSessionToken,
   getSessionUser,
-  parseCookie,
   type AuthVariables,
 } from '../auth';
 import type { UserRole } from '../db';
@@ -162,7 +161,7 @@ export class SseBroker {
     for (const client of Array.from(this.clients)) {
       let session = null;
       try {
-        session = getSessionUser(this.db, client.rawToken, now);
+        session = getSessionUser(this.db, client.rawToken, now, { slide: false });
       } catch {
         session = null;
       }
@@ -197,7 +196,7 @@ export class SseBroker {
   private openStream(c: Context<{ Variables: AuthVariables }>, channel: SseChannel): Response {
     const user = c.get('user');
     const sessionId = c.get('sessionId');
-    const rawToken = parseCookie(c.req.header('cookie'), SESSION_COOKIE_NAME) ?? '';
+    const rawToken = extractSessionToken(c)?.token ?? '';
 
     let client: SseClient | null = null;
     const abortSignal = c.req.raw.signal;

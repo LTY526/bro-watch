@@ -4,6 +4,7 @@ import {
   constants as fsConstants,
   existsSync,
   lstatSync,
+  readFileSync,
   realpathSync,
   statSync,
 } from 'node:fs';
@@ -13,6 +14,7 @@ import {
   AuthRateLimiter,
   cleanupExpiredSessions,
   createCsrfGuard,
+  createSessionSlideMiddleware,
   seedAdminFromConfigSync,
 } from './auth';
 import { loadConfig, type AppConfig } from './config';
@@ -146,6 +148,12 @@ export interface CreateAppOptions {
   registerRoutes?: (app: Hono, config: AppConfig, context?: AppRuntimeContext) => void;
   readinessChecks?: Record<string, ReadinessCheck>;
 }
+
+const SERVER_VERSION: string = (() => {
+  const pkgPath = path.resolve(import.meta.dir, '../package.json');
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+  return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0';
+})();
 
 const HASHED_ASSET_PATTERN =
   /(?:^|\/)[^/]+[.-](?:[a-f0-9]{8,}|[A-Z0-9]{8,}|(?=[A-Za-z0-9]{8,}\.)[A-Za-z0-9]*\d[A-Za-z0-9]*)\.(?:js|mjs|css|woff2?|ttf|otf|eot|png|jpe?g|gif|webp|avif|svg|ico|mp4|webm|wasm)$/;
@@ -489,6 +497,9 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   });
 
   app.get('/api/health', (c) => c.json({ ok: true }, 200));
+  app.get('/api/info', (c) =>
+    c.json({ app: 'bro-watch', version: SERVER_VERSION, apiVersion: 1 }, 200),
+  );
 
   const aria2Enabled = Boolean(config.aria2RpcUrl || options.downloaderAdapter);
   const mergedReadinessChecks: Record<string, ReadinessCheck> = {
@@ -518,6 +529,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   });
 
   app.use('/api/*', createCsrfGuard(config));
+  app.use('/api/*', createSessionSlideMiddleware(config));
 
   app.route('/api/auth', createAuthRouter({ db, config, rateLimiter, eventBus }));
   app.route('/api/users', createUsersRouter({ db, eventBus, creditsService }));

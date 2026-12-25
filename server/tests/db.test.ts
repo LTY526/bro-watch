@@ -101,6 +101,16 @@ describe('SQLite database initialization and migrations', () => {
         version: 5,
         name: '005_notifications_and_targets',
       });
+      expect(migrationNames).toContainEqual({
+        version: 6,
+        name: '006_session_client_type',
+      });
+
+      const sessionColumns = db
+        .query<{ name: string }, []>('PRAGMA table_info(sessions)')
+        .all()
+        .map((c) => c.name);
+      expect(sessionColumns).toContain('client_type');
 
       expect(checkDatabaseHealth(db)).toEqual({ ok: true });
     } finally {
@@ -515,7 +525,8 @@ describe('SQLite database initialization and migrations', () => {
     try {
       const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
       expect(backups.length).toBe(1);
-      expect(backups[0]).toContain('pre-v5');
+      const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+      expect(backups[0]).toContain(`pre-v${latestVersion}`);
 
       expect(() => {
         db.query(
@@ -607,6 +618,92 @@ describe('SQLite database initialization and migrations', () => {
           .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM notification_deliveries')
           .get()?.count,
       ).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('migration 006 adds client_type with CHECK constraint, backfills pre-existing sessions to web, and creates pre-v6 backup on v5 upgrade', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v5-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const v5Db = new Database(dbPath, { create: true });
+    v5Db.run('PRAGMA foreign_keys = ON;');
+    v5Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 5)) {
+      migration.up(v5Db);
+      v5Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+    const aliceId = Number(
+      v5Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+    );
+    v5Db
+      .query(
+        'INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(aliceId, 'legacy_token_hash_001', now + 86_400_000, now);
+    v5Db.close();
+
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+      expect(backups[0]).toContain(`pre-v${latestVersion}`);
+
+      const backupDb = new Database(path.join(backupDir, backups[0]!), { readonly: true });
+      try {
+        const backupColumns = backupDb
+          .query<{ name: string }, []>('PRAGMA table_info(sessions)')
+          .all()
+          .map((c) => c.name);
+        expect(backupColumns).not.toContain('client_type');
+      } finally {
+        backupDb.close();
+      }
+
+      const backfilled = db
+        .query<{ client_type: string }, [string]>(
+          'SELECT client_type FROM sessions WHERE token_hash = ?',
+        )
+        .get('legacy_token_hash_001');
+      expect(backfilled?.client_type).toBe('web');
+
+      db.query(
+        'INSERT INTO sessions (user_id, token_hash, client_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(aliceId, 'mobile_token_hash_001', 'mobile', now + 86_400_000, now);
+      const mobileRow = db
+        .query<{ client_type: string }, [string]>(
+          'SELECT client_type FROM sessions WHERE token_hash = ?',
+        )
+        .get('mobile_token_hash_001');
+      expect(mobileRow?.client_type).toBe('mobile');
+
+      expect(() => {
+        db.query(
+          'INSERT INTO sessions (user_id, token_hash, client_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+        ).run(aliceId, 'invalid_client_type_001', 'desktop', now + 86_400_000, now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          'INSERT INTO sessions (user_id, token_hash, client_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
+        ).run(aliceId, 'null_client_type_001', null, now + 86_400_000, now);
+      }).toThrow();
     } finally {
       db.close();
     }

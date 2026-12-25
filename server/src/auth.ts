@@ -1,14 +1,29 @@
 import type { Database } from 'bun:sqlite';
 import type { Context, MiddlewareHandler } from 'hono';
 import type { AppConfig } from './config';
-import { withImmediateTx, type UserRole, type UserRow } from './db';
+import { withImmediateTx, type SessionClientType, type UserRole, type UserRow } from './db';
 import type { DomainEventBus } from './events/bus';
 
 export const SESSION_COOKIE_NAME = 'bw_session';
-export const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const WEB_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const MOBILE_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+export const DEFAULT_SESSION_TTL_MS = WEB_SESSION_TTL_MS;
+export const SLIDING_RENEWAL_THRESHOLD_MS = 24 * 60 * 60 * 1000;
 export const MIN_PASSWORD_LENGTH = 8;
 export const MAX_PASSWORD_LENGTH = 1024;
 export const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{2,64}$/;
+
+export type SessionTransport = 'cookie' | 'bearer';
+
+export interface ExtractedSessionToken {
+  token: string;
+  transport: SessionTransport;
+}
+
+export interface SessionSlideCookie {
+  token: string;
+  maxAgeSeconds: number;
+}
 
 export interface AuthUser {
   id: number;
@@ -19,12 +34,28 @@ export interface AuthUser {
 export interface AuthVariables {
   user: AuthUser;
   sessionId: number;
+  sessionSlideCookie?: SessionSlideCookie;
 }
 
 export interface SessionRecord {
   sessionId: number;
   token: string;
   expiresAt: number;
+  clientType: SessionClientType;
+}
+
+export interface GetSessionUserOptions {
+  slide?: boolean;
+  ttlMs?: number;
+  thresholdMs?: number;
+}
+
+export interface SessionUserResult {
+  user: AuthUser;
+  sessionId: number;
+  clientType: SessionClientType;
+  expiresAt: number;
+  slid: boolean;
 }
 
 export interface RateLimitCheckResult {
@@ -90,23 +121,27 @@ export function hashSessionToken(token: string): string {
 export function createSession(
   db: Database,
   userId: number,
-  ttlMs: number = DEFAULT_SESSION_TTL_MS,
+  ttlMs?: number,
   now: number = Date.now(),
+  clientType: SessionClientType = 'web',
 ): SessionRecord {
+  const resolvedTtlMs =
+    ttlMs ?? (clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
   const token = generateSessionToken();
   const tokenHash = hashSessionToken(token);
-  const expiresAt = now + ttlMs;
+  const expiresAt = now + resolvedTtlMs;
 
   const result = db
     .query(
-      'INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)',
+      'INSERT INTO sessions (user_id, token_hash, client_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
     )
-    .run(userId, tokenHash, expiresAt, now);
+    .run(userId, tokenHash, clientType, expiresAt, now);
 
   return {
     sessionId: Number(result.lastInsertRowid),
     token,
     expiresAt,
+    clientType,
   };
 }
 
@@ -114,7 +149,8 @@ export function getSessionUser(
   db: Database,
   rawToken: string | null | undefined,
   now: number = Date.now(),
-): { user: AuthUser; sessionId: number } | null {
+  options?: GetSessionUserOptions,
+): SessionUserResult | null {
   if (!rawToken || rawToken.trim().length === 0) {
     return null;
   }
@@ -122,10 +158,17 @@ export function getSessionUser(
   const tokenHash = hashSessionToken(rawToken);
   const row = db
     .query<
-      { session_id: number; user_id: number; username: string; role: UserRole },
+      {
+        session_id: number;
+        user_id: number;
+        username: string;
+        role: UserRole;
+        expires_at: number;
+        client_type: SessionClientType;
+      },
       [string, number]
     >(
-      `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role
+      `SELECT s.id AS session_id, u.id AS user_id, u.username, u.role, s.expires_at, s.client_type
        FROM sessions s
        INNER JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ?`,
@@ -136,6 +179,28 @@ export function getSessionUser(
     return null;
   }
 
+  let expiresAt = row.expires_at;
+  let slid = false;
+
+  if (options?.slide !== false) {
+    const ttlMs =
+      options?.ttlMs ??
+      (row.client_type === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
+    const thresholdMs = options?.thresholdMs ?? SLIDING_RENEWAL_THRESHOLD_MS;
+    const newExpiresAt = now + ttlMs;
+    const slideCutoff = newExpiresAt - thresholdMs;
+
+    if (row.expires_at < slideCutoff) {
+      const updateResult = db
+        .query('UPDATE sessions SET expires_at = ? WHERE id = ? AND expires_at < ?')
+        .run(newExpiresAt, row.session_id, slideCutoff);
+      if (updateResult.changes > 0) {
+        expiresAt = newExpiresAt;
+        slid = true;
+      }
+    }
+  }
+
   return {
     sessionId: row.session_id,
     user: {
@@ -143,6 +208,9 @@ export function getSessionUser(
       username: row.username,
       role: row.role,
     },
+    clientType: row.client_type,
+    expiresAt,
+    slid,
   };
 }
 
@@ -537,15 +605,70 @@ export function createCsrfGuard(config: AppConfig): MiddlewareHandler {
   };
 }
 
+const BEARER_AUTH_PATTERN = /^bearer(?:\s+([\s\S]*))?$/i;
+
+export function extractSessionToken(c: Context): ExtractedSessionToken | null {
+  const authHeader = c.req.header('authorization')?.trim();
+  if (authHeader) {
+    const bearerMatch = authHeader.match(BEARER_AUTH_PATTERN);
+    if (bearerMatch) {
+      return {
+        token: (bearerMatch[1] ?? '').trim(),
+        transport: 'bearer',
+      };
+    }
+  }
+
+  const cookieToken = parseCookie(c.req.header('cookie'), SESSION_COOKIE_NAME);
+  if (cookieToken && cookieToken.length > 0) {
+    return {
+      token: cookieToken,
+      transport: 'cookie',
+    };
+  }
+
+  return null;
+}
+
+export function createSessionSlideMiddleware(
+  config: AppConfig,
+): MiddlewareHandler<{ Variables: AuthVariables }> {
+  return async (c, next) => {
+    await next();
+    const slideCookie = c.get('sessionSlideCookie');
+    if (!slideCookie) {
+      return;
+    }
+    const contentType = c.res.headers.get('content-type')?.toLowerCase() ?? '';
+    if (contentType.includes('text/event-stream')) {
+      return;
+    }
+    const secure = isRequestSecure(c, config);
+    c.header(
+      'Set-Cookie',
+      buildSessionCookie(slideCookie.token, slideCookie.maxAgeSeconds, secure),
+      { append: true },
+    );
+  };
+}
+
 export function createRequireAuth(db: Database): MiddlewareHandler<{ Variables: AuthVariables }> {
   return async (c, next) => {
-    const token = parseCookie(c.req.header('cookie'), SESSION_COOKIE_NAME);
-    const session = getSessionUser(db, token);
-    if (!session) {
+    const extracted = extractSessionToken(c);
+    const session = getSessionUser(db, extracted?.token);
+    if (!extracted || !session) {
       return c.json({ error: 'Authentication required' }, 401);
     }
     c.set('user', session.user);
     c.set('sessionId', session.sessionId);
+    if (session.slid && extracted.transport === 'cookie') {
+      const ttlMs =
+        session.clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS;
+      c.set('sessionSlideCookie', {
+        token: extracted.token,
+        maxAgeSeconds: Math.floor(ttlMs / 1000),
+      });
+    }
     return next();
   };
 }
