@@ -22,6 +22,7 @@ import {
   lucideGlobe,
   lucidePlus,
   lucideStar,
+  lucideSubtitles,
   lucideTv,
   lucideUsers,
 } from '@ng-icons/lucide';
@@ -39,6 +40,7 @@ import type {
   CatalogMetaDTO,
   CatalogMetaResponse,
   LibraryAvailabilityResult,
+  SubtitleTargetsResponse,
 } from '../../core/models';
 import {
   SearchStateService,
@@ -49,6 +51,11 @@ import { formatEpisodeCode } from '../requests/requests.utils';
 import { RequestDialogComponent } from './request-dialog.component';
 import { SourcePickerComponent, type SourcePickerContext } from './source-picker.component';
 import type { BatchEpisodeSelection } from './source-picker.utils';
+import { SubtitlePickerComponent, type SubtitlePickerContext } from './subtitle-picker.component';
+import {
+  shouldRefreshTargetsOnDownloadCompleted,
+  summarizeSubtitleTargetsEligibility,
+} from './subtitle-picker.utils';
 
 @Component({
   selector: 'app-title',
@@ -65,6 +72,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
     NgIcon,
     RequestDialogComponent,
     SourcePickerComponent,
+    SubtitlePickerComponent,
   ],
   viewProviders: [
     provideIcons({
@@ -79,6 +87,7 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
       lucideGlobe,
       lucidePlus,
       lucideStar,
+      lucideSubtitles,
       lucideTv,
       lucideUsers,
     }),
@@ -227,25 +236,69 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                   }
                   <div class="flex flex-wrap items-center gap-2">
                     @if (auth.isAdmin()) {
-                      @if (title.mediaType === 'movie') {
-                        <button hlmBtn type="button" (click)="openAdminMoviePicker()">
-                          <ng-icon name="lucideDownload" size="15" />
-                          Find Sources &amp; Download
-                        </button>
-                      } @else {
-                        <button
-                          hlmBtn
-                          type="button"
-                          [disabled]="selectedEpisodesList().length === 0"
-                          (click)="openAdminBatchPicker()"
-                        >
-                          <ng-icon name="lucideDownload" size="15" />
-                          Find Sources &amp; Download ({{ selectedEpisodesList().length }})
-                        </button>
-                        <button hlmBtn type="button" variant="outline" (click)="selectCurrentSeason()">
-                          Select Season
-                        </button>
-                      }
+                      <div class="flex flex-col items-start gap-2">
+                        @if (title.mediaType === 'movie') {
+                          <button
+                            hlmBtn
+                            type="button"
+                            class="min-w-[230px]"
+                            (click)="openAdminMoviePicker()"
+                          >
+                            <ng-icon name="lucideDownload" size="15" />
+                            Find Sources &amp; Download
+                          </button>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <button
+                              hlmBtn
+                              type="button"
+                              variant="outline"
+                              class="min-w-[230px]"
+                              [disabled]="!subtitleEligibility().canOpen"
+                              [title]="subtitleEligibility().disabledHint ?? ''"
+                              (click)="openSubtitlePicker()"
+                            >
+                              <ng-icon name="lucideSubtitles" size="15" />
+                              Find Subtitles
+                            </button>
+                            @if (subtitleEligibility().disabledHint; as hint) {
+                              <span class="text-xs text-muted-foreground">{{ hint }}</span>
+                            }
+                          </div>
+                        } @else {
+                          <div class="flex flex-wrap items-center gap-2">
+                            <button
+                              hlmBtn
+                              type="button"
+                              class="min-w-[250px]"
+                              [disabled]="selectedEpisodesList().length === 0"
+                              (click)="openAdminBatchPicker()"
+                            >
+                              <ng-icon name="lucideDownload" size="15" />
+                              Find Sources &amp; Download ({{ selectedEpisodesList().length }})
+                            </button>
+                            <button hlmBtn type="button" variant="outline" (click)="selectCurrentSeason()">
+                              Select Season
+                            </button>
+                          </div>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <button
+                              hlmBtn
+                              type="button"
+                              variant="outline"
+                              class="min-w-[250px]"
+                              [disabled]="!subtitleEligibility().canOpen"
+                              [title]="subtitleEligibility().disabledHint ?? ''"
+                              (click)="openSubtitlePicker()"
+                            >
+                              <ng-icon name="lucideSubtitles" size="15" />
+                              Find Subtitles
+                            </button>
+                            @if (subtitleEligibility().disabledHint; as hint) {
+                              <span class="text-xs text-muted-foreground">{{ hint }}</span>
+                            }
+                          </div>
+                        }
+                      </div>
                     } @else {
                       @if (title.mediaType === 'movie') {
                         @if (isMovieInLibrary()) {
@@ -299,6 +352,20 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                       <ng-icon name="lucideDownload" size="15" />
                       Find Sources &amp; Download
                     </button>
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      class="h-11 w-full"
+                      [disabled]="!subtitleEligibility().canOpen"
+                      (click)="openSubtitlePicker()"
+                    >
+                      <ng-icon name="lucideSubtitles" size="15" />
+                      Find Subtitles
+                    </button>
+                    @if (subtitleEligibility().disabledHint; as hint) {
+                      <p class="text-xs text-muted-foreground">{{ hint }}</p>
+                    }
                   } @else {
                     <button
                       hlmBtn
@@ -310,6 +377,20 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
                       <ng-icon name="lucideDownload" size="15" />
                       Find Sources &amp; Download ({{ selectedEpisodesList().length }})
                     </button>
+                    <button
+                      hlmBtn
+                      type="button"
+                      variant="outline"
+                      class="h-11 w-full"
+                      [disabled]="!subtitleEligibility().canOpen"
+                      (click)="openSubtitlePicker()"
+                    >
+                      <ng-icon name="lucideSubtitles" size="15" />
+                      Find Subtitles
+                    </button>
+                    @if (subtitleEligibility().disabledHint; as hint) {
+                      <p class="text-xs text-muted-foreground">{{ hint }}</p>
+                    }
                     <button hlmBtn type="button" variant="outline" class="h-10 w-full" (click)="selectCurrentSeason()">
                       Select Season
                     </button>
@@ -564,6 +645,12 @@ import type { BatchEpisodeSelection } from './source-picker.utils';
             (closed)="sourcePickerContext.set(null)"
             (completed)="onDownloadCompleted()"
           />
+
+          <app-subtitle-picker
+            [context]="subtitlePickerContext()"
+            (closed)="subtitlePickerContext.set(null)"
+            (targetsUpdated)="subtitleTargets.set($event)"
+          />
         }
       }
     </div>
@@ -600,9 +687,14 @@ export class TitleComponent {
   protected readonly backdropBroken = signal<boolean>(false);
   protected readonly requestDialogOpen = signal<boolean>(false);
   protected readonly sourcePickerContext = signal<SourcePickerContext | null>(null);
+  protected readonly subtitlePickerContext = signal<SubtitlePickerContext | null>(null);
+  protected readonly subtitleTargets = signal<SubtitleTargetsResponse | null>(null);
+  protected readonly loadingSubtitleTargets = signal<boolean>(false);
   protected readonly showAllCast = signal<boolean>(false);
 
   private loadSeq = 0;
+  private subtitleTargetsSeq = 0;
+  private lastHandledCompletedSeq = this.store.lastCompletedDownload()?.seq ?? 0;
 
   protected readonly hasCredits = computed(() => {
     const title = this.meta();
@@ -661,6 +753,15 @@ export class TitleComponent {
     Boolean(this.availability()?.movieAvailable),
   );
 
+  protected readonly subtitleEligibility = computed(() => {
+    const mediaType = this.meta()?.mediaType ?? 'movie';
+    return summarizeSubtitleTargetsEligibility(
+      this.subtitleTargets(),
+      mediaType,
+      this.loadingSubtitleTargets(),
+    );
+  });
+
   protected readonly hasActiveUserMovieRequest = computed(() => {
     const title = this.meta();
     if (!title || title.mediaType !== 'movie') return false;
@@ -678,6 +779,23 @@ export class TitleComponent {
       const { type, id } = this.routeParams();
       if (!type || !id) return;
       void this.loadTitle(type, id);
+    });
+
+    effect(() => {
+      const completed = this.store.lastCompletedDownload();
+      const title = this.meta();
+      if (!completed || !title || !this.auth.isAdmin()) return;
+      if (completed.seq <= this.lastHandledCompletedSeq) return;
+      this.lastHandledCompletedSeq = completed.seq;
+      if (
+        shouldRefreshTargetsOnDownloadCompleted(
+          completed,
+          title.imdbId,
+          this.subtitleTargets()?.targets ?? [],
+        )
+      ) {
+        void this.refreshSubtitleTargets(title.mediaType, title.imdbId);
+      }
     });
   }
 
@@ -836,12 +954,53 @@ export class TitleComponent {
     });
   }
 
+  protected openSubtitlePicker(): void {
+    const title = this.meta();
+    if (!title || !this.auth.isAdmin() || !this.subtitleEligibility().canOpen) return;
+    this.subtitlePickerContext.set({
+      mediaType: title.mediaType,
+      imdbId: title.imdbId,
+      title: title.title,
+      year: title.year,
+      posterUrl: title.posterUrl,
+      initialTargets: this.subtitleTargets(),
+    });
+  }
+
   protected onDownloadCompleted(): void {
     this.clearSelection();
+    const title = this.meta();
+    if (title && this.auth.isAdmin()) {
+      void this.refreshSubtitleTargets(title.mediaType, title.imdbId);
+    }
+  }
+
+  private async refreshSubtitleTargets(
+    mediaType: 'movie' | 'series',
+    imdbId: string,
+  ): Promise<void> {
+    if (!this.auth.isAdmin()) return;
+    const seq = ++this.subtitleTargetsSeq;
+    this.loadingSubtitleTargets.set(true);
+    try {
+      const res = await this.api.get<SubtitleTargetsResponse>('/api/subtitles/targets', {
+        mediaType,
+        imdbId,
+      });
+      if (seq !== this.subtitleTargetsSeq) return;
+      this.subtitleTargets.set(res);
+    } catch {
+      // Keep prior targets state on transient failure
+    } finally {
+      if (seq === this.subtitleTargetsSeq) {
+        this.loadingSubtitleTargets.set(false);
+      }
+    }
   }
 
   private async loadTitle(type: string, id: string): Promise<void> {
     const seq = ++this.loadSeq;
+    this.subtitleTargetsSeq += 1;
     if (typeof globalThis.window?.scrollTo === 'function') {
       globalThis.window.scrollTo(0, 0);
     }
@@ -849,11 +1008,14 @@ export class TitleComponent {
     this.errorMessage.set(null);
     this.meta.set(null);
     this.availability.set(null);
+    this.subtitleTargets.set(null);
+    this.loadingSubtitleTargets.set(false);
     this.posterBroken.set(false);
     this.backdropBroken.set(false);
     this.showAllCast.set(false);
     this.selectedMap.set(new Map());
     this.sourcePickerContext.set(null);
+    this.subtitlePickerContext.set(null);
     this.requestDialogOpen.set(false);
 
     try {
@@ -872,6 +1034,10 @@ export class TitleComponent {
 
       const firstSeason = this.seasons()[0]?.season ?? 1;
       this.activeSeasonNumber.set(firstSeason);
+
+      if (this.auth.isAdmin()) {
+        void this.refreshSubtitleTargets(metaRes.meta.mediaType, metaRes.meta.imdbId);
+      }
     } catch (err) {
       if (seq !== this.loadSeq) return;
       this.errorMessage.set(

@@ -825,4 +825,37 @@ describe('DownloadsStoreService', () => {
     store.syncForUser(null);
     expect(store.hiddenRequestCount()).toBe(0);
   });
+
+  it('records lastCompletedDownload with resolved imdbId from active downloads on download.completed SSE', async () => {
+    const activeDl = makeDownload({ id: 55, imdbId: 'tt9253284', status: 'downloading' });
+    const { store, createdSources } = createHarness({
+      downloadsResponses: [[activeDl]],
+      requestsResponses: [[]],
+    });
+
+    store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
+    await flushMicrotasks();
+
+    const es = createdSources[0];
+    es.emitOpen();
+    expect(store.lastCompletedDownload()).toBeNull();
+
+    es.emitEvent('download.completed', { downloadId: 55 });
+    expect(store.lastCompletedDownload()).toEqual({
+      seq: 1,
+      downloadId: 55,
+      imdbId: 'tt9253284',
+    });
+
+    // Unknown downloadId still advances seq with imdbId: null so listeners can fallback refresh
+    es.emitEvent('download.completed', { downloadId: 999 });
+    expect(store.lastCompletedDownload()).toEqual({
+      seq: 2,
+      downloadId: 999,
+      imdbId: null,
+    });
+
+    store.syncForUser(null);
+    expect(store.lastCompletedDownload()).toBeNull();
+  });
 });

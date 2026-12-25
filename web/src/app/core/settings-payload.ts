@@ -3,10 +3,14 @@ import type {
   EmailProviderId,
   LibraryRootSetting,
   TestEmailPayload,
+  TestOpenSubtitlesPayload,
   UpdateSettingsPayload,
 } from './models';
 
 export const MAX_ADMIN_EMAIL_RECIPIENTS = 50;
+export const MAX_SUBTITLE_PREFERRED_LANGUAGES = 20;
+export const DEFAULT_SUBTITLE_PREFERRED_LANGUAGES: readonly string[] = ['en', 'zh-cn', 'zh-tw'];
+export const SUBTITLE_LANGUAGE_PATTERN = /^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/;
 export const DAILY_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 export const DEFAULT_ADMIN_DIGEST: DigestScheduleConfig = {
@@ -573,4 +577,138 @@ export function slugifyRootId(labelOrPath: string, existingIds: readonly string[
     index += 1;
   }
   return `${base}-${index}`;
+}
+
+export interface OpenSubtitlesDraft {
+  apiKeyInput: string;
+  clearApiKey: boolean;
+  username: string;
+  passwordInput: string;
+  clearPassword: boolean;
+  preferredLanguages: readonly string[];
+}
+
+export type TestOpenSubtitlesDraft = Omit<OpenSubtitlesDraft, 'preferredLanguages'>;
+
+export function isValidSubtitleLanguageCode(raw: string): boolean {
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned.length < 2 || cleaned.length > 12) return false;
+  return SUBTITLE_LANGUAGE_PATTERN.test(cleaned);
+}
+
+export function normalizeSubtitlePreferredLanguages(languages: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of languages) {
+    const cleaned = raw.trim().toLowerCase();
+    if (!SUBTITLE_LANGUAGE_PATTERN.test(cleaned) || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    normalized.push(cleaned);
+  }
+  return normalized;
+}
+
+export function parseSubtitleLanguagesInput(rawInput: string): {
+  valid: string[];
+  invalid: string[];
+} {
+  const tokens = rawInput
+    .split(/[\n,;\s]+/)
+    .map((part) => part.trim().toLowerCase())
+    .filter((part) => part.length > 0);
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (!isValidSubtitleLanguageCode(token)) {
+      invalid.push(token);
+      continue;
+    }
+    if (seen.has(token)) continue;
+    seen.add(token);
+    valid.push(token);
+  }
+  return { valid, invalid };
+}
+
+export function validateOpenSubtitlesDraft(draft: OpenSubtitlesDraft): string | null {
+  if (draft.apiKeyInput.length > 512) {
+    return 'OpenSubtitles API key must be at most 512 characters.';
+  }
+
+  const trimmedUsername = draft.username.trim();
+  if (trimmedUsername.length > 255 || /[\r\n]/.test(trimmedUsername)) {
+    return 'OpenSubtitles username must be at most 255 characters without line breaks.';
+  }
+
+  if (draft.passwordInput.length > 512) {
+    return 'OpenSubtitles password must be at most 512 characters.';
+  }
+
+  const trimmedLangs = draft.preferredLanguages
+    .map((lang) => lang.trim().toLowerCase())
+    .filter((lang) => lang.length > 0);
+
+  const invalidLang = trimmedLangs.find((lang) => !isValidSubtitleLanguageCode(lang));
+  if (invalidLang) {
+    return `Invalid subtitle language code "${invalidLang}". Use ISO codes such as en, zh-cn, zh-tw, es, or ja.`;
+  }
+
+  const uniqueLangs = normalizeSubtitlePreferredLanguages(trimmedLangs);
+  if (uniqueLangs.length > MAX_SUBTITLE_PREFERRED_LANGUAGES) {
+    return `At most ${MAX_SUBTITLE_PREFERRED_LANGUAGES} preferred subtitle languages are allowed.`;
+  }
+
+  return null;
+}
+
+export function buildOpenSubtitlesUpdatePayload(
+  draft: OpenSubtitlesDraft,
+): UpdateSettingsPayload {
+  const trimmedUsername = draft.username.trim();
+  const payload: UpdateSettingsPayload = {
+    opensubtitlesUsername: trimmedUsername.length > 0 ? trimmedUsername : null,
+    subtitlePreferredLanguages: normalizeSubtitlePreferredLanguages(draft.preferredLanguages),
+  };
+
+  const trimmedApiKey = draft.apiKeyInput.trim();
+  if (draft.clearApiKey) {
+    payload.clearOpensubtitlesApiKey = true;
+  } else if (trimmedApiKey.length > 0) {
+    payload.opensubtitlesApiKey = trimmedApiKey;
+  }
+
+  const trimmedPassword = draft.passwordInput.trim();
+  if (draft.clearPassword) {
+    payload.clearOpensubtitlesPassword = true;
+  } else if (trimmedPassword.length > 0) {
+    payload.opensubtitlesPassword = trimmedPassword;
+  }
+
+  return payload;
+}
+
+export function buildTestOpenSubtitlesPayload(
+  draft: TestOpenSubtitlesDraft,
+): TestOpenSubtitlesPayload {
+  const trimmedUsername = draft.username.trim();
+  const payload: TestOpenSubtitlesPayload = {
+    opensubtitlesUsername: trimmedUsername.length > 0 ? trimmedUsername : null,
+  };
+
+  const trimmedApiKey = draft.apiKeyInput.trim();
+  if (draft.clearApiKey) {
+    payload.clearOpensubtitlesApiKey = true;
+  } else if (trimmedApiKey.length > 0) {
+    payload.opensubtitlesApiKey = trimmedApiKey;
+  }
+
+  const trimmedPassword = draft.passwordInput.trim();
+  if (draft.clearPassword) {
+    payload.clearOpensubtitlesPassword = true;
+  } else if (trimmedPassword.length > 0) {
+    payload.opensubtitlesPassword = trimmedPassword;
+  }
+
+  return payload;
 }

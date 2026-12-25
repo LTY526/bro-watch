@@ -163,6 +163,10 @@ export interface PublicSettings {
   userDigest: DigestScheduleConfig;
   suppressEmailIfReadInApp: boolean;
   notifyAdminOnDownloadFailed: boolean;
+  hasOpensubtitlesApiKey: boolean;
+  opensubtitlesUsername: string | null;
+  hasOpensubtitlesPassword: boolean;
+  subtitlePreferredLanguages: string[];
 }
 
 export interface SettingsResponse {
@@ -205,6 +209,29 @@ export interface UpdateSettingsPayload {
   userDigest?: Partial<DigestScheduleConfig>;
   suppressEmailIfReadInApp?: boolean;
   notifyAdminOnDownloadFailed?: boolean;
+  opensubtitlesApiKey?: string;
+  clearOpensubtitlesApiKey?: boolean;
+  opensubtitlesUsername?: string | null;
+  opensubtitlesPassword?: string;
+  clearOpensubtitlesPassword?: boolean;
+  subtitlePreferredLanguages?: string[];
+}
+
+export interface TestOpenSubtitlesPayload {
+  opensubtitlesApiKey?: string | null;
+  clearOpensubtitlesApiKey?: boolean;
+  opensubtitlesUsername?: string | null;
+  opensubtitlesPassword?: string | null;
+  clearOpensubtitlesPassword?: boolean;
+}
+
+export interface OpenSubtitlesTestResult {
+  ok: boolean;
+  authenticated?: boolean;
+  remaining?: number;
+  allowedDownloads?: number;
+  userLevel?: string;
+  error?: string;
 }
 
 export interface TestEmailPayload {
@@ -669,6 +696,12 @@ export interface DownloadsListResponse {
 
 export interface DownloadResponse {
   download: DownloadDTO;
+  subtitleWarnings?: SubtitleWarningDTO[];
+}
+
+export interface BatchDownloadResponse {
+  downloads: DownloadDTO[];
+  subtitleWarnings?: SubtitleWarningDTO[];
 }
 
 export interface LastDestinationInfo {
@@ -702,6 +735,7 @@ export interface EnqueueDownloadPayload {
   smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
   expectedBytes?: number | null;
+  subtitles?: SubtitleSelectionInput[];
 }
 
 export interface BatchEnqueueDownloadPayload {
@@ -949,6 +983,7 @@ export interface FulfillDispositionPayload {
   action: FulfillAction;
   stream?: FulfillStreamPayload;
   destination?: FulfillDestinationPayload;
+  subtitles?: SubtitleSelectionInput[];
   note?: string | null;
   reason?: string | null;
 }
@@ -962,6 +997,7 @@ export interface FulfillRequestPayload {
 export interface FulfillRequestResponse {
   request: RequestDTO;
   queuedDownloads: DownloadDTO[];
+  subtitleWarnings?: SubtitleWarningDTO[];
 }
 
 export interface FulfillExternalPayload {
@@ -980,4 +1016,195 @@ export interface DeclineRequestPayload {
 export interface ReopenRequestPayload {
   expectedVersion?: number;
   requestItemIds?: number[];
+}
+
+/* ---------- Subtitles (server/src/routes/subtitles.ts) ---------- */
+
+export type SubtitleProviderId = 'opensubtitles';
+
+export interface SubtitleQuotaInfo {
+  remaining: number | null;
+  resetTimeUtc: string | null;
+  allowedDownloads?: number | null;
+  userLevel?: string | null;
+}
+
+export interface ExistingSidecarSubtitleDTO {
+  filename: string;
+  language: string | null;
+  extension: string;
+}
+
+export type DownloadSubtitleStatus = 'staged' | 'moved' | 'failed';
+
+export interface StagedSubtitleDTO {
+  id: number;
+  provider: string;
+  providerFileId: string;
+  language: string;
+  extension: string;
+  releaseName: string | null;
+  status: DownloadSubtitleStatus;
+  finalPath: string | null;
+  errorMessage: string | null;
+}
+
+export type SubtitleTargetSource = 'downloading' | 'jellyfin' | 'local';
+
+export interface SubtitleTargetDTO {
+  targetKey: string;
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  season: number | null;
+  episode: number | null;
+  multiEpisodeRange?: { start: number; end: number };
+  source: SubtitleTargetSource;
+  downloadId: number | null;
+  downloadStatus: DownloadStatus | null;
+  videoPath: string | null;
+  videoFilename: string | null;
+  pathResolved: boolean;
+  pathResolutionReason?: string;
+  existingSubtitles: ExistingSidecarSubtitleDTO[];
+  stagedSubtitles: StagedSubtitleDTO[];
+}
+
+export interface SubtitleTargetsResponse {
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  hasConfiguredProvider: boolean;
+  preferredLanguages: string[];
+  targets: SubtitleTargetDTO[];
+  jellyfinWarning?: string;
+}
+
+export interface SubtitleCandidateDTO {
+  provider: string;
+  providerFileId: string;
+  fileName: string;
+  release: string;
+  language: string;
+  extension: string;
+  downloadCount: number;
+  rating: number;
+  fromTrusted: boolean;
+  hearingImpaired: boolean;
+  foreignPartsOnly: boolean;
+  aiTranslated: boolean;
+  machineTranslated: boolean;
+  fps: number | null;
+  uploader: string | null;
+  matchScore: number;
+  bestMatch: boolean;
+}
+
+export interface SubtitleSearchRequestPayload {
+  mediaType: CatalogMediaType;
+  imdbId?: string;
+  season?: number;
+  episode?: number;
+  query?: string;
+  matchImdb?: boolean;
+  languages?: string[];
+  videoFilename?: string;
+}
+
+export interface SubtitleSearchResponse {
+  provider: string;
+  languages: string[];
+  matchImdb: boolean;
+  queryUsed: string | null;
+  results: SubtitleCandidateDTO[];
+}
+
+export interface BatchSubtitleEpisodeInput {
+  episode: number;
+  videoFilename?: string;
+  targetKey?: string;
+  downloadId?: number;
+  videoPath?: string;
+}
+
+export interface BatchSubtitleMatchRequestPayload {
+  imdbId: string;
+  season: number;
+  languages?: string[];
+  releaseHint?: string;
+  matchImdb?: boolean;
+  episodes: BatchSubtitleEpisodeInput[];
+}
+
+export interface BatchSubtitleEpisodeResult {
+  episode: number;
+  targetKey?: string;
+  matchedSubtitle: SubtitleCandidateDTO | null;
+  matchedByLanguage: Record<string, SubtitleCandidateDTO | null>;
+  alternatives: SubtitleCandidateDTO[];
+  error?: string;
+}
+
+export interface BatchSubtitleMatchResponse {
+  provider: string;
+  imdbId: string;
+  season: number;
+  languages: string[];
+  results: BatchSubtitleEpisodeResult[];
+  totalMatched: number;
+  quota: SubtitleQuotaInfo;
+}
+
+export interface SubtitleSelectionInput {
+  provider?: SubtitleProviderId;
+  providerFileId: string;
+  language: string;
+  releaseName?: string | null;
+}
+
+export interface SubtitleWarningDTO {
+  downloadId?: number;
+  requestItemId?: number;
+  provider: string;
+  providerFileId: string;
+  language: string;
+  code: string;
+  message: string;
+}
+
+export interface DownloadSubtitleItemPayload {
+  provider?: SubtitleProviderId;
+  providerFileId: string;
+  language: string;
+  releaseName?: string | null;
+  videoPath?: string;
+  downloadId?: number;
+}
+
+export interface BatchDownloadSubtitlesPayload {
+  items: DownloadSubtitleItemPayload[];
+}
+
+export interface DownloadSubtitleItemResult {
+  status: 'saved' | 'staged' | 'failed';
+  provider: string;
+  providerFileId: string;
+  language: string;
+  extension?: string;
+  downloadId?: number;
+  finalPath?: string;
+  filename?: string;
+  stagedPath?: string;
+  deduplicated?: boolean;
+  error?: string;
+  code?: string;
+}
+
+export interface SingleSubtitleDownloadResponse {
+  result: DownloadSubtitleItemResult;
+  quota: SubtitleQuotaInfo;
+}
+
+export interface BatchSubtitleDownloadResponse {
+  results: DownloadSubtitleItemResult[];
+  warnings: SubtitleWarningDTO[];
+  quota: SubtitleQuotaInfo;
 }

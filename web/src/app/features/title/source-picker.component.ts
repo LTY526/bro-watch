@@ -13,11 +13,17 @@ import {
   lucideAlertCircle,
   lucideAlertTriangle,
   lucideCheck,
+  lucideCheckCircle2,
+  lucideChevronDown,
+  lucideChevronUp,
   lucideDownload,
   lucideFolder,
   lucideLanguages,
   lucideRefreshCw,
   lucideSearch,
+  lucideShieldCheck,
+  lucideSparkles,
+  lucideStar,
   lucideSubtitles,
   lucideVolume2,
   lucideX,
@@ -32,10 +38,11 @@ import { ApiError, ApiService, createIdempotencyKey } from '../../core/api.servi
 import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
+  BatchDownloadResponse,
   BatchMatchResponse,
+  BatchSubtitleMatchResponse,
   CatalogMediaType,
   CollisionPolicy,
-  DownloadDTO,
   DownloadResponse,
   FulfillAction,
   FulfillRequestResponse,
@@ -50,6 +57,10 @@ import type {
   SourcePickerPreferencesResponse,
   SourcePickerResolution,
   StreamsResponse,
+  SubtitleCandidateDTO,
+  SubtitleQuotaInfo,
+  SubtitleSearchResponse,
+  SubtitleWarningDTO,
   UpdateSourcePickerPreferencesPayload,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
@@ -80,6 +91,31 @@ import {
   sliceVisibleStreams,
   writeLocalSourcePickerPreferences,
 } from './source-picker.utils';
+
+import {
+  type BatchSubtitleEpisodeDescriptor,
+  type BatchSubtitleRow,
+  MAX_ATTACHED_SUBTITLES_PER_DOWNLOAD,
+  buildBatchSubtitleMatchPayload,
+  buildBatchSubtitleSelectionsMap,
+  buildSubtitleSearchPayload,
+  candidateSelectionKey,
+  countBatchSelectedSubtitles,
+  createBatchSubtitleRows,
+  evaluateSubtitleQuotaGuard,
+  formatSubtitleLanguageCode,
+  formatSubtitleWarningsSummary,
+  getAlternativesForLanguage,
+  getSubtitleLanguageName,
+  resolveAvailableLanguageChoices,
+  resolveInitialSubtitleLanguages,
+  swapBatchSubtitleSelection,
+  toSubtitleSelectionInputs,
+  toggleSubtitleCandidateSelection,
+  toggleSubtitleLanguageSelection,
+  validateBatchSubtitleMatchInput,
+  validateSubtitleSearchInput,
+} from './subtitle-picker.utils';
 
 export interface SourcePickerContext {
   mediaType: CatalogMediaType;
@@ -112,11 +148,17 @@ export interface SourcePickerContext {
       lucideAlertTriangle,
       lucideAlertCircle,
       lucideCheck,
+      lucideCheckCircle2,
+      lucideChevronDown,
+      lucideChevronUp,
       lucideDownload,
       lucideFolder,
       lucideLanguages,
       lucideRefreshCw,
       lucideSearch,
+      lucideShieldCheck,
+      lucideSparkles,
+      lucideStar,
       lucideSubtitles,
       lucideVolume2,
       lucideX,
@@ -607,6 +649,17 @@ export interface SourcePickerContext {
                                 UNCACHED
                               </span>
                             }
+                            @let epSubCodes = batchEpisodeSubtitleCodes(row.season, row.episode);
+                            @if (row.action === 'download' && epSubCodes.length > 0) {
+                              <span
+                                hlmBadge
+                                variant="secondary"
+                                class="gap-1 bg-cyan-500/15 font-mono text-[10px] text-cyan-600 dark:text-cyan-400"
+                              >
+                                <ng-icon name="lucideSubtitles" size="10" />
+                                SUB: {{ epSubCodes.join(', ') }}
+                              </span>
+                            }
                           </div>
 
                           @if (row.selectedStream; as sel) {
@@ -867,6 +920,375 @@ export interface SourcePickerContext {
                 </div>
               }
             </div>
+
+            <!-- Optional Collapsible Subtitle Section (Step 1 Single OR Step 2 Batch Review) -->
+            @if (!isMultiEpisode() || step() === 'review') {
+              <div class="rounded-xl border border-border bg-muted/20">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition hover:bg-muted/40"
+                  [attr.aria-expanded]="subtitlesPanelOpen()"
+                  (click)="toggleSubtitlesPanel()"
+                >
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <ng-icon name="lucideSubtitles" size="15" class="accent-text shrink-0" />
+                    <span class="text-sm font-semibold text-foreground">
+                      Also find subtitles (optional)
+                    </span>
+                    @if (!isMultiEpisode() && selectedSingleSubtitles().length > 0) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        {{ selectedSingleSubtitles().length }} SELECTED
+                      </span>
+                    } @else if (step() === 'review' && batchSubtitleEnabled() && selectedBatchSubtitleCount() > 0) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        {{ selectedBatchSubtitleCount() }} MATCHED
+                      </span>
+                    }
+                  </div>
+                  <ng-icon
+                    [name]="subtitlesPanelOpen() ? 'lucideChevronUp' : 'lucideChevronDown'"
+                    size="15"
+                    class="shrink-0 text-muted-foreground"
+                  />
+                </button>
+
+                @if (subtitlesPanelOpen()) {
+                  <div class="space-y-3 border-t border-border/70 p-4">
+                    @if (!hasOpensubtitlesConfigured()) {
+                      <div hlmAlert class="border-amber-500/40 bg-amber-500/10">
+                        <ng-icon name="lucideAlertTriangle" size="15" class="text-amber-500" />
+                        <p hlmAlertDescription class="text-xs">
+                          OpenSubtitles is not configured yet. Add your OpenSubtitles API key under <strong>Settings → Subtitles</strong> to attach subtitles during downloads.
+                        </p>
+                      </div>
+                    } @else if (!isMultiEpisode()) {
+                      <!-- Step 1: Movie or Single-Episode Subtitle Search -->
+                      <p class="text-xs text-muted-foreground">
+                        Selected subtitles are fetched immediately and staged alongside your download, then moved as
+                        <code class="font-mono text-foreground">&lt;videoStem&gt;.&lt;lang&gt;.&lt;ext&gt;</code>
+                        when the video finishes (collisions use <code class="font-mono text-foreground">.2.&lt;lang&gt;.&lt;ext&gt;</code>).
+                      </p>
+
+                      <div class="flex flex-wrap items-center gap-2">
+                        <div class="relative min-w-[200px] flex-1">
+                          <ng-icon
+                            name="lucideSearch"
+                            size="13"
+                            class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+                          />
+                          <input
+                            hlmInput
+                            aria-label="Subtitle search term"
+                            class="h-8 w-full pl-8 text-xs"
+                            placeholder="Optional search term (blank uses IMDb ID)…"
+                            [value]="subSearchQuery()"
+                            (input)="subSearchQuery.set($any($event.target).value); subSearchError.set(null)"
+                            (keydown.enter)="searchSingleSubtitles()"
+                          />
+                        </div>
+
+                        <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                          <hlm-switch
+                            aria-label="Match IMDb ID for subtitles"
+                            [checked]="subMatchImdb()"
+                            (checkedChange)="subMatchImdb.set($event); subSearchError.set(null)"
+                          />
+                          Match IMDb ID
+                        </label>
+
+                        <button
+                          hlmBtn
+                          type="button"
+                          size="sm"
+                          class="h-8"
+                          [disabled]="subSearching()"
+                          (click)="searchSingleSubtitles()"
+                        >
+                          <ng-icon name="lucideSearch" size="13" />
+                          {{ subSearching() ? 'Searching…' : 'Search' }}
+                        </button>
+                      </div>
+
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                          <ng-icon name="lucideLanguages" size="12" />
+                          Languages:
+                        </span>
+                        @for (lang of subLanguageChoices(); track lang) {
+                          @let active = subSelectedLanguages().includes(lang);
+                          <button
+                            hlmBtn
+                            type="button"
+                            size="xs"
+                            class="h-6 rounded-full px-2.5 font-mono text-[11px]"
+                            [variant]="active ? 'default' : 'outline'"
+                            [title]="subLanguageName(lang)"
+                            (click)="toggleSubLanguage(lang)"
+                          >
+                            {{ formatSubLang(lang) }}
+                          </button>
+                        }
+                      </div>
+
+                      @if (subSearchError()) {
+                        <div hlmAlert variant="destructive">
+                          <ng-icon name="lucideAlertCircle" size="15" />
+                          <p hlmAlertDescription class="text-xs">{{ subSearchError() }}</p>
+                        </div>
+                      }
+
+                      @if (subSearching()) {
+                        <div class="flex items-center justify-center gap-2 rounded-lg border border-border bg-background/60 py-6 text-xs text-muted-foreground">
+                          <ng-icon name="lucideRefreshCw" size="14" class="animate-spin" />
+                          Searching OpenSubtitles…
+                        </div>
+                      } @else if (subHasSearched()) {
+                        @if (subSearchResults().length === 0) {
+                          <div class="rounded-lg border border-dashed border-border bg-background/50 px-3 py-5 text-center text-xs text-muted-foreground">
+                            No subtitles matched. Try editing the search term or turning off <strong>Match IMDb ID</strong>.
+                          </div>
+                        } @else {
+                          <div class="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+                            @for (cand of subSearchResults(); track subCandidateKey(cand)) {
+                              @let picked = isSingleSubSelected(cand);
+                              <div
+                                class="flex cursor-pointer items-start gap-2.5 rounded-lg border p-2.5 transition"
+                                [class]="
+                                  picked
+                                    ? 'border-ring bg-accent/25 ring-1 ring-ring/50'
+                                    : 'border-border bg-background/60 hover:border-ring/50'
+                                "
+                                (click)="toggleSingleSubtitle(cand)"
+                              >
+                                <div class="pt-0.5" (click)="$event.stopPropagation()">
+                                  <hlm-checkbox
+                                    [checked]="picked"
+                                    (checkedChange)="toggleSingleSubtitle(cand)"
+                                  />
+                                </div>
+                                <div class="min-w-0 flex-1 space-y-1">
+                                  <div class="flex flex-wrap items-center gap-1">
+                                    <span hlmBadge class="font-mono text-[10px]">{{ formatSubLang(cand.language) }}</span>
+                                    <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                                      {{ cand.extension.replace('.', '').toUpperCase() }}
+                                    </span>
+                                    @if (cand.bestMatch) {
+                                      <span
+                                        hlmBadge
+                                        variant="secondary"
+                                        class="gap-1 bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                                      >
+                                        <ng-icon name="lucideSparkles" size="10" />
+                                        BEST MATCH
+                                      </span>
+                                    }
+                                    @if (cand.fromTrusted) {
+                                      <span
+                                        hlmBadge
+                                        variant="secondary"
+                                        class="gap-1 bg-cyan-500/15 font-mono text-[10px] text-cyan-600 dark:text-cyan-400"
+                                      >
+                                        <ng-icon name="lucideShieldCheck" size="10" />
+                                        TRUSTED
+                                      </span>
+                                    }
+                                    @if (cand.hearingImpaired) {
+                                      <span hlmBadge variant="outline" class="font-mono text-[10px]">HI</span>
+                                    }
+                                    @if (cand.aiTranslated) {
+                                      <span
+                                        hlmBadge
+                                        variant="secondary"
+                                        class="bg-amber-500/15 font-mono text-[10px] text-amber-600 dark:text-amber-400"
+                                      >
+                                        AI
+                                      </span>
+                                    }
+                                  </div>
+                                  <div class="break-all font-mono text-[11.5px] text-foreground">
+                                    {{ cand.release || cand.fileName }}
+                                  </div>
+                                  <div class="flex flex-wrap items-center gap-2.5 text-[10.5px] text-muted-foreground">
+                                    <span>{{ cand.downloadCount.toLocaleString() }} downloads</span>
+                                    @if (cand.rating > 0) {
+                                      <span class="inline-flex items-center gap-0.5">
+                                        <ng-icon name="lucideStar" size="10" class="text-amber-500" />
+                                        {{ cand.rating.toFixed(1) }}
+                                      </span>
+                                    }
+                                    @if (cand.matchScore > 0) {
+                                      <span class="font-mono">Score {{ cand.matchScore }}</span>
+                                    }
+                                  </div>
+                                </div>
+                              </div>
+                            }
+                          </div>
+                        }
+                      }
+                    } @else {
+                      <!-- Step 2: Multi-Episode Series Batch Subtitle Matching -->
+                      <div class="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3 py-2.5">
+                        <div>
+                          <div class="text-xs font-semibold text-foreground">
+                            Attach Subtitles to Queued Episodes
+                          </div>
+                          <p class="text-[11px] text-muted-foreground">
+                            Runs throttled OpenSubtitles matching for episodes set to <strong>Download</strong>. Video downloads still succeed even if a subtitle fails or quota runs out.
+                          </p>
+                        </div>
+                        <hlm-switch
+                          aria-label="Toggle batch subtitle matching"
+                          [checked]="batchSubtitleEnabled()"
+                          (checkedChange)="onBatchSubtitleToggle($event)"
+                        />
+                      </div>
+
+                      @if (batchSubtitleEnabled()) {
+                        <div class="flex flex-wrap items-center gap-2">
+                          <input
+                            hlmInput
+                            aria-label="Optional subtitle release hint"
+                            class="h-8 min-w-[200px] flex-1 text-xs"
+                            placeholder="Optional release hint (e.g. FLUX, WEB-DL)…"
+                            [value]="batchSubReleaseHint()"
+                            (input)="batchSubReleaseHint.set($any($event.target).value); batchSubError.set(null)"
+                          />
+                          <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                            <hlm-switch
+                              aria-label="Match IMDb ID for batch subtitles"
+                              [checked]="batchSubMatchImdb()"
+                              (checkedChange)="batchSubMatchImdb.set($event); batchSubError.set(null)"
+                            />
+                            Match IMDb ID
+                          </label>
+                          <button
+                            hlmBtn
+                            type="button"
+                            size="sm"
+                            class="h-8"
+                            [disabled]="batchSubMatching() || batchDownloadCount() === 0"
+                            (click)="runBatchSubtitleMatch()"
+                          >
+                            <ng-icon name="lucideRefreshCw" size="13" [class.animate-spin]="batchSubMatching()" />
+                            {{
+                              batchSubMatching()
+                                ? 'Matching…'
+                                : 'Match Subtitles (' + batchDownloadCount() + ')'
+                            }}
+                          </button>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                            <ng-icon name="lucideLanguages" size="12" />
+                            Languages:
+                          </span>
+                          @for (lang of subLanguageChoices(); track lang) {
+                            @let active = subSelectedLanguages().includes(lang);
+                            <button
+                              hlmBtn
+                              type="button"
+                              size="xs"
+                              class="h-6 rounded-full px-2.5 font-mono text-[11px]"
+                              [variant]="active ? 'default' : 'outline'"
+                              [title]="subLanguageName(lang)"
+                              (click)="toggleSubLanguage(lang)"
+                            >
+                              {{ formatSubLang(lang) }}
+                            </button>
+                          }
+                        </div>
+
+                        @if (batchSubError()) {
+                          <div hlmAlert variant="destructive">
+                            <ng-icon name="lucideAlertCircle" size="15" />
+                            <p hlmAlertDescription class="text-xs">{{ batchSubError() }}</p>
+                          </div>
+                        }
+
+                        @if (batchSubQuotaGuard(); as guard) {
+                          @if (guard.remaining !== null) {
+                            <div
+                              hlmAlert
+                              [variant]="guard.severity === 'danger' ? 'destructive' : 'default'"
+                              [class]="
+                                guard.severity === 'warning'
+                                  ? 'border-amber-500/40 bg-amber-500/10'
+                                  : guard.severity === 'ok'
+                                    ? 'border-emerald-500/30 bg-emerald-500/10'
+                                    : ''
+                              "
+                            >
+                              <ng-icon
+                                [name]="guard.severity === 'danger' ? 'lucideAlertCircle' : guard.severity === 'warning' ? 'lucideAlertTriangle' : 'lucideCheckCircle2'"
+                                size="15"
+                                [class]="guard.severity === 'warning' ? 'text-amber-500' : guard.severity === 'ok' ? 'text-emerald-500' : ''"
+                              />
+                              <h4 hlmAlertTitle>Daily Quota Guard</h4>
+                              <p hlmAlertDescription class="text-xs">{{ guard.summaryText }}</p>
+                            </div>
+                          }
+                        }
+
+                        @if (activeBatchSubRows().length > 0) {
+                          <div class="max-h-60 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-background/60">
+                            @for (row of activeBatchSubRows(); track row.rowKey) {
+                              <div class="space-y-1.5 px-3 py-2">
+                                <div class="flex flex-wrap items-center justify-between gap-2">
+                                  <span class="font-mono text-xs font-semibold text-foreground">
+                                    {{ formatEp(row.season, row.episode) }}
+                                  </span>
+                                  @if (row.error) {
+                                    <span class="text-xs text-destructive">{{ row.error }}</span>
+                                  }
+                                </div>
+                                <div class="space-y-1">
+                                  @for (lang of batchSubMatchedLanguages(); track lang) {
+                                    @let alts = batchSubAlternatives(row, lang);
+                                    @let chosen = row.selectedByLanguage[lang];
+                                    <div class="flex flex-wrap items-center gap-1.5">
+                                      <span hlmBadge variant="secondary" class="w-14 justify-center font-mono text-[10px]">
+                                        {{ formatSubLang(lang) }}
+                                      </span>
+                                      @if (alts.length > 0) {
+                                        <select
+                                          [attr.aria-label]="'Subtitle for ' + formatEp(row.season, row.episode) + ' ' + lang"
+                                          class="h-7 min-w-0 max-w-full flex-1 rounded-md border border-input bg-background px-2 font-mono text-[11px] text-foreground"
+                                          [value]="chosen ? chosen.providerFileId : ''"
+                                          (change)="swapBatchSubtitle(row.rowKey, lang, $any($event.target).value)"
+                                        >
+                                          <option value="">Skip ({{ formatSubLang(lang) }})</option>
+                                          @for (alt of alts; track alt.providerFileId) {
+                                            <option [value]="alt.providerFileId">
+                                              {{ alt.bestMatch ? '★ ' : '' }}{{ alt.release || alt.fileName }} ({{ alt.extension }}{{ alt.hearingImpaired ? ', HI' : '' }}{{ alt.aiTranslated ? ', AI' : '' }})
+                                            </option>
+                                          }
+                                        </select>
+                                      } @else {
+                                        <span class="text-[11px] text-muted-foreground">No match</span>
+                                      }
+                                    </div>
+                                  }
+                                </div>
+                              </div>
+                            }
+                          </div>
+                        }
+                      }
+                    }
+                  </div>
+                }
+              </div>
+            }
           </div>
 
           <!-- Footer -->
@@ -1068,11 +1490,32 @@ export class SourcePickerComponent {
   protected readonly fallbackReason = signal<string>('');
   protected readonly triggerJellyfinRefresh = signal<boolean>(false);
 
+  // Optional subtitle attachment state (Step 1 single & Step 2 batch)
+  protected readonly subtitlesPanelOpen = signal<boolean>(false);
+  protected readonly subSelectedLanguages = signal<string[]>(['en', 'zh-cn', 'zh-tw']);
+  protected readonly subSearchQuery = signal<string>('');
+  protected readonly subMatchImdb = signal<boolean>(true);
+  protected readonly subSearching = signal<boolean>(false);
+  protected readonly subHasSearched = signal<boolean>(false);
+  protected readonly subSearchError = signal<string | null>(null);
+  protected readonly subSearchResults = signal<SubtitleCandidateDTO[]>([]);
+  protected readonly selectedSingleSubtitles = signal<SubtitleCandidateDTO[]>([]);
+
+  protected readonly batchSubtitleEnabled = signal<boolean>(false);
+  protected readonly batchSubReleaseHint = signal<string>('');
+  protected readonly batchSubMatchImdb = signal<boolean>(true);
+  protected readonly batchSubMatching = signal<boolean>(false);
+  protected readonly batchSubError = signal<string | null>(null);
+  protected readonly batchSubRows = signal<BatchSubtitleRow[]>([]);
+  protected readonly batchSubMatchedLanguages = signal<string[]>([]);
+  protected readonly batchSubQuota = signal<SubtitleQuotaInfo | null>(null);
+
   private activeContextKey: string | null = null;
   private contextInitSeq = 0;
   private streamsReqSeq = 0;
   private previewReqSeq = 0;
   private prefsSaveSeq = 0;
+  private subSearchSeq = 0;
   private userEditedPrefFields = new Set<SourcePickerPreferenceField>();
 
   protected readonly seasonGroups = computed(() => {
@@ -1196,6 +1639,36 @@ export class SourcePickerComponent {
     ),
   );
 
+  protected readonly hasOpensubtitlesConfigured = computed(() =>
+    Boolean(this.settings()?.hasOpensubtitlesApiKey),
+  );
+
+  protected readonly subLanguageChoices = computed(() =>
+    resolveAvailableLanguageChoices(
+      this.settings()?.subtitlePreferredLanguages,
+      this.subSelectedLanguages(),
+    ),
+  );
+
+  protected readonly activeBatchSubRows = computed<BatchSubtitleRow[]>(() => {
+    const downloadableKeys = new Set(
+      this.allBatchRows()
+        .filter((row) => row.action === 'download' && Boolean(row.selectedStream?.url))
+        .map((row) => `${row.season}:${row.episode}`),
+    );
+    return this.batchSubRows().filter((row) =>
+      downloadableKeys.has(`${row.season}:${row.episode}`),
+    );
+  });
+
+  protected readonly selectedBatchSubtitleCount = computed(() =>
+    countBatchSelectedSubtitles(this.activeBatchSubRows(), this.batchSubMatchedLanguages()),
+  );
+
+  protected readonly batchSubQuotaGuard = computed(() =>
+    evaluateSubtitleQuotaGuard(this.selectedBatchSubtitleCount(), this.batchSubQuota()),
+  );
+
   protected readonly canProceedAnchor = computed(() => {
     const stream = this.selectedStream();
     if (!stream || !stream.playable || !stream.url) return false;
@@ -1266,6 +1739,206 @@ export class SourcePickerComponent {
 
   protected formatMetadataSummary(stream: ParsedStreamDTO): string | null {
     return formatStreamMetadataSummary(stream);
+  }
+
+  protected formatSubLang(code: string): string {
+    return formatSubtitleLanguageCode(code);
+  }
+
+  protected subLanguageName(code: string): string {
+    return getSubtitleLanguageName(code);
+  }
+
+  protected subCandidateKey(cand: SubtitleCandidateDTO): string {
+    return candidateSelectionKey(cand);
+  }
+
+  protected isSingleSubSelected(cand: SubtitleCandidateDTO): boolean {
+    const key = candidateSelectionKey(cand);
+    return this.selectedSingleSubtitles().some((item) => candidateSelectionKey(item) === key);
+  }
+
+  protected batchSubAlternatives(row: BatchSubtitleRow, lang: string): SubtitleCandidateDTO[] {
+    return getAlternativesForLanguage(row, lang);
+  }
+
+  protected batchEpisodeSubtitleCodes(season: number, episode: number): string[] {
+    if (!this.batchSubtitleEnabled()) return [];
+    const matchedLangs = this.batchSubMatchedLanguages();
+    if (matchedLangs.length === 0) return [];
+    const row = this.activeBatchSubRows().find(
+      (item) => item.season === season && item.episode === episode,
+    );
+    if (!row) return [];
+    const codes: string[] = [];
+    for (const lang of matchedLangs) {
+      if (row.selectedByLanguage[lang]) {
+        codes.push(formatSubtitleLanguageCode(lang));
+      }
+    }
+    return codes;
+  }
+
+  protected toggleSubtitlesPanel(): void {
+    const next = !this.subtitlesPanelOpen();
+    this.subtitlesPanelOpen.set(next);
+    if (
+      next &&
+      !this.isMultiEpisode() &&
+      this.hasOpensubtitlesConfigured() &&
+      !this.subHasSearched() &&
+      !this.subSearching()
+    ) {
+      void this.searchSingleSubtitles();
+    }
+  }
+
+  protected toggleSubLanguage(code: string): void {
+    this.subSelectedLanguages.update((prev) => toggleSubtitleLanguageSelection(prev, code));
+    this.subSearchError.set(null);
+    this.batchSubError.set(null);
+  }
+
+  protected toggleSingleSubtitle(cand: SubtitleCandidateDTO): void {
+    this.selectedSingleSubtitles.update((prev) =>
+      toggleSubtitleCandidateSelection(prev, cand, MAX_ATTACHED_SUBTITLES_PER_DOWNLOAD),
+    );
+  }
+
+  protected onBatchSubtitleToggle(enabled: boolean): void {
+    this.batchSubtitleEnabled.set(enabled);
+    this.batchSubError.set(null);
+    if (!enabled) {
+      this.batchSubRows.set([]);
+      this.batchSubMatchedLanguages.set([]);
+    }
+  }
+
+  protected swapBatchSubtitle(rowKey: string, language: string, providerFileId: string): void {
+    this.batchSubRows.update((rows) =>
+      swapBatchSubtitleSelection(rows, rowKey, language, providerFileId),
+    );
+  }
+
+  protected async searchSingleSubtitles(): Promise<void> {
+    const ctx = this.context();
+    if (!ctx || !this.hasOpensubtitlesConfigured()) return;
+
+    const validationError = validateSubtitleSearchInput({
+      matchImdb: this.subMatchImdb(),
+      imdbId: ctx.imdbId,
+      query: this.subSearchQuery(),
+      languages: this.subSelectedLanguages(),
+    });
+    if (validationError) {
+      this.subSearchError.set(validationError);
+      return;
+    }
+
+    const seq = ++this.subSearchSeq;
+    this.subSearching.set(true);
+    this.subSearchError.set(null);
+
+    try {
+      const ep = ctx.mediaType === 'series' ? ctx.episodes[0] : null;
+      const payload = buildSubtitleSearchPayload({
+        mediaType: ctx.mediaType,
+        imdbId: ctx.imdbId,
+        season: ep ? ep.season : null,
+        episode: ep ? ep.episode : null,
+        query: this.subSearchQuery(),
+        matchImdb: this.subMatchImdb(),
+        languages: this.subSelectedLanguages(),
+        videoFilename: this.selectedStream()?.filename ?? null,
+      });
+
+      const res = await this.api.post<SubtitleSearchResponse>('/api/subtitles/search', payload);
+      if (seq !== this.subSearchSeq) return;
+      this.subSearchResults.set(res.results);
+      this.subHasSearched.set(true);
+    } catch (err) {
+      if (seq !== this.subSearchSeq) return;
+      this.subSearchResults.set([]);
+      this.subHasSearched.set(true);
+      this.subSearchError.set(
+        err instanceof ApiError ? err.message : 'Subtitle search failed.',
+      );
+    } finally {
+      if (seq === this.subSearchSeq) {
+        this.subSearching.set(false);
+      }
+    }
+  }
+
+  protected async runBatchSubtitleMatch(): Promise<void> {
+    const ctx = this.context();
+    if (!ctx || !this.hasOpensubtitlesConfigured() || this.batchSubMatching()) return;
+
+    const downloadableRows = this.allBatchRows().filter(
+      (row) => row.action === 'download' && Boolean(row.selectedStream?.url),
+    );
+
+    const validationError = validateBatchSubtitleMatchInput({
+      imdbId: ctx.imdbId,
+      languages: this.subSelectedLanguages(),
+      matchImdb: this.batchSubMatchImdb(),
+      releaseHint: this.batchSubReleaseHint(),
+      episodesCount: downloadableRows.length,
+    });
+    if (validationError) {
+      this.batchSubError.set(validationError);
+      return;
+    }
+
+    // Group downloadable rows by season since POST /api/subtitles/batch-match is per-season
+    const bySeason = new Map<number, BatchSubtitleEpisodeDescriptor[]>();
+    for (const row of downloadableRows) {
+      const list = bySeason.get(row.season) ?? [];
+      list.push({
+        season: row.season,
+        episode: row.episode,
+        episodeTitle: row.episodeTitle,
+        videoFilename: row.selectedStream?.filename ?? null,
+      });
+      bySeason.set(row.season, list);
+    }
+
+    this.batchSubMatching.set(true);
+    this.batchSubError.set(null);
+
+    try {
+      const combinedRows: BatchSubtitleRow[] = [];
+      let matchedLangs: string[] = [];
+      let latestQuota: SubtitleQuotaInfo | null = null;
+
+      for (const [season, descriptors] of bySeason.entries()) {
+        const payload = buildBatchSubtitleMatchPayload({
+          imdbId: ctx.imdbId,
+          season,
+          languages: this.subSelectedLanguages(),
+          releaseHint: this.batchSubReleaseHint(),
+          matchImdb: this.batchSubMatchImdb(),
+          episodes: descriptors,
+        });
+        const res = await this.api.post<BatchSubtitleMatchResponse>(
+          '/api/subtitles/batch-match',
+          payload,
+        );
+        matchedLangs = res.languages;
+        latestQuota = res.quota;
+        combinedRows.push(...createBatchSubtitleRows(descriptors, res));
+      }
+
+      this.batchSubMatchedLanguages.set(matchedLangs);
+      this.batchSubQuota.set(latestQuota);
+      this.batchSubRows.set(combinedRows);
+    } catch (err) {
+      this.batchSubError.set(
+        err instanceof ApiError ? err.message : 'Batch subtitle matching failed.',
+      );
+    } finally {
+      this.batchSubMatching.set(false);
+    }
   }
 
   protected matchedCountForSeason(season: number): number {
@@ -1548,17 +2221,27 @@ export class SourcePickerComponent {
     this.submitError.set(null);
 
     try {
+      const attachedSingleSubtitles = toSubtitleSelectionInputs(this.selectedSingleSubtitles());
+
       if (ctx.requestId) {
         const targetItemId = ctx.episodes[0]?.requestItemId;
         if (!targetItemId) {
           throw new Error('Request item ID is missing for fulfillment.');
         }
 
+        const singleSeason =
+          ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : -1;
+        const singleEpisode = ctx.mediaType === 'series' ? (ctx.episodes[0]?.episode ?? 1) : -1;
+        const singleSubMap =
+          attachedSingleSubtitles.length > 0
+            ? new Map([[`${singleSeason}:${singleEpisode}`, attachedSingleSubtitles]])
+            : undefined;
+
         const payload = buildFulfillRequestPayload(
           [
             {
-              season: ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : -1,
-              episode: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episode ?? 1) : -1,
+              season: singleSeason,
+              episode: singleEpisode,
               episodeTitle: ctx.episodes[0]?.episodeTitle ?? ctx.title,
               requestItemId: targetItemId,
               confidence: 'high',
@@ -1575,6 +2258,7 @@ export class SourcePickerComponent {
             useJellyfinNaming: this.useJellyfinNaming(),
             smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
             collisionPolicy: this.collisionPolicy(),
+            subtitlesByEpisode: singleSubMap,
           },
         );
 
@@ -1586,6 +2270,7 @@ export class SourcePickerComponent {
         this.store.upsertRequest(res.request);
         void this.store.refreshDownloads();
         this.toast.success(`Queued download for ${ctx.title}`);
+        this.notifySubtitleWarnings(res.subtitleWarnings);
       } else {
         const res = await this.api.post<DownloadResponse>('/api/downloads', {
           mediaType: ctx.mediaType,
@@ -1605,6 +2290,7 @@ export class SourcePickerComponent {
           smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
           expectedBytes: stream.sizeBytes ?? null,
+          ...(attachedSingleSubtitles.length > 0 ? { subtitles: attachedSingleSubtitles } : {}),
         });
         this.store.upsertDownload(res.download);
         if (res.download.requestId != null) {
@@ -1613,6 +2299,7 @@ export class SourcePickerComponent {
         } else {
           this.toast.success(`Queued ${ctx.title} for download`);
         }
+        this.notifySubtitleWarnings(res.subtitleWarnings);
       }
 
       this.completed.emit();
@@ -1634,6 +2321,13 @@ export class SourcePickerComponent {
 
     try {
       const rows = this.allBatchRows();
+      const batchSubtitlesMap =
+        this.batchSubtitleEnabled() && this.activeBatchSubRows().length > 0
+          ? buildBatchSubtitleSelectionsMap(
+              this.activeBatchSubRows(),
+              this.batchSubMatchedLanguages(),
+            )
+          : undefined;
 
       if (ctx.requestId) {
         const payload = buildFulfillRequestPayload(rows, {
@@ -1643,6 +2337,7 @@ export class SourcePickerComponent {
           smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
           triggerJellyfinRefresh: this.batchExternalCount() > 0 ? this.triggerJellyfinRefresh() : undefined,
+          subtitlesByEpisode: batchSubtitlesMap,
         });
 
         const res = await this.api.post<FulfillRequestResponse>(
@@ -1656,6 +2351,7 @@ export class SourcePickerComponent {
           `Applied fulfillment for ${ctx.title}`,
           `${res.queuedDownloads.length} download(s) queued`,
         );
+        this.notifySubtitleWarnings(res.subtitleWarnings);
       } else {
         const items = buildDirectDownloadPayloads(rows, {
           mediaType: ctx.mediaType,
@@ -1666,6 +2362,7 @@ export class SourcePickerComponent {
           useJellyfinNaming: this.useJellyfinNaming(),
           smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
+          subtitlesByEpisode: batchSubtitlesMap,
         });
 
         if (items.length === 0) {
@@ -1673,7 +2370,7 @@ export class SourcePickerComponent {
           return;
         }
 
-        const batchRes = await this.api.post<{ downloads?: DownloadDTO[] }>('/api/downloads', { items });
+        const batchRes = await this.api.post<BatchDownloadResponse>('/api/downloads', { items });
         void this.store.refreshDownloads();
         const linkedCount = (batchRes.downloads ?? []).filter((d) => d.requestId != null).length;
         if (linkedCount > 0) {
@@ -1685,6 +2382,7 @@ export class SourcePickerComponent {
         } else {
           this.toast.success(`Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`);
         }
+        this.notifySubtitleWarnings(batchRes.subtitleWarnings);
       }
 
       this.completed.emit();
@@ -1761,6 +2459,12 @@ export class SourcePickerComponent {
     } else {
       void this.submitSingle();
     }
+  }
+
+  private notifySubtitleWarnings(warnings?: readonly SubtitleWarningDTO[]): void {
+    const summary = formatSubtitleWarningsSummary(warnings);
+    if (!summary) return;
+    this.toast.warning('Video queued with subtitle warnings', summary);
   }
 
   private handleSubmitError(err: unknown): void {
@@ -1847,6 +2551,22 @@ export class SourcePickerComponent {
     this.pathPreview.set(null);
     this.rememberedDestinationDir.set(null);
     this.smartNaming.set(ctx.mediaType === 'series');
+    this.subtitlesPanelOpen.set(false);
+    this.subSearchQuery.set('');
+    this.subMatchImdb.set(true);
+    this.subSearching.set(false);
+    this.subHasSearched.set(false);
+    this.subSearchError.set(null);
+    this.subSearchResults.set([]);
+    this.selectedSingleSubtitles.set([]);
+    this.batchSubtitleEnabled.set(false);
+    this.batchSubReleaseHint.set('');
+    this.batchSubMatchImdb.set(true);
+    this.batchSubMatching.set(false);
+    this.batchSubError.set(null);
+    this.batchSubRows.set([]);
+    this.batchSubMatchedLanguages.set([]);
+    this.batchSubQuota.set(null);
 
     const userId = this.auth.user()?.id ?? null;
     const localPrefs = readLocalSourcePickerPreferences(userId);
@@ -1903,6 +2623,9 @@ export class SourcePickerComponent {
         this.settings.set(settingsRes.settings);
         this.useJellyfinNaming.set(settingsRes.settings.jellyfinNamingEnabled ?? true);
         this.triggerJellyfinRefresh.set(settingsRes.settings.jellyfinEnabled ?? false);
+        this.subSelectedLanguages.set(
+          resolveInitialSubtitleLanguages(settingsRes.settings.subtitlePreferredLanguages),
+        );
       } else {
         this.useJellyfinNaming.set(true);
       }

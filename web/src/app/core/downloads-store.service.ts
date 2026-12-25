@@ -62,6 +62,12 @@ const ACTIVE_STATUS_QUERY = 'queued,downloading,paused,validating,moving';
 
 const TERMINAL_STATUSES = new Set<DownloadStatus>(['completed', 'failed', 'cancelled']);
 
+export interface CompletedDownloadSignal {
+  seq: number;
+  downloadId: number | null;
+  imdbId: string | null;
+}
+
 interface DownloadProgressEventPayload {
   downloadId: number;
   requestId?: number | null;
@@ -70,6 +76,13 @@ interface DownloadProgressEventPayload {
   totalBytes: number;
   speedBytes: number;
   etaSeconds?: number | null;
+}
+
+interface DownloadCompletedEventPayload {
+  downloadId?: number;
+  requestId?: number | null;
+  requestItemId?: number | null;
+  destinationPath?: string;
 }
 
 interface CreditsUpdatedEventPayload {
@@ -153,6 +166,7 @@ export class DownloadsStoreService {
   readonly hiddenRequestCount = signal<number>(0);
   readonly requestsRevision = signal<number>(0);
   readonly downloadsHistoryRevision = signal<number>(0);
+  readonly lastCompletedDownload = signal<CompletedDownloadSignal | null>(null);
   readonly creditsRevision = signal<number>(0);
   readonly notificationsRevision = signal<number>(0);
   readonly connected = signal<boolean>(false);
@@ -230,6 +244,7 @@ export class DownloadsStoreService {
       this.notificationsError.set(null);
       this.pendingRequestCount.set(0);
       this.hiddenRequestCount.set(0);
+      this.lastCompletedDownload.set(null);
       this.queueState.reset();
     }
   }
@@ -657,8 +672,11 @@ export class DownloadsStoreService {
         'download.cancelled',
       ];
       for (const eventName of downloadLifecycleEvents) {
-        es.addEventListener(eventName, () => {
+        es.addEventListener(eventName, (event) => {
           if (gen !== this.connectionGeneration) return;
+          if (eventName === 'download.completed') {
+            this.handleDownloadCompleted(event);
+          }
           this.scheduleDownloadsRefresh();
           this.scheduleRequestsRefresh();
           if (eventName !== 'download.queued') {
@@ -816,6 +834,28 @@ export class DownloadsStoreService {
       this.removeRequestFromActiveCache(payload.requestId);
     }
     this.scheduleRequestsRefresh();
+  }
+
+  private handleDownloadCompleted(event: MessageEvent): void {
+    let payload: DownloadCompletedEventPayload | null = null;
+    try {
+      payload = JSON.parse(String(event.data)) as DownloadCompletedEventPayload;
+    } catch {
+      payload = null;
+    }
+    const downloadId =
+      payload && typeof payload.downloadId === 'number' && Number.isSafeInteger(payload.downloadId)
+        ? payload.downloadId
+        : null;
+    const matched =
+      downloadId !== null
+        ? this.downloads().find((item) => item.id === downloadId) ?? null
+        : null;
+    this.lastCompletedDownload.update((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      downloadId,
+      imdbId: matched?.imdbId ?? null,
+    }));
   }
 
   private handleDownloadProgress(event: MessageEvent): void {

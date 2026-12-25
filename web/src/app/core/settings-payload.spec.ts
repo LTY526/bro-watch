@@ -1,31 +1,39 @@
 import { describe, expect, it } from 'bun:test';
 import {
   DEFAULT_ADMIN_DIGEST,
+  DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
   DEFAULT_USER_DIGEST,
   MAX_ADMIN_EMAIL_RECIPIENTS,
+  MAX_SUBTITLE_PREFERRED_LANGUAGES,
   type NotificationsSettingsDraft,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildNotificationsSettingsUpdatePayload,
+  buildOpenSubtitlesUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
   buildTestEmailPayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  buildTestOpenSubtitlesPayload,
   formatSpeedLimitSetting,
   isValidDailyTime,
   isValidEmailAddress,
+  isValidSubtitleLanguageCode,
   normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
+  normalizeSubtitlePreferredLanguages,
   parseAdminEmailRecipientsInput,
   parseExcludedTagInput,
   parseSpeedLimit,
+  parseSubtitleLanguagesInput,
   slugifyRootId,
   speedLimitToKbps,
   validateDigestSchedule,
   validateNotificationsSettingsDraft,
+  validateOpenSubtitlesDraft,
   validateTestEmailDraft,
 } from './settings-payload';
 
@@ -553,5 +561,158 @@ describe('Notifications & Email Settings Validation and Payloads', () => {
     expect('smtpPass' in smtpClearPayload).toBe(false);
     expect('resendApiKey' in smtpClearPayload).toBe(false);
     expect('clearResendApiKey' in smtpClearPayload).toBe(false);
+  });
+});
+
+describe('OpenSubtitles Settings Validation and Payloads', () => {
+  it('validates, parses, and normalizes subtitle language codes cleanly', () => {
+    expect(DEFAULT_SUBTITLE_PREFERRED_LANGUAGES).toEqual(['en', 'zh-cn', 'zh-tw']);
+    expect(isValidSubtitleLanguageCode('en')).toBe(true);
+    expect(isValidSubtitleLanguageCode('ZH-CN')).toBe(true);
+    expect(isValidSubtitleLanguageCode('pt-br')).toBe(true);
+    expect(isValidSubtitleLanguageCode('a')).toBe(false);
+    expect(isValidSubtitleLanguageCode('en_US')).toBe(false);
+    expect(isValidSubtitleLanguageCode('../en')).toBe(false);
+
+    expect(parseSubtitleLanguagesInput(' EN, zh-CN ; bad_code ja\nEN ')).toEqual({
+      valid: ['en', 'zh-cn', 'ja'],
+      invalid: ['bad_code'],
+    });
+    expect(normalizeSubtitlePreferredLanguages([' EN ', 'zh-cn', 'en', 'invalid!'])).toEqual([
+      'en',
+      'zh-cn',
+    ]);
+  });
+
+  it('rejects invalid languages, >20 preferred languages, and multiline usernames', () => {
+    expect(
+      validateOpenSubtitlesDraft({
+        apiKeyInput: '',
+        clearApiKey: false,
+        username: 'user\nname',
+        passwordInput: '',
+        clearPassword: false,
+        preferredLanguages: ['en'],
+      }),
+    ).toContain('username');
+
+    expect(
+      validateOpenSubtitlesDraft({
+        apiKeyInput: '',
+        clearApiKey: false,
+        username: '',
+        passwordInput: '',
+        clearPassword: false,
+        preferredLanguages: ['en', 'bad_lang'],
+      }),
+    ).toContain('Invalid subtitle language code');
+
+    const tooMany = Array.from(
+      { length: MAX_SUBTITLE_PREFERRED_LANGUAGES + 1 },
+      (_, idx) => `l${String.fromCharCode(97 + (idx % 26))}-${String(idx).padStart(2, '0')}`,
+    );
+    expect(
+      validateOpenSubtitlesDraft({
+        apiKeyInput: '',
+        clearApiKey: false,
+        username: '',
+        passwordInput: '',
+        clearPassword: false,
+        preferredLanguages: tooMany,
+      }),
+    ).toContain(`At most ${MAX_SUBTITLE_PREFERRED_LANGUAGES}`);
+
+    expect(
+      validateOpenSubtitlesDraft({
+        apiKeyInput: '',
+        clearApiKey: false,
+        username: 'subber',
+        passwordInput: '',
+        clearPassword: false,
+        preferredLanguages: ['en', 'zh-cn', 'zh-tw'],
+      }),
+    ).toBeNull();
+  });
+
+  it('builds write-only OpenSubtitles PUT /api/settings payloads preserving blank secrets and enforcing clear* exclusivity', () => {
+    const preserved = buildOpenSubtitlesUpdatePayload({
+      apiKeyInput: '   ',
+      clearApiKey: false,
+      username: '  ',
+      passwordInput: '',
+      clearPassword: false,
+      preferredLanguages: ['EN', 'zh-cn', 'en'],
+    });
+    expect(preserved).toEqual({
+      opensubtitlesUsername: null,
+      subtitlePreferredLanguages: ['en', 'zh-cn'],
+    });
+    expect('opensubtitlesApiKey' in preserved).toBe(false);
+    expect('clearOpensubtitlesApiKey' in preserved).toBe(false);
+    expect('opensubtitlesPassword' in preserved).toBe(false);
+    expect('clearOpensubtitlesPassword' in preserved).toBe(false);
+
+    const setAll = buildOpenSubtitlesUpdatePayload({
+      apiKeyInput: '  dummy-os-key-value  ',
+      clearApiKey: false,
+      username: '  dummy-user  ',
+      passwordInput: '  dummy-pass-value  ',
+      clearPassword: false,
+      preferredLanguages: ['en', 'zh-tw'],
+    });
+    expect(setAll).toEqual({
+      opensubtitlesApiKey: 'dummy-os-key-value',
+      opensubtitlesUsername: 'dummy-user',
+      opensubtitlesPassword: 'dummy-pass-value',
+      subtitlePreferredLanguages: ['en', 'zh-tw'],
+    });
+
+    const cleared = buildOpenSubtitlesUpdatePayload({
+      apiKeyInput: 'dummy-ignored-key',
+      clearApiKey: true,
+      username: '',
+      passwordInput: 'dummy-ignored-pass',
+      clearPassword: true,
+      preferredLanguages: ['en'],
+    });
+    expect(cleared).toEqual({
+      clearOpensubtitlesApiKey: true,
+      opensubtitlesUsername: null,
+      clearOpensubtitlesPassword: true,
+      subtitlePreferredLanguages: ['en'],
+    });
+    expect('opensubtitlesApiKey' in cleared).toBe(false);
+    expect('opensubtitlesPassword' in cleared).toBe(false);
+  });
+
+  it('builds strict POST /api/settings/test-opensubtitles payloads without preferredLanguages', () => {
+    const withOverrides = buildTestOpenSubtitlesPayload({
+      apiKeyInput: '  dummy-test-key  ',
+      clearApiKey: false,
+      username: '  dummy-test-user  ',
+      passwordInput: '  dummy-test-pass  ',
+      clearPassword: false,
+    });
+    expect(withOverrides).toEqual({
+      opensubtitlesApiKey: 'dummy-test-key',
+      opensubtitlesUsername: 'dummy-test-user',
+      opensubtitlesPassword: 'dummy-test-pass',
+    });
+    expect('subtitlePreferredLanguages' in withOverrides).toBe(false);
+
+    const withClears = buildTestOpenSubtitlesPayload({
+      apiKeyInput: 'dummy-ignored',
+      clearApiKey: true,
+      username: '   ',
+      passwordInput: 'dummy-ignored',
+      clearPassword: true,
+    });
+    expect(withClears).toEqual({
+      clearOpensubtitlesApiKey: true,
+      opensubtitlesUsername: null,
+      clearOpensubtitlesPassword: true,
+    });
+    expect('opensubtitlesApiKey' in withClears).toBe(false);
+    expect('opensubtitlesPassword' in withClears).toBe(false);
   });
 });
