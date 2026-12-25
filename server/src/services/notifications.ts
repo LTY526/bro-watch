@@ -719,6 +719,8 @@ export class NotificationsService {
       title: string;
       media_type: MediaType;
       year: string | null;
+      poster_url: string | null;
+      imdb_id: string;
       note: string | null;
       username: string;
       item_count: number;
@@ -727,7 +729,7 @@ export class NotificationsService {
     const txOutcome = withImmediateTx(this.db, () => {
       const req = this.db
         .query<CreatedRequestDetailRow, [number]>(
-          `SELECT r.id, r.user_id, r.title, r.media_type, r.year, r.note, u.username,
+          `SELECT r.id, r.user_id, r.title, r.media_type, r.year, r.poster_url, r.imdb_id, r.note, u.username,
                   (SELECT COUNT(*) FROM request_items ri WHERE ri.request_id = r.id) AS item_count
            FROM requests r
            INNER JOIN users u ON u.id = r.user_id
@@ -774,6 +776,8 @@ export class NotificationsService {
         title: req.title,
         mediaType: req.media_type,
         year: req.year,
+        posterUrl: req.poster_url,
+        imdbId: req.imdb_id,
         requesterId: req.user_id,
         requesterUsername: req.username,
         itemCount: Number(req.item_count ?? 0),
@@ -844,6 +848,8 @@ export class NotificationsService {
         title: req.title,
         mediaType: req.media_type,
         year: req.year,
+        posterUrl: req.poster_url,
+        imdbId: req.imdb_id,
         requesterId: req.user_id,
         requesterUsername: req.username,
         itemCount: Number(req.item_count ?? 0),
@@ -935,20 +941,6 @@ export class NotificationsService {
     const now = this.now();
     const { title, body } = buildResolvedNotificationText(payload);
 
-    const metadata = {
-      requestId: payload.requestId,
-      title: payload.title,
-      mediaType: payload.mediaType,
-      status: payload.status,
-      previousStatus: payload.previousStatus,
-      counts: payload.counts,
-      declineReason: payload.declineReason,
-      fulfillmentNote: payload.fulfillmentNote,
-      creditRefunded: payload.creditRefunded,
-      cancelledByAdmin: payload.cancelledByAdmin,
-    };
-    const metadataJson = JSON.stringify(metadata);
-
     const txOutcome = withImmediateTx(this.db, () => {
       const userExists = this.db
         .query<{ id: number }, [number]>('SELECT id FROM users WHERE id = ?')
@@ -968,10 +960,30 @@ export class NotificationsService {
         };
       }
 
-      const reqExists = this.db
-        .query<{ id: number }, [number]>('SELECT id FROM requests WHERE id = ?')
+      const reqRow = this.db
+        .query<
+          { id: number; year: string | null; poster_url: string | null; imdb_id: string },
+          [number]
+        >('SELECT id, year, poster_url, imdb_id FROM requests WHERE id = ?')
         .get(payload.requestId);
-      const linkedRequestId = reqExists ? payload.requestId : null;
+      const linkedRequestId = reqRow ? payload.requestId : null;
+
+      const metadata = {
+        requestId: payload.requestId,
+        title: payload.title,
+        mediaType: payload.mediaType,
+        year: reqRow?.year ?? null,
+        posterUrl: reqRow?.poster_url ?? null,
+        imdbId: reqRow?.imdb_id ?? null,
+        status: payload.status,
+        previousStatus: payload.previousStatus,
+        counts: payload.counts,
+        declineReason: payload.declineReason,
+        fulfillmentNote: payload.fulfillmentNote,
+        creditRefunded: payload.creditRefunded,
+        cancelledByAdmin: payload.cancelledByAdmin,
+      };
+      const metadataJson = JSON.stringify(metadata);
 
       const inserted = this.db
         .query(
@@ -1065,7 +1077,10 @@ export class NotificationsService {
       id: number;
       request_id: number | null;
       media_type: MediaType;
+      imdb_id: string;
       title: string;
+      year: string | null;
+      poster_url: string | null;
       season_key: number;
       episode_key: number;
       error_message: string | null;
@@ -1074,9 +1089,11 @@ export class NotificationsService {
     const txOutcome = withImmediateTx(this.db, () => {
       const download = this.db
         .query<FailedDownloadDetailRow, [number]>(
-          `SELECT id, request_id, media_type, title, season_key, episode_key, error_message
-           FROM downloads
-           WHERE id = ?`,
+          `SELECT d.id, d.request_id, d.media_type, d.imdb_id, d.title,
+                  r.year, r.poster_url, d.season_key, d.episode_key, d.error_message
+           FROM downloads d
+           LEFT JOIN requests r ON r.id = d.request_id
+           WHERE d.id = ?`,
         )
         .get(payload.downloadId);
 
@@ -1120,6 +1137,9 @@ export class NotificationsService {
         requestId: download.request_id,
         title: download.title,
         mediaType: download.media_type,
+        imdbId: download.imdb_id,
+        year: download.year,
+        posterUrl: download.poster_url,
         seasonKey: download.season_key,
         episodeKey: download.episode_key,
         error: errorText,

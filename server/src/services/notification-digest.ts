@@ -498,10 +498,13 @@ export class NotificationDigestService {
       }));
       const idempotencyKey = computeIdempotencyKey(channel, bucketKey, target, capturedIds);
 
+      const recipientUserId = entries[0]?.row.recipient_user_id ?? null;
+
       await preparation.notifier.sendDigest(target, items, {
         audience,
         bucketKey,
         idempotencyKey,
+        recipientUserId,
       });
 
       withImmediateTx(this.db, () => {

@@ -14,6 +14,14 @@ export interface ResendEmailProviderOptions {
   extraSecrets?: Iterable<string | null | undefined>;
 }
 
+export interface SmtpMailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+  cid?: string;
+  contentDisposition?: 'inline' | 'attachment';
+}
+
 export interface SmtpMailTransport {
   sendMail(mailOptions: {
     from: string;
@@ -22,6 +30,7 @@ export interface SmtpMailTransport {
     html: string;
     text: string;
     headers?: Record<string, string>;
+    attachments?: SmtpMailAttachment[];
   }): Promise<unknown>;
   close?: () => void;
 }
@@ -122,17 +131,27 @@ export class ResendEmailProvider implements IEmailProvider {
       headers['Idempotency-Key'] = message.idempotencyKey;
     }
 
+    const payload: Record<string, unknown> = {
+      from: message.from,
+      to: [message.to],
+      subject: message.subject,
+      html: message.html,
+      text: message.text,
+    };
+    if (message.attachments && message.attachments.length > 0) {
+      payload.attachments = message.attachments.map((att) => ({
+        filename: att.filename,
+        content: att.content.toString('base64'),
+        content_type: att.contentType,
+        ...(att.contentId ? { content_id: att.contentId } : {}),
+      }));
+    }
+
     try {
       const response = await this.fetchFn(this.apiUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          from: message.from,
-          to: [message.to],
-          subject: message.subject,
-          html: message.html,
-          text: message.text,
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
 
@@ -217,7 +236,7 @@ export class SmtpEmailProvider implements IEmailProvider {
 
     const transporter = this.createTransport(transportConfig);
     try {
-      await transporter.sendMail({
+      const mailOptions: Parameters<SmtpMailTransport['sendMail']>[0] = {
         from: message.from,
         to: message.to,
         subject: message.subject,
@@ -226,7 +245,18 @@ export class SmtpEmailProvider implements IEmailProvider {
         headers: message.idempotencyKey
           ? { 'X-Idempotency-Key': message.idempotencyKey }
           : undefined,
-      });
+      };
+      if (message.attachments && message.attachments.length > 0) {
+        mailOptions.attachments = message.attachments.map((att) => ({
+          filename: att.filename,
+          content: att.content,
+          contentType: att.contentType,
+          ...(att.contentId
+            ? { cid: att.contentId, contentDisposition: 'inline' as const }
+            : {}),
+        }));
+      }
+      await transporter.sendMail(mailOptions);
     } catch (err) {
       throw new Error(sanitizeErrorMessage(err, secrets));
     } finally {

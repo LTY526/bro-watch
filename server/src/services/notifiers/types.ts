@@ -16,6 +16,7 @@ export interface DeliveryContext {
   audience: 'admin' | 'user';
   bucketKey: string;
   idempotencyKey: string;
+  recipientUserId?: number | null;
 }
 
 export interface EmailTestOverrides {
@@ -43,6 +44,13 @@ export interface INotifier {
   sendTest(target: string, overrides?: Record<string, unknown>): Promise<void>;
 }
 
+export interface EmailAttachment {
+  filename: string;
+  content: Buffer;
+  contentType: string;
+  contentId?: string;
+}
+
 export interface EmailMessage {
   from: string;
   to: string;
@@ -50,6 +58,7 @@ export interface EmailMessage {
   html: string;
   text: string;
   idempotencyKey?: string;
+  attachments?: readonly EmailAttachment[];
 }
 
 export interface IEmailProvider {

@@ -245,7 +245,7 @@ describe('T04: NotificationDigestService, DST scheduling, suppression, captured-
     expect(await runtime.outboxWorker.drain()).toBe(1);
     expect(sentEmails).toHaveLength(1);
     expect(sentEmails[0]!.to).toBe('admin@example.com');
-    expect(sentEmails[0]!.subject).toContain('5 admin notifications');
+    expect(sentEmails[0]!.subject).toContain('5 new media requests');
     expect(sentEmails[0]!.text).toContain('Movie 1');
     expect(sentEmails[0]!.text).toContain('Movie 5');
 

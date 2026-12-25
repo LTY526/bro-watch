@@ -3,10 +3,18 @@ import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
 import { createAppRuntime, type AppRuntime } from '../src/index';
 import { getRawSettings, type RawSettings } from '../src/routes/settings';
-import { EmailNotifier } from '../src/services/notifiers/email';
+import {
+  BRAND_LOGO_CID,
+  BRAND_LOGO_FILENAME,
+  EmailNotifier,
+  renderDigestEmail,
+  renderTestEmail,
+  sanitizePosterUrl,
+} from '../src/services/notifiers/email';
 import {
   ResendEmailProvider,
   SmtpEmailProvider,
+  type SmtpMailAttachment,
   type SmtpTransportConfig,
 } from '../src/services/notifiers/email-providers';
 import { NotifierRegistry } from '../src/services/notifiers/registry';
@@ -448,5 +456,246 @@ describe('INotifier registry, Resend/SMTP IEmailProvider, and /api/settings/test
       body: JSON.stringify({ to: 'bad-email' }),
     });
     expect(badTestPayload.status).toBe(400);
+  });
+
+  test('ResendEmailProvider and SmtpEmailProvider forward inline CID attachments cleanly', async () => {
+    const logoBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    let resendBody: Record<string, unknown> | null = null;
+    const resendProvider = new ResendEmailProvider({
+      apiKey: 're_attach_test_key',
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        resendBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ id: 'email_att' }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    await resendProvider.send({
+      from: 'bro-watch <alerts@example.com>',
+      to: 'user@example.com',
+      subject: 'Inline logo',
+      html: `<img src="cid:${BRAND_LOGO_CID}" />`,
+      text: 'Inline logo',
+      attachments: [
+        {
+          filename: BRAND_LOGO_FILENAME,
+          content: logoBytes,
+          contentType: 'image/png',
+          contentId: BRAND_LOGO_CID,
+        },
+      ],
+    });
+
+    expect(resendBody).not.toBeNull();
+    expect(resendBody!.attachments).toEqual([
+      {
+        filename: BRAND_LOGO_FILENAME,
+        content: logoBytes.toString('base64'),
+        content_type: 'image/png',
+        content_id: BRAND_LOGO_CID,
+      },
+    ]);
+
+    let capturedSmtpAttachments: SmtpMailAttachment[] | undefined;
+    const smtpProvider = new SmtpEmailProvider({
+      host: 'smtp.example.com',
+      port: 587,
+      secure: false,
+      createTransport: () => ({
+        sendMail: async (opts) => {
+          capturedSmtpAttachments = opts.attachments;
+        },
+        close: () => {},
+      }),
+    });
+
+    await smtpProvider.send({
+      from: 'bro-watch <alerts@example.com>',
+      to: 'user@example.com',
+      subject: 'Inline logo SMTP',
+      html: `<img src="cid:${BRAND_LOGO_CID}" />`,
+      text: 'Inline logo SMTP',
+      attachments: [
+        {
+          filename: BRAND_LOGO_FILENAME,
+          content: logoBytes,
+          contentType: 'image/png',
+          contentId: BRAND_LOGO_CID,
+        },
+      ],
+    });
+
+    expect(capturedSmtpAttachments).toEqual([
+      {
+        filename: BRAND_LOGO_FILENAME,
+        content: logoBytes,
+        contentType: 'image/png',
+        cid: BRAND_LOGO_CID,
+        contentDisposition: 'inline',
+      },
+    ]);
+  });
+
+  test('Clean Editorial email renderer includes branding, posters, monograms, dark-mode CSS, sanitization, and DB fallback enrichment', async () => {
+    expect(sanitizePosterUrl('https://images.metahub.space/poster/medium/tt15239678/img')).toBe(
+      'https://images.metahub.space/poster/medium/tt15239678/img',
+    );
+    expect(sanitizePosterUrl('javascript:alert(1)')).toBeNull();
+    expect(sanitizePosterUrl('data:image/svg+xml,<svg/>')).toBeNull();
+    expect(sanitizePosterUrl('https://example.com/" onerror="alert(1)')).toBeNull();
+
+    const fakeLogo = Buffer.from([1, 2, 3, 4]);
+    const digest = renderDigestEmail(
+      [
+        {
+          deliveryId: 1,
+          eventType: 'request_resolved',
+          requestId: 101,
+          payload: {
+            title: 'Dune: Part Two',
+            year: '2024',
+            mediaType: 'movie',
+            status: 'available',
+            posterUrl: 'https://images.metahub.space/poster/medium/tt15239678/img',
+            fulfillmentNote: '4K HDR added',
+            counts: { available: 1 },
+          },
+          createdAt: 1_700_000_000_000,
+        },
+        {
+          deliveryId: 2,
+          eventType: 'request_resolved',
+          requestId: 102,
+          payload: {
+            title: 'Oppenheimer',
+            year: '2023',
+            mediaType: 'movie',
+            status: 'declined',
+            posterUrl: 'javascript:alert(1)',
+            declineReason: 'Already in 4K library',
+            creditRefunded: true,
+          },
+          createdAt: 1_700_000_001_000,
+        },
+      ],
+      {
+        audience: 'user',
+        bucketKey: 'user:7',
+        idempotencyKey: 'key-editorial',
+        recipientUserId: 7,
+      },
+      {
+        brandName: 'bro-watch',
+        recipientUsername: 'alex',
+        logoPng: fakeLogo,
+      },
+    );
+
+    expect(digest.subject).toBe('[bro-watch] 2 request updates');
+    expect(digest.html).toContain('prefers-color-scheme: dark');
+    expect(digest.html).toContain(`src="cid:${BRAND_LOGO_CID}"`);
+    expect(digest.html).toContain('>BRO<');
+    expect(digest.html).toContain('>WATCH<');
+    expect(digest.html).toContain('Hi alex,');
+    expect(digest.html).toContain('https://images.metahub.space/poster/medium/tt15239678/img');
+    expect(digest.html).not.toContain('javascript:');
+    expect(digest.html).toContain('>OP<');
+    expect(digest.html).toContain('Admin note:');
+    expect(digest.html).toContain('4K HDR added');
+    expect(digest.html).toContain('Reason:');
+    expect(digest.html).toContain('Already in 4K library');
+    expect(digest.html).toContain('1 request credit refunded');
+    expect(digest.attachments).toHaveLength(1);
+    expect(digest.attachments![0]!.contentId).toBe(BRAND_LOGO_CID);
+    expect(digest.text).toContain('Hi alex,');
+    expect(digest.text).toContain('[Ready to Watch] Dune: Part Two (2024)');
+    expect(digest.text).toContain('[Declined] Oppenheimer (2023)');
+    expect(digest.text).toContain('1 request credit refunded.');
+
+    const testWithoutLogo = renderTestEmail({
+      brandName: 'bro-watch',
+      providerLabel: 'Resend',
+      logoPng: null,
+    });
+    expect(testWithoutLogo.subject).toBe('[bro-watch] Test Email');
+    expect(testWithoutLogo.html).not.toContain(`cid:${BRAND_LOGO_CID}`);
+    expect(testWithoutLogo.html).toContain('>BRO<');
+    expect(testWithoutLogo.attachments).toBeUndefined();
+
+    const runtime = createAppRuntime({
+      config: loadConfig({ ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'AdminPassword123!' }),
+      dbPath: ':memory:',
+    });
+    runtimes.push(runtime);
+    const adminCookie = await loginAs(runtime.app, 'admin', 'AdminPassword123!');
+
+    const createUserRes = await runtime.app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'maya', password: 'MayaPassword123!', role: 'user' }),
+    });
+    const mayaId = ((await createUserRes.json()) as { user: { id: number } }).user.id;
+
+    const now = Date.now();
+    const insertedReq = runtime.db
+      .query(
+        `INSERT INTO requests (
+           user_id, media_type, imdb_id, title, year, poster_url, status, version, created_at, updated_at
+         ) VALUES (?, 'series', 'tt11280740', 'Severance', '2022', 'https://images.metahub.space/poster/medium/tt11280740/img', 'available', 1, ?, ?)`,
+      )
+      .run(mayaId, now, now);
+    const requestId = Number(insertedReq.lastInsertRowid);
+
+    await runtime.app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+        resendApiKey: 're_test_fallback_1234',
+      }),
+    });
+
+    const sent: EmailMessage[] = [];
+    const notifier = new EmailNotifier({
+      db: runtime.db,
+      providerFactory: () => ({
+        providerId: 'resend',
+        send: async (msg) => {
+          sent.push(msg);
+        },
+      }),
+    });
+
+    await notifier.sendDigest(
+      'maya@example.com',
+      [
+        {
+          deliveryId: 55,
+          eventType: 'request_resolved',
+          requestId,
+          payload: {
+            title: 'Severance',
+            mediaType: 'series',
+            status: 'available',
+            counts: { available: 10 },
+          },
+          createdAt: now,
+        },
+      ],
+      {
+        audience: 'user',
+        bucketKey: `user:${mayaId}`,
+        idempotencyKey: 'fallback-key-1',
+        recipientUserId: mayaId,
+      },
+    );
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.subject).toBe('[bro-watch] Severance — ready to watch');
+    expect(sent[0]!.html).toContain('Hi maya,');
+    expect(sent[0]!.html).toContain('https://images.metahub.space/poster/medium/tt11280740/img');
+    expect(sent[0]!.html).toContain('(2022)');
+    expect(sent[0]!.attachments).toHaveLength(1);
+    expect(sent[0]!.attachments![0]!.contentId).toBe(BRAND_LOGO_CID);
   });
 });
