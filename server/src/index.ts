@@ -37,10 +37,12 @@ import {
 } from './routes/jellyfin';
 import { createNotificationTargetsRouter } from './routes/notification-targets';
 import { createNotificationsRouter } from './routes/notifications';
+import { createOpenSubtitlesTestRouter } from './routes/opensubtitles-test';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
 import { createSourcePickerPreferencesRouter } from './routes/source-picker-preferences';
+import { createSubtitlesRouter } from './routes/subtitles';
 import { createUsersRouter } from './routes/users';
 import { redactSecrets, sanitizeErrorMessage } from './security/redact';
 import { AioStreamsError, AioStreamsService, type SourceFingerprint } from './services/aiostreams';
@@ -62,6 +64,9 @@ import { EmailNotifier } from './services/notifiers/email';
 import type { EmailProviderFactory, SmtpTransportFactory } from './services/notifiers/email-providers';
 import { NotifierRegistry } from './services/notifiers/registry';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
+import { OpenSubtitlesProvider } from './services/subtitles/opensubtitles';
+import type { SubtitleProvider } from './services/subtitles/provider';
+import { SubtitlesService } from './services/subtitles/service';
 
 export interface ReadinessCheckResult {
   ok: boolean;
@@ -100,6 +105,8 @@ export interface AppRuntimeContext {
   notificationDigestService: NotificationDigestService;
   notificationsService: NotificationsService;
   downloadManager: DownloadManager;
+  subtitleProvider: SubtitleProvider;
+  subtitlesService: SubtitlesService;
   requestsService: RequestsService;
   sseBroker: SseBroker;
   jellyfinAvailabilityCache: JellyfinAvailabilityCache;
@@ -134,6 +141,10 @@ export interface CreateAppOptions {
   onNotificationDeliveriesQueued?: OnDeliveriesQueuedCallback;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
+  opensubtitlesFetch?: typeof fetch;
+  subtitleProvider?: SubtitleProvider;
+  subtitlesService?: SubtitlesService;
+  subtitleBatchDelayMs?: number;
   requestsService?: RequestsService;
   sseBroker?: SseBroker;
   sseOptions?: {
@@ -413,6 +424,24 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   const jellyfinAvailabilityCache =
     options.jellyfinAvailabilityCache ?? new JellyfinAvailabilityCache();
 
+  const subtitleProvider =
+    options.subtitleProvider ??
+    new OpenSubtitlesProvider({
+      db,
+      fetchFn: options.opensubtitlesFetch,
+    });
+
+  const subtitlesService =
+    options.subtitlesService ??
+    new SubtitlesService({
+      db,
+      config,
+      provider: subtitleProvider,
+      jellyfinFetch: options.jellyfinFetch,
+      jellyfinDebounceMs: options.jellyfinDebounceMs,
+      batchDelayMs: options.subtitleBatchDelayMs,
+    });
+
   const requestsService =
     options.requestsService ??
     new RequestsService({
@@ -421,6 +450,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       downloadManager,
       eventBus,
       creditsService,
+      subtitlesService,
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
@@ -458,6 +488,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     notificationDigestService,
     notificationsService,
     downloadManager,
+    subtitleProvider,
+    subtitlesService,
     requestsService,
     sseBroker,
     jellyfinAvailabilityCache,
@@ -553,6 +585,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     createEmailTestRouter({ db, config, emailNotifier }),
   );
   app.route(
+    '/api/settings/test-opensubtitles',
+    createOpenSubtitlesTestRouter({ db, subtitleProvider }),
+  );
+  app.route(
     '/api/settings',
     createSettingsRouter({
       db,
@@ -565,6 +601,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
         eventBus.emit('email.config_updated', { enabled }),
       onDigestSettingsChanged: (changed) =>
         notificationDigestService.recalculatePendingJobs(changed),
+      onOpensubtitlesSettingsChanged: () => subtitleProvider.invalidateAuthCache?.(),
     }),
   );
   app.route(
@@ -580,7 +617,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     }),
   );
   app.route('/api/files', createFilesRouter({ db, config }));
-  app.route('/api/downloads', createDownloadsRouter({ db, downloadManager, sseBroker }));
+  app.route(
+    '/api/downloads',
+    createDownloadsRouter({ db, downloadManager, sseBroker, subtitlesService }),
+  );
+  app.route('/api/subtitles', createSubtitlesRouter({ db, subtitlesService }));
   app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
   app.route('/api/outbox', createOutboxRouter({ db }));
   app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));

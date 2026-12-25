@@ -14,6 +14,7 @@ import {
   type RequestsService,
 } from '../services/requests';
 import { parsePaginationQuery } from './pagination';
+import { subtitleSelectionInputSchema } from './subtitles';
 
 export interface RequestsRouterDeps {
   db: Database;
@@ -124,6 +125,7 @@ const dispositionSchema = z
     action: z.enum(['download', 'external', 'decline', 'pending']),
     stream: streamInputSchema.optional(),
     destination: destinationInputSchema.optional(),
+    subtitles: z.array(subtitleSelectionInputSchema).max(20).optional(),
     note: z.string().max(1000).nullable().optional(),
     reason: z.string().max(1000).nullable().optional(),
   })
@@ -142,6 +144,11 @@ const dispositionSchema = z
           message: 'destination is required for download disposition',
         });
       }
+    } else if (data.subtitles && data.subtitles.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'subtitles are only valid for download dispositions',
+      });
     }
     if (data.action === 'decline' && (!data.reason || data.reason.trim().length === 0)) {
       ctx.addIssue({

@@ -45,6 +45,7 @@ export type NotificationCategory = 'request_created' | 'request_resolved' | 'dow
 export type NotificationDeliveryStatus = 'pending' | 'sent' | 'suppressed';
 export type SourcePickerResolution = 'all' | '2160p' | '1080p' | '720p' | '480p';
 export type SourcePickerSortOrder = 'addon' | 'size_desc' | 'size_asc';
+export type DownloadSubtitleStatus = 'staged' | 'moved' | 'failed';
 
 export interface UserRow {
   id: number;
@@ -162,6 +163,22 @@ export interface UserSourcePickerPreferenceRow {
   resolution: SourcePickerResolution;
   sort_order: SourcePickerSortOrder;
   cached_only: number;
+  updated_at: number;
+}
+
+export interface DownloadSubtitleRow {
+  id: number;
+  download_id: number;
+  provider: string;
+  provider_file_id: string;
+  language: string;
+  extension: string;
+  release_name: string | null;
+  staged_path: string;
+  final_path: string | null;
+  status: DownloadSubtitleStatus;
+  error_message: string | null;
+  created_at: number;
   updated_at: number;
 }
 
@@ -607,6 +624,32 @@ export const MIGRATIONS: readonly Migration[] = [
           cached_only INTEGER NOT NULL DEFAULT 1 CHECK (cached_only IN (0, 1)),
           updated_at INTEGER NOT NULL
         );
+      `);
+    },
+  },
+  {
+    version: 8,
+    name: '008_download_subtitles',
+    up(db) {
+      db.run(`
+        CREATE TABLE IF NOT EXISTS download_subtitles (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+          provider TEXT NOT NULL,
+          provider_file_id TEXT NOT NULL,
+          language TEXT NOT NULL,
+          extension TEXT NOT NULL,
+          release_name TEXT,
+          staged_path TEXT NOT NULL,
+          final_path TEXT,
+          status TEXT NOT NULL CHECK (status IN ('staged', 'moved', 'failed')),
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE (download_id, provider, provider_file_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_download_subtitles_download_id
+          ON download_subtitles(download_id);
       `);
     },
   },

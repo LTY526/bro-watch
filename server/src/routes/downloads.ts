@@ -12,12 +12,18 @@ import {
   DownloadError,
   type DownloadManager,
 } from '../services/downloader';
+import type {
+  SubtitleWarningDTO,
+  SubtitlesService,
+} from '../services/subtitles/service';
 import { parsePaginationQuery } from './pagination';
+import { subtitleSelectionInputSchema } from './subtitles';
 
 export interface DownloadsRouterDeps {
   db: Database;
   downloadManager: DownloadManager;
   sseBroker: SseBroker;
+  subtitlesService?: SubtitlesService;
 }
 
 const VALID_STATUSES = new Set<DownloadStatus>([
@@ -51,6 +57,7 @@ const enqueueItemSchema = z.object({
   smartNaming: z.boolean().optional(),
   collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
   expectedBytes: z.number().int().positive().nullable().optional(),
+  subtitles: z.array(subtitleSelectionInputSchema).max(20).optional(),
 });
 
 const batchEnqueueSchema = z.object({
@@ -92,7 +99,7 @@ function handleDownloadError(
 export function createDownloadsRouter(
   deps: DownloadsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, downloadManager, sseBroker } = deps;
+  const { db, downloadManager, sseBroker, subtitlesService } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -167,12 +174,32 @@ export function createDownloadsRouter(
           );
         }
         const downloads = await downloadManager.enqueueBatch(
-          parsedBatch.data.items.map((item) => ({
+          parsedBatch.data.items.map(({ subtitles: _subtitles, ...item }) => ({
             ...item,
             createdBy: user.id,
           })),
         );
-        return c.json({ downloads }, 201);
+        const subtitleWarnings: SubtitleWarningDTO[] = [];
+        if (subtitlesService) {
+          for (let i = 0; i < downloads.length; i++) {
+            const download = downloads[i]!;
+            const subtitles = parsedBatch.data.items[i]?.subtitles;
+            if (subtitles && subtitles.length > 0) {
+              const warnings = await subtitlesService.attachSubtitlesToDownload(
+                download.id,
+                subtitles,
+              );
+              subtitleWarnings.push(...warnings);
+            }
+          }
+        }
+        return c.json(
+          {
+            downloads,
+            ...(subtitleWarnings.length > 0 ? { subtitleWarnings } : {}),
+          },
+          201,
+        );
       }
 
       const parsedSingle = enqueueItemSchema.safeParse(body);
@@ -183,11 +210,22 @@ export function createDownloadsRouter(
         );
       }
 
+      const { subtitles, ...downloadInput } = parsedSingle.data;
       const download = await downloadManager.enqueueDownload({
-        ...parsedSingle.data,
+        ...downloadInput,
         createdBy: user.id,
       });
-      return c.json({ download }, 201);
+      const subtitleWarnings =
+        subtitlesService && subtitles && subtitles.length > 0
+          ? await subtitlesService.attachSubtitlesToDownload(download.id, subtitles)
+          : [];
+      return c.json(
+        {
+          download,
+          ...(subtitleWarnings.length > 0 ? { subtitleWarnings } : {}),
+        },
+        201,
+      );
     } catch (err) {
       const mapped = handleDownloadError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

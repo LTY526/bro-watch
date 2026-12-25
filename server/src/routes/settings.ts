@@ -9,6 +9,10 @@ import {
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SettingRow } from '../db';
 import { maskManifestHost } from '../security/redact';
+import {
+  SUBTITLE_LANGUAGE_PATTERN,
+  normalizeSubtitlePreferredLanguages,
+} from '../services/subtitles/naming';
 import { DAILY_TIME_PATTERN, isValidIanaTimeZone } from '../services/timezone';
 
 export type EmailProviderId = 'resend' | 'smtp';
@@ -61,6 +65,10 @@ export interface RawSettings {
   userDigest: DigestScheduleConfig;
   suppressEmailIfReadInApp: boolean;
   notifyAdminOnDownloadFailed: boolean;
+  opensubtitlesApiKey: string | null;
+  opensubtitlesUsername: string | null;
+  opensubtitlesPassword: string | null;
+  subtitlePreferredLanguages: string[];
 }
 
 export interface PublicSettings {
@@ -96,6 +104,10 @@ export interface PublicSettings {
   userDigest: DigestScheduleConfig;
   suppressEmailIfReadInApp: boolean;
   notifyAdminOnDownloadFailed: boolean;
+  hasOpensubtitlesApiKey: boolean;
+  opensubtitlesUsername: string | null;
+  hasOpensubtitlesPassword: boolean;
+  subtitlePreferredLanguages: string[];
 }
 
 export interface DigestSettingsChangeSet {
@@ -111,6 +123,7 @@ export interface SettingsRouterDeps {
   onCreditsConfigChanged?: (enabled: boolean) => void;
   onEmailConfigChanged?: (enabled: boolean) => void;
   onDigestSettingsChanged?: (changed: DigestSettingsChangeSet) => void;
+  onOpensubtitlesSettingsChanged?: () => void;
 }
 
 export function normalizeExcludedLibraryIds(ids: readonly string[]): string[] {
@@ -197,6 +210,10 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   userDigest: { ...DEFAULT_USER_DIGEST },
   suppressEmailIfReadInApp: true,
   notifyAdminOnDownloadFailed: false,
+  opensubtitlesApiKey: null,
+  opensubtitlesUsername: null,
+  opensubtitlesPassword: null,
+  subtitlePreferredLanguages: ['en', 'zh-cn', 'zh-tw'],
 };
 
 const emailAddressSchema = z
@@ -366,6 +383,33 @@ const putSettingsSchema = z
     userDigest: digestSchedulePatchSchema.optional(),
     suppressEmailIfReadInApp: z.boolean().optional(),
     notifyAdminOnDownloadFailed: z.boolean().optional(),
+    opensubtitlesApiKey: z.string().max(512).optional(),
+    clearOpensubtitlesApiKey: z.boolean().optional(),
+    opensubtitlesUsername: z
+      .string()
+      .trim()
+      .max(255)
+      .refine((value) => !/[\r\n]/.test(value), 'Invalid opensubtitlesUsername')
+      .nullable()
+      .optional(),
+    opensubtitlesPassword: z.string().max(512).optional(),
+    clearOpensubtitlesPassword: z.boolean().optional(),
+    subtitlePreferredLanguages: z
+      .array(
+        z
+          .string()
+          .trim()
+          .min(2, 'Subtitle language code is too short')
+          .max(12, 'Subtitle language code is too long')
+          .transform((value) => value.toLowerCase())
+          .refine(
+            (value) => SUBTITLE_LANGUAGE_PATTERN.test(value),
+            'Invalid subtitle language code',
+          ),
+      )
+      .max(20, 'At most 20 preferred subtitle languages are allowed')
+      .transform((langs) => normalizeSubtitlePreferredLanguages(langs))
+      .optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -407,6 +451,26 @@ const putSettingsSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Cannot set smtpPass and clearSmtpPassword at the same time',
+      });
+    }
+    if (
+      data.clearOpensubtitlesApiKey &&
+      typeof data.opensubtitlesApiKey === 'string' &&
+      data.opensubtitlesApiKey.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set opensubtitlesApiKey and clearOpensubtitlesApiKey at the same time',
+      });
+    }
+    if (
+      data.clearOpensubtitlesPassword &&
+      typeof data.opensubtitlesPassword === 'string' &&
+      data.opensubtitlesPassword.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set opensubtitlesPassword and clearOpensubtitlesPassword at the same time',
       });
     }
   });
@@ -654,6 +718,31 @@ export function getRawSettings(db: Database): RawSettings {
       ? (stored.get('notifyAdminOnDownloadFailed') as boolean)
       : DEFAULT_RAW_SETTINGS.notifyAdminOnDownloadFailed;
 
+  const storedOpensubtitlesApiKey = stored.get('opensubtitlesApiKey');
+  const opensubtitlesApiKey =
+    typeof storedOpensubtitlesApiKey === 'string' && storedOpensubtitlesApiKey.trim().length > 0
+      ? storedOpensubtitlesApiKey.trim()
+      : DEFAULT_RAW_SETTINGS.opensubtitlesApiKey;
+
+  const storedOpensubtitlesUsername = stored.get('opensubtitlesUsername');
+  const opensubtitlesUsername =
+    typeof storedOpensubtitlesUsername === 'string' && storedOpensubtitlesUsername.trim().length > 0
+      ? storedOpensubtitlesUsername.trim()
+      : DEFAULT_RAW_SETTINGS.opensubtitlesUsername;
+
+  const storedOpensubtitlesPassword = stored.get('opensubtitlesPassword');
+  const opensubtitlesPassword =
+    typeof storedOpensubtitlesPassword === 'string' && storedOpensubtitlesPassword.trim().length > 0
+      ? storedOpensubtitlesPassword.trim()
+      : DEFAULT_RAW_SETTINGS.opensubtitlesPassword;
+
+  const rawSubtitlePreferredLanguages = stored.get('subtitlePreferredLanguages');
+  const subtitlePreferredLanguages = Array.isArray(rawSubtitlePreferredLanguages)
+    ? normalizeSubtitlePreferredLanguages(
+        rawSubtitlePreferredLanguages.filter((item): item is string => typeof item === 'string'),
+      )
+    : [...DEFAULT_RAW_SETTINGS.subtitlePreferredLanguages];
+
   return {
     aiostreamsManifestUrl,
     jellyfinEnabled,
@@ -686,6 +775,10 @@ export function getRawSettings(db: Database): RawSettings {
     userDigest,
     suppressEmailIfReadInApp,
     notifyAdminOnDownloadFailed,
+    opensubtitlesApiKey,
+    opensubtitlesUsername,
+    opensubtitlesPassword,
+    subtitlePreferredLanguages,
   };
 }
 
@@ -723,6 +816,10 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     userDigest: raw.userDigest,
     suppressEmailIfReadInApp: raw.suppressEmailIfReadInApp,
     notifyAdminOnDownloadFailed: raw.notifyAdminOnDownloadFailed,
+    hasOpensubtitlesApiKey: Boolean(raw.opensubtitlesApiKey),
+    opensubtitlesUsername: raw.opensubtitlesUsername,
+    hasOpensubtitlesPassword: Boolean(raw.opensubtitlesPassword),
+    subtitlePreferredLanguages: raw.subtitlePreferredLanguages,
   };
 }
 
@@ -734,6 +831,8 @@ export function getKnownSecrets(db: Database, config?: AppConfig): string[] {
     if (raw.jellyfinApiKey) secrets.push(raw.jellyfinApiKey);
     if (raw.resendApiKey) secrets.push(raw.resendApiKey);
     if (raw.smtpPass) secrets.push(raw.smtpPass);
+    if (raw.opensubtitlesApiKey) secrets.push(raw.opensubtitlesApiKey);
+    if (raw.opensubtitlesPassword) secrets.push(raw.opensubtitlesPassword);
   } catch {
     // Database may be closed during shutdown
   }
@@ -760,6 +859,7 @@ export function createSettingsRouter(
     onCreditsConfigChanged,
     onEmailConfigChanged,
     onDigestSettingsChanged,
+    onOpensubtitlesSettingsChanged,
   } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
@@ -876,6 +976,35 @@ export function createSettingsRouter(
         }
       }
 
+      let nextOpensubtitlesApiKey = current.opensubtitlesApiKey;
+      if (input.clearOpensubtitlesApiKey) {
+        nextOpensubtitlesApiKey = null;
+      } else if (
+        typeof input.opensubtitlesApiKey === 'string' &&
+        input.opensubtitlesApiKey.trim().length > 0
+      ) {
+        nextOpensubtitlesApiKey = input.opensubtitlesApiKey.trim();
+      }
+
+      let nextOpensubtitlesUsername = current.opensubtitlesUsername;
+      if (input.opensubtitlesUsername !== undefined) {
+        if (input.opensubtitlesUsername === null || input.opensubtitlesUsername.trim() === '') {
+          nextOpensubtitlesUsername = null;
+        } else {
+          nextOpensubtitlesUsername = input.opensubtitlesUsername.trim();
+        }
+      }
+
+      let nextOpensubtitlesPassword = current.opensubtitlesPassword;
+      if (input.clearOpensubtitlesPassword) {
+        nextOpensubtitlesPassword = null;
+      } else if (
+        typeof input.opensubtitlesPassword === 'string' &&
+        input.opensubtitlesPassword.trim().length > 0
+      ) {
+        nextOpensubtitlesPassword = input.opensubtitlesPassword.trim();
+      }
+
       const nextAdminDigest: DigestScheduleConfig = {
         ...current.adminDigest,
         ...(input.adminDigest ?? {}),
@@ -941,6 +1070,11 @@ export function createSettingsRouter(
           input.suppressEmailIfReadInApp ?? current.suppressEmailIfReadInApp,
         notifyAdminOnDownloadFailed:
           input.notifyAdminOnDownloadFailed ?? current.notifyAdminOnDownloadFailed,
+        opensubtitlesApiKey: nextOpensubtitlesApiKey,
+        opensubtitlesUsername: nextOpensubtitlesUsername,
+        opensubtitlesPassword: nextOpensubtitlesPassword,
+        subtitlePreferredLanguages:
+          input.subtitlePreferredLanguages ?? current.subtitlePreferredLanguages,
       };
 
       for (const [key, value] of Object.entries(next)) {
@@ -998,6 +1132,17 @@ export function createSettingsRouter(
 
     if (touchedDownloaderSettings) {
       await onDownloaderSettingsChanged?.();
+    }
+
+    const touchedOpensubtitlesSettings =
+      input.opensubtitlesApiKey !== undefined ||
+      input.clearOpensubtitlesApiKey !== undefined ||
+      input.opensubtitlesUsername !== undefined ||
+      input.opensubtitlesPassword !== undefined ||
+      input.clearOpensubtitlesPassword !== undefined;
+
+    if (touchedOpensubtitlesSettings) {
+      onOpensubtitlesSettingsChanged?.();
     }
 
     return c.json({ settings: toPublicSettings(updatedRaw) }, 200);
