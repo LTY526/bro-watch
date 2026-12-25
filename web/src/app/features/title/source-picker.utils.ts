@@ -11,6 +11,7 @@ import type {
   SourcePickerPreferencesDTO,
   SourcePickerResolution,
   SourcePickerSortOrder,
+  SubtitleSelectionInput,
   UnsupportedReason,
   UpdateSourcePickerPreferencesPayload,
 } from '../../core/models';
@@ -486,6 +487,7 @@ export function buildFulfillRequestPayload(
     smartNaming?: boolean;
     collisionPolicy: CollisionPolicy;
     triggerJellyfinRefresh?: boolean;
+    subtitlesByEpisode?: ReadonlyMap<string, readonly SubtitleSelectionInput[]>;
   },
 ): FulfillRequestPayload {
   const dispositions: FulfillDispositionPayload[] = [];
@@ -500,6 +502,8 @@ export function buildFulfillRequestPayload(
         throw new Error(`Episode S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')} has no playable stream selected`);
       }
       const stream = row.selectedStream;
+      const attachedSubtitles =
+        options.subtitlesByEpisode?.get(`${row.season}:${row.episode}`) ?? [];
       dispositions.push({
         requestItemId: row.requestItemId,
         action: 'download',
@@ -518,6 +522,7 @@ export function buildFulfillRequestPayload(
           ...(options.smartNaming !== undefined ? { smartNaming: options.smartNaming } : {}),
           collisionPolicy: options.collisionPolicy,
         },
+        ...(attachedSubtitles.length > 0 ? { subtitles: [...attachedSubtitles] } : {}),
       });
     } else if (row.action === 'external') {
       dispositions.push({
@@ -563,12 +568,15 @@ export function buildDirectDownloadPayloads(
     useJellyfinNaming: boolean;
     smartNaming?: boolean;
     collisionPolicy: CollisionPolicy;
+    subtitlesByEpisode?: ReadonlyMap<string, readonly SubtitleSelectionInput[]>;
   },
 ): EnqueueDownloadPayload[] {
   const payloads: EnqueueDownloadPayload[] = [];
   for (const row of rows) {
     if (row.action !== 'download' || !row.selectedStream?.url) continue;
     const stream = row.selectedStream;
+    const attachedSubtitles =
+      options.subtitlesByEpisode?.get(`${row.season}:${row.episode}`) ?? [];
     payloads.push({
       mediaType: options.mediaType,
       imdbId: options.imdbId,
@@ -587,6 +595,7 @@ export function buildDirectDownloadPayloads(
       ...(options.smartNaming !== undefined ? { smartNaming: options.smartNaming } : {}),
       collisionPolicy: options.collisionPolicy,
       expectedBytes: stream.sizeBytes ?? null,
+      ...(attachedSubtitles.length > 0 ? { subtitles: [...attachedSubtitles] } : {}),
     });
   }
   return payloads;

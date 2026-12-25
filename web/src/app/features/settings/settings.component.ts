@@ -15,6 +15,7 @@ import {
   lucideGlobe,
   lucideHardDrive,
   lucideInfo,
+  lucideLanguages,
   lucideMail,
   lucidePlus,
   lucideRefreshCw,
@@ -22,6 +23,7 @@ import {
   lucideSend,
   lucideServer,
   lucideShieldAlert,
+  lucideSubtitles,
   lucideTag,
   lucideTrash2,
   lucideX,
@@ -55,6 +57,7 @@ import type {
   NotificationTargetDTO,
   NotificationTargetResponse,
   NotificationTargetsListResponse,
+  OpenSubtitlesTestResult,
   OutboxJobDTO,
   OutboxListResponse,
   OutboxRetryResponse,
@@ -63,31 +66,39 @@ import type {
 } from '../../core/models';
 import {
   DEFAULT_ADMIN_DIGEST,
+  DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
   DEFAULT_USER_DIGEST,
   MAX_ADMIN_EMAIL_RECIPIENTS,
+  MAX_SUBTITLE_PREFERRED_LANGUAGES,
   type LibraryRootDraft,
   type NotificationsSettingsDraft,
+  type OpenSubtitlesDraft,
   type SpeedLimitUnit,
   type TestEmailDraft,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildNotificationsSettingsUpdatePayload,
+  buildOpenSubtitlesUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
   buildTestEmailPayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  buildTestOpenSubtitlesPayload,
   formatSpeedLimitSetting,
   normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
+  normalizeSubtitlePreferredLanguages,
   parseAdminEmailRecipientsInput,
   parseExcludedTagInput,
   parseSpeedLimit,
+  parseSubtitleLanguagesInput,
   slugifyRootId,
   speedLimitToKbps,
   validateNotificationsSettingsDraft,
+  validateOpenSubtitlesDraft,
   validateTestEmailDraft,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
@@ -126,10 +137,12 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
       lucideCoins,
       lucideGlobe,
       lucideInfo,
+      lucideLanguages,
       lucideMail,
       lucidePlus,
       lucideSend,
       lucideShieldAlert,
+      lucideSubtitles,
       lucideTrash2,
       lucideRefreshCw,
       lucideRotateCcw,
@@ -149,7 +162,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
         <div>
           <h1 class="text-xl font-bold tracking-tight">Settings</h1>
           <p class="mt-0.5 text-sm text-muted-foreground">
-            Configure stream addon access, library storage mounts, media server refresh, downloader options, request credits, notifications &amp; email, and background jobs.
+            Configure stream addon access, library storage mounts, media server refresh, OpenSubtitles, downloader options, request credits, notifications &amp; email, and background jobs.
           </p>
         </div>
         <button
@@ -189,6 +202,9 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               </button>
               <button type="button" hlmTabsTrigger="jellyfin" class="px-3 text-xs sm:text-sm">
                 Jellyfin
+              </button>
+              <button type="button" hlmTabsTrigger="subtitles" class="px-3 text-xs sm:text-sm">
+                Subtitles
               </button>
               <button type="button" hlmTabsTrigger="downloader" class="px-3 text-xs sm:text-sm">
                 Downloader
@@ -851,7 +867,313 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             </div>
           </section>
 
-          <!-- TAB 4: Downloader -->
+          <!-- TAB 4: Subtitles (OpenSubtitles) -->
+          <section hlmTabsContent="subtitles" hlmCard class="gap-5 p-5">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <ng-icon name="lucideSubtitles" size="17" class="accent-text" />
+                <h2 class="text-base font-semibold">OpenSubtitles</h2>
+                @if (s.hasOpensubtitlesApiKey) {
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                  >
+                    CONFIGURED (WRITE-ONLY)
+                  </span>
+                } @else {
+                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                    NOT CONFIGURED
+                  </span>
+                }
+              </div>
+              <p class="text-xs text-muted-foreground">
+                Search and download sidecar subtitles from OpenSubtitles REST API v1. Saved files strictly follow
+                <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground">&lt;videoStem&gt;.&lt;lang&gt;.&lt;ext&gt;</code>
+                (collisions use Jellyfin-safe suffixing
+                <code class="rounded bg-muted px-1 py-0.5 font-mono text-foreground">&lt;videoStem&gt;.2.&lt;lang&gt;.&lt;ext&gt;</code>).
+              </p>
+            </div>
+
+            @if (subtitlesError()) {
+              <div hlmAlert variant="destructive">
+                <ng-icon name="lucideAlertCircle" size="16" />
+                <p hlmAlertDescription class="text-xs">{{ subtitlesError() }}</p>
+              </div>
+            }
+
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <label for="opensubtitles-api-key" class="text-xs font-medium text-foreground">
+                  OpenSubtitles API Key
+                </label>
+                @if (s.hasOpensubtitlesApiKey) {
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                  >
+                    CONFIGURED (WRITE-ONLY)
+                  </span>
+                } @else {
+                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                    NOT SET
+                  </span>
+                }
+              </div>
+              <input
+                hlmInput
+                id="opensubtitles-api-key"
+                type="password"
+                autocomplete="off"
+                class="w-full font-mono text-xs"
+                [placeholder]="
+                  s.hasOpensubtitlesApiKey
+                    ? 'Leave blank to keep stored OpenSubtitles API key'
+                    : 'Paste OpenSubtitles API key'
+                "
+                [disabled]="clearOpensubtitlesApiKey()"
+                [value]="opensubtitlesApiKeyInput()"
+                (input)="onOpensubtitlesApiKeyInput($event)"
+              />
+
+              @if (s.hasOpensubtitlesApiKey) {
+                <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    class="h-4 w-4 rounded border-border accent-cyan-500"
+                    [checked]="clearOpensubtitlesApiKey()"
+                    (change)="onClearOpensubtitlesApiKeyToggle($event)"
+                  />
+                  <span>Clear stored OpenSubtitles API key on save</span>
+                </label>
+              }
+            </div>
+
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-0.5">
+                <h3 class="text-sm font-semibold text-foreground">Optional Account Login (Higher Daily Quota)</h3>
+                <p class="text-xs text-muted-foreground">
+                  API-key-only requests share a small anonymous daily quota (~5 downloads/day). Adding your OpenSubtitles username and password unlocks free-account (~10–20/day) or VIP (1,000/day) quotas.
+                </p>
+              </div>
+
+              <div class="grid gap-4 sm:grid-cols-2">
+                <div class="space-y-1.5">
+                  <label for="opensubtitles-username" class="block text-xs font-medium text-foreground">
+                    OpenSubtitles Username (optional)
+                  </label>
+                  <input
+                    hlmInput
+                    id="opensubtitles-username"
+                    type="text"
+                    autocomplete="off"
+                    placeholder="Leave blank for anonymous API key usage"
+                    class="w-full font-mono text-xs"
+                    [value]="opensubtitlesUsername()"
+                    (input)="opensubtitlesUsername.set(asInputValue($event)); subtitlesError.set(null); opensubtitlesTestResult.set(null)"
+                  />
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <label for="opensubtitles-password" class="text-xs font-medium text-foreground">
+                      OpenSubtitles Password (optional)
+                    </label>
+                    @if (s.hasOpensubtitlesPassword) {
+                      <span
+                        hlmBadge
+                        variant="secondary"
+                        class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        CONFIGURED (WRITE-ONLY)
+                      </span>
+                    } @else {
+                      <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                        NOT SET
+                      </span>
+                    }
+                  </div>
+                  <input
+                    hlmInput
+                    id="opensubtitles-password"
+                    type="password"
+                    autocomplete="off"
+                    class="w-full font-mono text-xs"
+                    [placeholder]="
+                      s.hasOpensubtitlesPassword
+                        ? 'Leave blank to keep stored password'
+                        : 'Optional OpenSubtitles password'
+                    "
+                    [disabled]="clearOpensubtitlesPassword()"
+                    [value]="opensubtitlesPasswordInput()"
+                    (input)="onOpensubtitlesPasswordInput($event)"
+                  />
+
+                  @if (s.hasOpensubtitlesPassword) {
+                    <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        class="h-4 w-4 rounded border-border accent-cyan-500"
+                        [checked]="clearOpensubtitlesPassword()"
+                        (change)="onClearOpensubtitlesPasswordToggle($event)"
+                      />
+                      <span>Clear stored OpenSubtitles password on save</span>
+                    </label>
+                  }
+                </div>
+              </div>
+            </div>
+
+            <div class="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-0.5">
+                <div class="flex items-center gap-2">
+                  <ng-icon name="lucideLanguages" size="15" class="text-muted-foreground" />
+                  <h3 class="text-sm font-semibold text-foreground">
+                    Preferred Subtitle Languages (max {{ maxSubtitleLanguages }})
+                  </h3>
+                </div>
+                <p class="text-xs text-muted-foreground">
+                  Default language filters pre-selected in Find Subtitles and Source Picker (for example
+                  <code class="font-mono text-foreground">en</code>,
+                  <code class="font-mono text-foreground">zh-cn</code>,
+                  <code class="font-mono text-foreground">zh-tw</code>).
+                </p>
+              </div>
+
+              <div class="flex flex-wrap gap-1.5">
+                @for (preset of commonSubtitleLanguagePresets; track preset.code) {
+                  @let active = subtitlePreferredLanguages().includes(preset.code);
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="xs"
+                    class="rounded-full"
+                    [variant]="active ? 'default' : 'outline'"
+                    (click)="toggleSubtitleLanguagePreset(preset.code)"
+                  >
+                    {{ preset.label }}
+                    <span class="font-mono text-[10px] opacity-80">({{ preset.code }})</span>
+                  </button>
+                }
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  hlmInput
+                  id="subtitle-language-input"
+                  type="text"
+                  autocomplete="off"
+                  placeholder="Add ISO code (e.g. es, fr, ja, pt-br)"
+                  class="min-w-[200px] flex-1 font-mono text-xs"
+                  [value]="subtitleLanguageInput()"
+                  (input)="onSubtitleLanguageInput($event)"
+                  (keydown)="onSubtitleLanguageKeydown($event)"
+                />
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  [disabled]="subtitleLanguageInput().trim().length === 0"
+                  (click)="addSubtitleLanguagesFromInput()"
+                >
+                  <ng-icon name="lucidePlus" size="13" />
+                  Add
+                </button>
+              </div>
+
+              @if (subtitleLanguageError()) {
+                <p class="text-xs text-destructive">{{ subtitleLanguageError() }}</p>
+              }
+
+              @if (subtitlePreferredLanguages().length === 0) {
+                <p class="text-[11px] text-muted-foreground">
+                  No preferred languages selected. Searches will default to <code class="font-mono">en</code> when none are selected.
+                </p>
+              } @else {
+                <div class="flex flex-wrap gap-1.5">
+                  @for (lang of subtitlePreferredLanguages(); track lang) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="inline-flex items-center gap-1.5 py-1 pl-2.5 pr-1.5 font-mono text-[11px]"
+                    >
+                      <span>{{ lang }}</span>
+                      <button
+                        type="button"
+                        class="rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive"
+                        [attr.aria-label]="'Remove subtitle language ' + lang"
+                        (click)="removeSubtitleLanguage(lang)"
+                      >
+                        <ng-icon name="lucideX" size="12" />
+                      </button>
+                    </span>
+                  }
+                </div>
+              }
+            </div>
+
+            @if (opensubtitlesTestResult(); as result) {
+              @if (result.ok) {
+                <div hlmAlert class="border-emerald-500/40 bg-emerald-500/10">
+                  <ng-icon name="lucideCheckCircle2" size="16" class="text-emerald-500" />
+                  <h3 hlmAlertTitle>Connected to OpenSubtitles</h3>
+                  <p hlmAlertDescription class="text-xs">
+                    {{ result.authenticated ? 'Authenticated account' : 'API key verified (anonymous)' }}
+                    @if (result.userLevel) {
+                      <span> · Tier: {{ result.userLevel }}</span>
+                    }
+                    @if (result.remaining !== undefined) {
+                      <span>
+                        · Daily quota: {{ result.remaining }}
+                        @if (result.allowedDownloads !== undefined) {
+                          /{{ result.allowedDownloads }}
+                        }
+                        remaining
+                      </span>
+                    }
+                  </p>
+                </div>
+              } @else {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="16" />
+                  <h3 hlmAlertTitle>OpenSubtitles connection failed</h3>
+                  <p hlmAlertDescription class="text-xs">
+                    {{ result.error || 'Could not reach OpenSubtitles.' }}
+                  </p>
+                </div>
+              }
+            }
+
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                hlmBtn
+                type="button"
+                [disabled]="savingSubtitles()"
+                (click)="saveSubtitlesSettings()"
+              >
+                {{ savingSubtitles() ? 'Saving…' : 'Save Subtitles Settings' }}
+              </button>
+              <button
+                hlmBtn
+                type="button"
+                variant="outline"
+                [disabled]="
+                  testingOpensubtitles() ||
+                  (!opensubtitlesApiKeyInput().trim() && (!s.hasOpensubtitlesApiKey || clearOpensubtitlesApiKey()))
+                "
+                (click)="testOpensubtitles()"
+              >
+                {{ testingOpensubtitles() ? 'Testing…' : 'Test Connection' }}
+              </button>
+              <span class="text-[11px] text-muted-foreground">
+                Tests your unsaved credentials (or stored secrets if blank) without saving.
+              </span>
+            </div>
+          </section>
+
+          <!-- TAB 5: Downloader -->
           <section hlmTabsContent="downloader" hlmCard class="gap-5 p-5">
             <div>
               <h2 class="text-base font-semibold">Downloader Engine</h2>
@@ -2157,6 +2479,18 @@ export class SettingsComponent implements OnInit {
   protected readonly minDailyCredits = MIN_DAILY_CREDITS;
   protected readonly maxDailyCredits = MAX_DAILY_CREDITS;
   protected readonly maxAdminRecipients = MAX_ADMIN_EMAIL_RECIPIENTS;
+  protected readonly maxSubtitleLanguages = MAX_SUBTITLE_PREFERRED_LANGUAGES;
+  protected readonly commonSubtitleLanguagePresets: ReadonlyArray<{ code: string; label: string }> = [
+    { code: 'en', label: 'English' },
+    { code: 'zh-cn', label: 'Chinese (Simplified)' },
+    { code: 'zh-tw', label: 'Chinese (Traditional)' },
+    { code: 'es', label: 'Spanish' },
+    { code: 'fr', label: 'French' },
+    { code: 'de', label: 'German' },
+    { code: 'ja', label: 'Japanese' },
+    { code: 'ko', label: 'Korean' },
+    { code: 'pt-br', label: 'Portuguese (BR)' },
+  ];
 
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
@@ -2192,6 +2526,22 @@ export class SettingsComponent implements OnInit {
   protected readonly savingJellyfin = signal<boolean>(false);
   protected readonly testingJellyfin = signal<boolean>(false);
   protected readonly jellyfinTestResult = signal<JellyfinTestResult | null>(null);
+
+  // OpenSubtitles form state (write-only API key & password)
+  protected readonly opensubtitlesApiKeyInput = signal<string>('');
+  protected readonly clearOpensubtitlesApiKey = signal<boolean>(false);
+  protected readonly opensubtitlesUsername = signal<string>('');
+  protected readonly opensubtitlesPasswordInput = signal<string>('');
+  protected readonly clearOpensubtitlesPassword = signal<boolean>(false);
+  protected readonly subtitlePreferredLanguages = signal<string[]>([
+    ...DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
+  ]);
+  protected readonly subtitleLanguageInput = signal<string>('');
+  protected readonly subtitleLanguageError = signal<string | null>(null);
+  protected readonly subtitlesError = signal<string | null>(null);
+  protected readonly savingSubtitles = signal<boolean>(false);
+  protected readonly testingOpensubtitles = signal<boolean>(false);
+  protected readonly opensubtitlesTestResult = signal<OpenSubtitlesTestResult | null>(null);
 
   protected readonly unmatchedExcludedLibraryIds = computed(() => {
     const loadedIds = new Set(this.jellyfinLibraries().map((lib) => lib.id));
@@ -2582,6 +2932,207 @@ export class SettingsComponent implements OnInit {
       });
     } finally {
       this.testingJellyfin.set(false);
+    }
+  }
+
+  protected onOpensubtitlesApiKeyInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.opensubtitlesApiKeyInput.set(val);
+    if (val.trim().length > 0) {
+      this.clearOpensubtitlesApiKey.set(false);
+    }
+    this.subtitlesError.set(null);
+    this.opensubtitlesTestResult.set(null);
+  }
+
+  protected onClearOpensubtitlesApiKeyToggle(event: Event): void {
+    const checked = (event.target as HTMLInputElement).checked;
+    this.clearOpensubtitlesApiKey.set(checked);
+    if (checked) {
+      this.opensubtitlesApiKeyInput.set('');
+    }
+    this.subtitlesError.set(null);
+    this.opensubtitlesTestResult.set(null);
+  }
+
+  protected onOpensubtitlesPasswordInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.opensubtitlesPasswordInput.set(val);
+    if (val.trim().length > 0) {
+      this.clearOpensubtitlesPassword.set(false);
+    }
+    this.subtitlesError.set(null);
+    this.opensubtitlesTestResult.set(null);
+  }
+
+  protected onClearOpensubtitlesPasswordToggle(event: Event): void {
+    const checked = (event.target as HTMLInputElement).checked;
+    this.clearOpensubtitlesPassword.set(checked);
+    if (checked) {
+      this.opensubtitlesPasswordInput.set('');
+    }
+    this.subtitlesError.set(null);
+    this.opensubtitlesTestResult.set(null);
+  }
+
+  protected toggleSubtitleLanguagePreset(code: string): void {
+    this.subtitleLanguageError.set(null);
+    this.subtitlesError.set(null);
+    const current = this.subtitlePreferredLanguages();
+    if (current.includes(code)) {
+      this.subtitlePreferredLanguages.set(current.filter((item) => item !== code));
+      return;
+    }
+    const merged = normalizeSubtitlePreferredLanguages([...current, code]);
+    if (merged.length > MAX_SUBTITLE_PREFERRED_LANGUAGES) {
+      this.subtitleLanguageError.set(
+        `At most ${MAX_SUBTITLE_PREFERRED_LANGUAGES} preferred languages are allowed.`,
+      );
+      return;
+    }
+    this.subtitlePreferredLanguages.set(merged);
+  }
+
+  protected onSubtitleLanguageInput(event: Event): void {
+    const val = this.asInputValue(event);
+    this.subtitleLanguageError.set(null);
+    this.subtitlesError.set(null);
+    if (val.includes(',') || val.includes(';')) {
+      const parts = val.split(/[,;]/);
+      const trailing = parts.pop() ?? '';
+      const parsed = parseSubtitleLanguagesInput(parts.join(','));
+      if (parsed.valid.length > 0) {
+        const merged = normalizeSubtitlePreferredLanguages([
+          ...this.subtitlePreferredLanguages(),
+          ...parsed.valid,
+        ]);
+        if (merged.length > MAX_SUBTITLE_PREFERRED_LANGUAGES) {
+          this.subtitleLanguageError.set(
+            `At most ${MAX_SUBTITLE_PREFERRED_LANGUAGES} preferred languages are allowed.`,
+          );
+        } else {
+          this.subtitlePreferredLanguages.set(merged);
+        }
+      }
+      if (parsed.invalid.length > 0) {
+        this.subtitleLanguageError.set(`Invalid language code: "${parsed.invalid[0]}"`);
+        this.subtitleLanguageInput.set(
+          [...parsed.invalid, trailing].filter((item) => item.trim().length > 0).join(', '),
+        );
+        return;
+      }
+      this.subtitleLanguageInput.set(trailing);
+      return;
+    }
+    this.subtitleLanguageInput.set(val);
+  }
+
+  protected onSubtitleLanguageKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+      event.preventDefault();
+      this.addSubtitleLanguagesFromInput();
+    }
+  }
+
+  protected addSubtitleLanguagesFromInput(): boolean {
+    this.subtitleLanguageError.set(null);
+    const raw = this.subtitleLanguageInput().trim();
+    if (raw.length === 0) return true;
+
+    const parsed = parseSubtitleLanguagesInput(raw);
+    if (parsed.invalid.length > 0) {
+      this.subtitleLanguageError.set(`Invalid language code: "${parsed.invalid[0]}"`);
+      return false;
+    }
+    if (parsed.valid.length > 0) {
+      const merged = normalizeSubtitlePreferredLanguages([
+        ...this.subtitlePreferredLanguages(),
+        ...parsed.valid,
+      ]);
+      if (merged.length > MAX_SUBTITLE_PREFERRED_LANGUAGES) {
+        this.subtitleLanguageError.set(
+          `At most ${MAX_SUBTITLE_PREFERRED_LANGUAGES} preferred languages are allowed.`,
+        );
+        return false;
+      }
+      this.subtitlePreferredLanguages.set(merged);
+    }
+    this.subtitleLanguageInput.set('');
+    return true;
+  }
+
+  protected removeSubtitleLanguage(lang: string): void {
+    this.subtitlePreferredLanguages.update((list) => list.filter((item) => item !== lang));
+    this.subtitleLanguageError.set(null);
+    this.subtitlesError.set(null);
+  }
+
+  protected async saveSubtitlesSettings(): Promise<void> {
+    this.subtitlesError.set(null);
+    if (this.subtitleLanguageInput().trim().length > 0) {
+      const ok = this.addSubtitleLanguagesFromInput();
+      if (!ok) {
+        this.subtitlesError.set(
+          this.subtitleLanguageError() ?? 'Fix invalid subtitle language codes before saving.',
+        );
+        return;
+      }
+    }
+
+    const draft: OpenSubtitlesDraft = {
+      apiKeyInput: this.opensubtitlesApiKeyInput(),
+      clearApiKey: this.clearOpensubtitlesApiKey(),
+      username: this.opensubtitlesUsername(),
+      passwordInput: this.opensubtitlesPasswordInput(),
+      clearPassword: this.clearOpensubtitlesPassword(),
+      preferredLanguages: this.subtitlePreferredLanguages(),
+    };
+
+    const validationError = validateOpenSubtitlesDraft(draft);
+    if (validationError) {
+      this.subtitlesError.set(validationError);
+      return;
+    }
+
+    this.savingSubtitles.set(true);
+    try {
+      const payload = buildOpenSubtitlesUpdatePayload(draft);
+      const res = await this.api.put<SettingsResponse>('/api/settings', payload);
+      this.hydrateFromPublicSettings(res.settings);
+      this.toast.success('OpenSubtitles settings saved');
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : 'Failed to save OpenSubtitles settings.';
+      this.subtitlesError.set(msg);
+      this.toast.error(msg);
+    } finally {
+      this.savingSubtitles.set(false);
+    }
+  }
+
+  protected async testOpensubtitles(): Promise<void> {
+    this.testingOpensubtitles.set(true);
+    this.opensubtitlesTestResult.set(null);
+    try {
+      const payload = buildTestOpenSubtitlesPayload({
+        apiKeyInput: this.opensubtitlesApiKeyInput(),
+        clearApiKey: this.clearOpensubtitlesApiKey(),
+        username: this.opensubtitlesUsername(),
+        passwordInput: this.opensubtitlesPasswordInput(),
+        clearPassword: this.clearOpensubtitlesPassword(),
+      });
+      const res = await this.api.post<OpenSubtitlesTestResult>(
+        '/api/settings/test-opensubtitles',
+        payload,
+      );
+      this.opensubtitlesTestResult.set(res);
+    } catch (err) {
+      this.opensubtitlesTestResult.set({
+        ok: false,
+        error: err instanceof ApiError ? err.message : 'OpenSubtitles connection test failed.',
+      });
+    } finally {
+      this.testingOpensubtitles.set(false);
     }
   }
 
@@ -3089,6 +3640,20 @@ export class SettingsComponent implements OnInit {
     this.jellyfinExcludedLibraryIds.set(normalizeExcludedLibraryIds(s.jellyfinExcludedLibraryIds ?? []));
     this.jellyfinExcludedTags.set(normalizeExcludedTags(s.jellyfinExcludedTags ?? []));
     this.excludedTagInput.set('');
+
+    this.opensubtitlesApiKeyInput.set('');
+    this.clearOpensubtitlesApiKey.set(false);
+    this.opensubtitlesUsername.set(s.opensubtitlesUsername ?? '');
+    this.opensubtitlesPasswordInput.set('');
+    this.clearOpensubtitlesPassword.set(false);
+    this.subtitlePreferredLanguages.set(
+      Array.isArray(s.subtitlePreferredLanguages)
+        ? normalizeSubtitlePreferredLanguages(s.subtitlePreferredLanguages)
+        : [...DEFAULT_SUBTITLE_PREFERRED_LANGUAGES],
+    );
+    this.subtitleLanguageInput.set('');
+    this.subtitleLanguageError.set(null);
+    this.subtitlesError.set(null);
 
     this.maxConcurrentDownloads.set(s.maxConcurrentDownloads);
     this.downloadSplit.set(s.downloadSplit);

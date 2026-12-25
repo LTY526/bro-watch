@@ -6,6 +6,7 @@ import {
   type SourcePickerPreferenceField,
   type StorageLike,
   applyAlternativeSelection,
+  buildDirectDownloadPayloads,
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
@@ -477,5 +478,76 @@ describe('source-picker.utils', () => {
       sortOrder: 'size_desc',
       cachedOnly: false,
     });
+  });
+
+  it('attaches optional subtitles strictly to download dispositions and direct download payloads', () => {
+    const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
+    const episodes = [
+      { season: 1, episode: 1, episodeTitle: 'Ep 1', requestItemId: 301 },
+      { season: 1, episode: 2, episodeTitle: 'Ep 2', requestItemId: 302 },
+    ];
+    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], [], true);
+    rows[1] = { ...rows[1], action: 'decline', reason: 'Unavailable' };
+
+    const subsMap = new Map([
+      [
+        '1:1',
+        [
+          {
+            provider: 'opensubtitles' as const,
+            providerFileId: '501',
+            language: 'en',
+            releaseName: 'Show.S01E01.FLUX',
+          },
+        ],
+      ],
+      [
+        '1:2',
+        [
+          {
+            provider: 'opensubtitles' as const,
+            providerFileId: '502',
+            language: 'en',
+            releaseName: 'Show.S01E02.FLUX',
+          },
+        ],
+      ],
+    ]);
+
+    const fulfillPayload = buildFulfillRequestPayload(rows, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+      subtitlesByEpisode: subsMap,
+    });
+    expect(fulfillPayload.dispositions[0].subtitles).toEqual([
+      {
+        provider: 'opensubtitles',
+        providerFileId: '501',
+        language: 'en',
+        releaseName: 'Show.S01E01.FLUX',
+      },
+    ]);
+    // Non-download dispositions MUST never carry subtitles (backend rejects with 400)
+    expect('subtitles' in fulfillPayload.dispositions[1]).toBe(false);
+
+    const directPayloads = buildDirectDownloadPayloads(rows, {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'Show',
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+      subtitlesByEpisode: subsMap,
+    });
+    expect(directPayloads.length).toBe(1);
+    expect(directPayloads[0].subtitles).toEqual([
+      {
+        provider: 'opensubtitles',
+        providerFileId: '501',
+        language: 'en',
+        releaseName: 'Show.S01E01.FLUX',
+      },
+    ]);
   });
 });
