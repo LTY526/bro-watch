@@ -497,4 +497,33 @@ describe('Confined Multi-Mount Filesystem & Deterministic Sanitizer', () => {
     // Direct helper createMediaDir rejects escaping name
     expect(() => createMediaDir(moviesRoot, '../escape', [moviesRoot])).toThrow(FilesystemError);
   });
+
+  test('falls back to renameSync when hard links are unsupported (FUSE/rclone ENOSYS and EOPNOTSUPP)', () => {
+    const roots = [tvRoot];
+    const stagingDir = getStagingDir(tvRoot, 202);
+    mkdirSync(stagingDir, { recursive: true });
+
+    for (const [idx, errCode] of (['ENOSYS', 'EOPNOTSUPP'] as const).entries()) {
+      const stagedSource = path.join(stagingDir, `episode-${idx}.mkv`);
+      writeFileSync(stagedSource, `FUSE_DATA_${errCode}`, 'utf8');
+      const destPath = path.join(tvRoot, 'FUSE Show (2025)', 'Season 01', `Episode ${idx + 1}.mkv`);
+
+      const moved = moveStagedFileSafely({
+        sourcePath: stagedSource,
+        destinationPath: destPath,
+        mediaRoots: roots,
+        collisionPolicy: 'error',
+        fsOps: {
+          linkSync: () => {
+            throw Object.assign(new Error(`${errCode}: hard links unsupported`), { code: errCode });
+          },
+        },
+      });
+
+      expect(moved.usedExdevFallback).toBe(false);
+      expect(moved.finalPath).toBe(destPath);
+      expect(readFileSync(destPath, 'utf8')).toBe(`FUSE_DATA_${errCode}`);
+      expect(existsSync(stagedSource)).toBe(false);
+    }
+  });
 });

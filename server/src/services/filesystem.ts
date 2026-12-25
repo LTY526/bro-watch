@@ -795,7 +795,13 @@ export function moveStagedFileSafely(options: MoveStagedFileOptions): MoveStaged
           throw copyErr;
         }
       }
-      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EACCES') {
+      if (
+        code === 'EPERM' ||
+        code === 'ENOTSUP' ||
+        code === 'EOPNOTSUPP' ||
+        code === 'ENOSYS' ||
+        code === 'EACCES'
+      ) {
         if (safeLstat(targetPath)) {
           if (policy === 'suffix') continue;
           throw new FilesystemError('DESTINATION_EXISTS', 'Destination file already exists', 409, {
