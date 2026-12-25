@@ -11,10 +11,10 @@ const MANIFEST_SECRET_PATH_PATTERN =
 const MEDIABROWSER_TOKEN_PATTERN = /(MediaBrowser\s+[^"'\r\n]*?\bToken=")([^"]+)(")/gi;
 
 const HEADER_LINE_PATTERN =
-  /(\b(?:Authorization|Proxy-Authorization|X-Emby-Token|X-MediaBrowser-Token|X-Api-Key|Cookie|Set-Cookie)\s*:\s*)([^\r\n]+)/gi;
+  /(\b(?:Authorization|Proxy-Authorization|X-Emby-Token|X-MediaBrowser-Token|X-Api-Key|Api-Key|Cookie|Set-Cookie)\s*:\s*)([^\r\n]+)/gi;
 
 const JSON_HEADER_PATTERN =
-  /("(?:authorization|proxy-authorization|x-emby-token|x-mediabrowser-token|x-api-key|cookie|set-cookie)"\s*:\s*")([^"]+)(")/gi;
+  /("(?:authorization|proxy-authorization|x-emby-token|x-mediabrowser-token|x-api-key|api-key|cookie|set-cookie)"\s*:\s*")([^"]+)(")/gi;
 
 const URL_IN_TEXT_PATTERN = /https?:\/\/[^\s'"<>)\]}]+/gi;
 

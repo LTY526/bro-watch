@@ -607,4 +607,193 @@ describe('Admin Write-Only Settings API', () => {
       unsub();
     }
   });
+
+  test('saves, preserves, clears, and redacts OpenSubtitles settings and exposes /api/settings/test-opensubtitles', async () => {
+    const testApiKey = ['test', 'os', 'key', 'fixture'].join('-');
+    const testUserPass = ['test', 'os', 'pass', 'fixture'].join('-');
+    const testJwt = ['test', 'jwt', 'fixture'].join('-');
+    const fetchCalls: Array<{ url: string; method: string; apiKey: string | null; auth: string | null }> = [];
+    const opensubtitlesFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      fetchCalls.push({
+        url,
+        method: init?.method ?? 'GET',
+        apiKey: headers.get('api-key'),
+        auth: headers.get('authorization'),
+      });
+      if (url.endsWith('/infos/languages')) {
+        if (headers.get('api-key') === testApiKey) {
+          return new Response(JSON.stringify({ data: [{ language_code: 'en' }] }), { status: 200 });
+        }
+        return new Response('Unauthorized', { status: 401 });
+      }
+      if (url.endsWith('/login')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { username?: string; password?: string };
+        if (body.username === 'alice' && body.password === testUserPass) {
+          return new Response(
+            JSON.stringify({
+              token: testJwt,
+              base_url: 'vip-api.opensubtitles.com',
+              user: { allowed_downloads: 100, level: 'VIP Member' },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('Unauthorized', { status: 401 });
+      }
+      if (url.endsWith('/infos/user')) {
+        return new Response(
+          JSON.stringify({
+            data: { allowed_downloads: 100, remaining_downloads: 87, level: 'VIP Member' },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+      }),
+      dbPath: ':memory:',
+      opensubtitlesFetch,
+    });
+    runtimes.push(runtime);
+    const { app, db } = runtime;
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'viewer', password: 'ViewerPassword123!', role: 'user' }),
+    });
+    const userCookie = await loginAs(app, 'viewer', 'ViewerPassword123!');
+
+    // Defaults
+    const initialRes = await app.request('/api/settings', { headers: { Cookie: adminCookie } });
+    const initial = (await initialRes.json()) as {
+      settings: {
+        hasOpensubtitlesApiKey: boolean;
+        opensubtitlesUsername: string | null;
+        hasOpensubtitlesPassword: boolean;
+        subtitlePreferredLanguages: string[];
+      };
+    };
+    expect(initial.settings.hasOpensubtitlesApiKey).toBe(false);
+    expect(initial.settings.opensubtitlesUsername).toBeNull();
+    expect(initial.settings.hasOpensubtitlesPassword).toBe(false);
+    expect(initial.settings.subtitlePreferredLanguages).toEqual(['en', 'zh-cn', 'zh-tw']);
+
+    // Admin RBAC on /api/settings/test-opensubtitles
+    expect((await app.request('/api/settings/test-opensubtitles', { method: 'POST' })).status).toBe(401);
+    expect(
+      (
+        await app.request('/api/settings/test-opensubtitles', {
+          method: 'POST',
+          headers: { Cookie: userCookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Test unsaved API-key-only candidate without persisting
+    const unsavedKeyRes = await app.request('/api/settings/test-opensubtitles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ opensubtitlesApiKey: testApiKey }),
+    });
+    expect(unsavedKeyRes.status).toBe(200);
+    expect(await unsavedKeyRes.json()).toEqual({ ok: true, authenticated: false });
+    expect(getRawSettings(db).opensubtitlesApiKey).toBeNull();
+
+    // Save OpenSubtitles credentials + preferred languages
+    const saveRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        opensubtitlesApiKey: testApiKey,
+        opensubtitlesUsername: 'alice',
+        opensubtitlesPassword: testUserPass,
+        subtitlePreferredLanguages: ['EN', 'zh-CN', 'en', 'ja'],
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+    const saveText = await saveRes.text();
+    expect(saveText).not.toContain(testApiKey);
+    expect(saveText).not.toContain(testUserPass);
+    const savedParsed = JSON.parse(saveText) as {
+      settings: {
+        hasOpensubtitlesApiKey: boolean;
+        opensubtitlesUsername: string | null;
+        hasOpensubtitlesPassword: boolean;
+        subtitlePreferredLanguages: string[];
+      };
+    };
+    expect(savedParsed.settings.hasOpensubtitlesApiKey).toBe(true);
+    expect(savedParsed.settings.opensubtitlesUsername).toBe('alice');
+    expect(savedParsed.settings.hasOpensubtitlesPassword).toBe(true);
+    expect(savedParsed.settings.subtitlePreferredLanguages).toEqual(['en', 'zh-cn', 'ja']);
+
+    // Known secrets includes both OpenSubtitles secrets
+    const secrets = getKnownSecrets(db);
+    expect(secrets).toContain(testApiKey);
+    expect(secrets).toContain(testUserPass);
+
+    // Test saved credentials via empty POST /api/settings/test-opensubtitles
+    const savedTestRes = await app.request('/api/settings/test-opensubtitles', {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(savedTestRes.status).toBe(200);
+    expect(await savedTestRes.json()).toEqual({
+      ok: true,
+      authenticated: true,
+      remaining: 87,
+      allowedDownloads: 100,
+      userLevel: 'VIP Member',
+    });
+
+    // Blank PUT preserves secrets
+    const preserveRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ opensubtitlesApiKey: '', opensubtitlesPassword: '' }),
+    });
+    expect(preserveRes.status).toBe(200);
+    expect(getRawSettings(db).opensubtitlesApiKey).toBe(testApiKey);
+    expect(getRawSettings(db).opensubtitlesPassword).toBe(testUserPass);
+
+    // Explicit clears work
+    const clearRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        clearOpensubtitlesApiKey: true,
+        clearOpensubtitlesPassword: true,
+      }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(getRawSettings(db).opensubtitlesApiKey).toBeNull();
+    expect(getRawSettings(db).opensubtitlesPassword).toBeNull();
+
+    // Validation rejections
+    for (const badPayload of [
+      { opensubtitlesApiKey: 'abc', clearOpensubtitlesApiKey: true },
+      { opensubtitlesPassword: 'abc', clearOpensubtitlesPassword: true },
+      { subtitlePreferredLanguages: ['../en'] },
+      { subtitlePreferredLanguages: ['english_invalid'] },
+      { opensubtitlesUsername: 'bad\r\nuser' },
+    ]) {
+      const res = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(badPayload),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    expect(fetchCalls.length).toBeGreaterThanOrEqual(3);
+  });
 });

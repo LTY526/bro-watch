@@ -1,4 +1,6 @@
 import type { Database } from 'bun:sqlite';
+import { existsSync } from 'node:fs';
+import type { MediaType } from '../db';
 import {
   getKnownSecrets,
   getRawSettings,
@@ -7,6 +9,7 @@ import {
   type LibraryRootSetting,
 } from '../routes/settings';
 import { sanitizeErrorMessage } from '../security/redact';
+import { FilesystemError, resolveSafeMediaPath } from './filesystem';
 
 export class JellyfinServiceError extends Error {
   public readonly code: string;
@@ -31,6 +34,29 @@ export interface MappedJellyfinPath {
   jellyfinPath: string;
   matchedRootId: string | null;
   mapped: boolean;
+}
+
+export interface MappedContainerPath {
+  containerPath: string;
+  matchedRootId: string | null;
+  mapped: boolean;
+}
+
+export interface ResolvedJellyfinMediaItem {
+  jellyfinItemId: string;
+  mediaType: MediaType;
+  season: number | null;
+  episode: number | null;
+  multiEpisodeRange?: { start: number; end: number };
+  jellyfinPath: string;
+  containerPath: string | null;
+  pathResolved: boolean;
+  reason?: string;
+}
+
+export interface ResolveJellyfinMediaPathsResult {
+  items: ResolvedJellyfinMediaItem[];
+  warning?: string;
 }
 
 export interface TestJellyfinCandidate {
@@ -489,6 +515,57 @@ export function mapContainerToJellyfinPath(
   };
 }
 
+export function mapJellyfinToContainerPath(
+  jellyfinPath: string,
+  libraryRoots: readonly LibraryRootSetting[],
+): MappedContainerPath {
+  const normalizedTarget = normalizePosixPath(jellyfinPath);
+  let bestMatch: { root: LibraryRootSetting; normalizedJfRoot: string } | null = null;
+
+  for (const root of libraryRoots) {
+    if (!root.containerPath || !root.jellyfinPath) continue;
+    const normalizedJfRoot = normalizePosixPath(root.jellyfinPath);
+    const isExact = normalizedTarget === normalizedJfRoot;
+    const isChild =
+      normalizedJfRoot === '/'
+        ? normalizedTarget.startsWith('/')
+        : normalizedTarget.startsWith(`${normalizedJfRoot}/`);
+
+    if (isExact || isChild) {
+      if (!bestMatch || normalizedJfRoot.length > bestMatch.normalizedJfRoot.length) {
+        bestMatch = { root, normalizedJfRoot };
+      }
+    }
+  }
+
+  if (!bestMatch) {
+    return {
+      containerPath: normalizedTarget,
+      matchedRootId: null,
+      mapped: false,
+    };
+  }
+
+  const normalizedContainerRoot = normalizePosixPath(bestMatch.root.containerPath);
+  const suffix =
+    bestMatch.normalizedJfRoot === '/'
+      ? normalizedTarget
+      : normalizedTarget.slice(bestMatch.normalizedJfRoot.length);
+
+  const joined =
+    suffix.length === 0
+      ? normalizedContainerRoot
+      : normalizedContainerRoot === '/'
+        ? suffix
+        : `${normalizedContainerRoot}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+
+  return {
+    containerPath: normalizePosixPath(joined),
+    matchedRootId: bestMatch.root.id,
+    mapped: true,
+  };
+}
+
 export async function testJellyfinConnection(
   db: Database,
   candidate?: TestJellyfinCandidate,
@@ -927,7 +1004,7 @@ async function querySeriesEpisodes(
   fetchFn: typeof fetch,
   timeoutMs: number,
 ): Promise<JellyfinItemPayload[]> {
-  const params = `ParentId=${encodeURIComponent(seriesId)}&Recursive=true&IncludeItemTypes=Episode&Fields=Tags`;
+  const params = `ParentId=${encodeURIComponent(seriesId)}&Recursive=true&IncludeItemTypes=Episode&Fields=Tags,Path`;
   return fetchPaginatedJellyfinItems(
     baseUrl,
     params,
@@ -1256,4 +1333,218 @@ export async function checkJellyfinAvailability(
 ): Promise<LibraryAvailabilityResult> {
   const evaluation = await evaluateJellyfinAvailability(db, imdbId, options);
   return evaluation.result;
+}
+
+export async function resolveJellyfinMediaPaths(
+  db: Database,
+  mediaType: MediaType,
+  imdbId: string,
+  mediaRoots: readonly string[],
+  options: JellyfinFetchOptions = {},
+): Promise<ResolveJellyfinMediaPathsResult> {
+  const normalizedImdbId = imdbId.trim().toLowerCase();
+  const raw = getRawSettings(db);
+  if (!raw.jellyfinUrl || !raw.jellyfinApiKey) {
+    return { items: [] };
+  }
+
+  const secrets = getKnownSecrets(db);
+  let baseUrl: string;
+  try {
+    baseUrl = normalizeBaseUrl(raw.jellyfinUrl);
+  } catch (err) {
+    return {
+      items: [],
+      warning: sanitizeErrorMessage(err, secrets) || 'Invalid Jellyfin URL',
+    };
+  }
+
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const headers = buildJellyfinHeaders(raw.jellyfinApiKey);
+  const excludedLibraryIdSet = new Set(normalizeExcludedLibraryIds(raw.jellyfinExcludedLibraryIds));
+  const excludedTagSet = new Set(normalizeExcludedTags(raw.jellyfinExcludedTags));
+
+  const mapAndValidate = (
+    rawPath: string,
+  ): { containerPath: string | null; pathResolved: boolean; reason?: string } => {
+    const normalizedJfPath = normalizePosixPath(rawPath);
+    const mapped = mapJellyfinToContainerPath(normalizedJfPath, raw.libraryRoots);
+    try {
+      const verified = resolveSafeMediaPath(mapped.containerPath, mediaRoots, {
+        rejectSymlinkLeaf: true,
+      });
+      if (!existsSync(verified.resolvedPath)) {
+        return {
+          containerPath: null,
+          pathResolved: false,
+          reason: 'FILE_NOT_FOUND',
+        };
+      }
+      return {
+        containerPath: verified.resolvedPath,
+        pathResolved: true,
+      };
+    } catch (err) {
+      if (!mapped.mapped) {
+        return {
+          containerPath: null,
+          pathResolved: false,
+          reason: 'UNMAPPED_JELLYFIN_PATH',
+        };
+      }
+      const code = err instanceof FilesystemError ? err.code : 'PATH_RESOLUTION_FAILED';
+      return {
+        containerPath: null,
+        pathResolved: false,
+        reason: code,
+      };
+    }
+  };
+
+  try {
+    let mediaItems: JellyfinItemPayload[];
+    if (excludedLibraryIdSet.size === 0) {
+      mediaItems = await fetchLibraryMediaItems(
+        baseUrl,
+        headers,
+        fetchFn,
+        timeoutMs,
+        'ProviderIds,Tags,Path',
+      );
+    } else {
+      const virtualFolders = await fetchJellyfinVirtualFolders(
+        baseUrl,
+        raw.jellyfinApiKey,
+        fetchFn,
+        timeoutMs,
+        secrets,
+      );
+      const includedLibraries = virtualFolders.filter((lib) => !excludedLibraryIdSet.has(lib.id));
+      mediaItems = [];
+      for (const lib of includedLibraries) {
+        const libItems = await fetchLibraryMediaItems(
+          baseUrl,
+          headers,
+          fetchFn,
+          timeoutMs,
+          'ProviderIds,Tags,Path',
+          lib.id,
+        );
+        mediaItems.push(...libItems);
+      }
+    }
+
+    if (mediaType === 'movie') {
+      const seenKeys = new Set<string>();
+      const resolvedMovies: ResolvedJellyfinMediaItem[] = [];
+
+      for (const item of mediaItems) {
+        if (item.Type !== 'Movie') continue;
+        if (extractImdbIdFromProviderIds(item.ProviderIds) !== normalizedImdbId) continue;
+        if (hasExcludedTag(item, excludedTagSet)) continue;
+        if (typeof item.Path !== 'string' || item.Path.trim().length === 0) continue;
+
+        const normalizedJfPath = normalizePosixPath(item.Path.trim());
+        const validation = mapAndValidate(normalizedJfPath);
+        const dedupeKey = validation.containerPath
+          ? `path:${validation.containerPath}`
+          : `jf:${normalizedJfPath}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        resolvedMovies.push({
+          jellyfinItemId: typeof item.Id === 'string' && item.Id.length > 0 ? item.Id : dedupeKey,
+          mediaType: 'movie',
+          season: null,
+          episode: null,
+          jellyfinPath: normalizedJfPath,
+          containerPath: validation.containerPath,
+          pathResolved: validation.pathResolved,
+          ...(validation.reason ? { reason: validation.reason } : {}),
+        });
+      }
+
+      return { items: resolvedMovies };
+    }
+
+    const seriesIds: string[] = [];
+    const seenSeriesIds = new Set<string>();
+    for (const item of mediaItems) {
+      if (item.Type !== 'Series') continue;
+      if (extractImdbIdFromProviderIds(item.ProviderIds) !== normalizedImdbId) continue;
+      if (hasExcludedTag(item, excludedTagSet)) continue;
+      if (typeof item.Id !== 'string' || item.Id.length === 0 || seenSeriesIds.has(item.Id)) {
+        continue;
+      }
+      seenSeriesIds.add(item.Id);
+      seriesIds.push(item.Id);
+    }
+
+    const byPhysicalFile = new Map<string, ResolvedJellyfinMediaItem>();
+
+    for (const seriesId of seriesIds) {
+      const epItems = await querySeriesEpisodes(baseUrl, seriesId, headers, fetchFn, timeoutMs);
+      for (const ep of epItems) {
+        if (hasExcludedTag(ep, excludedTagSet)) continue;
+        if (typeof ep.ParentIndexNumber !== 'number' || typeof ep.IndexNumber !== 'number') {
+          continue;
+        }
+        if (typeof ep.Path !== 'string' || ep.Path.trim().length === 0) {
+          continue;
+        }
+
+        const season = Math.max(0, Math.floor(ep.ParentIndexNumber));
+        const startEp = Math.max(0, Math.floor(ep.IndexNumber));
+        const endEp =
+          typeof ep.IndexNumberEnd === 'number' && ep.IndexNumberEnd >= startEp
+            ? Math.min(startEp + 20, Math.floor(ep.IndexNumberEnd))
+            : startEp;
+
+        const normalizedJfPath = normalizePosixPath(ep.Path.trim());
+        const validation = mapAndValidate(normalizedJfPath);
+        const dedupeKey = validation.containerPath
+          ? `path:${validation.containerPath}`
+          : `jf:${normalizedJfPath}`;
+
+        const existing = byPhysicalFile.get(dedupeKey);
+        if (existing) {
+          const existingStart = existing.multiEpisodeRange?.start ?? existing.episode ?? startEp;
+          const existingEnd = existing.multiEpisodeRange?.end ?? existing.episode ?? endEp;
+          const mergedStart = Math.min(existingStart, startEp);
+          const mergedEnd = Math.max(existingEnd, endEp);
+          existing.episode = mergedStart;
+          if (mergedEnd > mergedStart) {
+            existing.multiEpisodeRange = { start: mergedStart, end: mergedEnd };
+          }
+          continue;
+        }
+
+        byPhysicalFile.set(dedupeKey, {
+          jellyfinItemId: typeof ep.Id === 'string' && ep.Id.length > 0 ? ep.Id : dedupeKey,
+          mediaType: 'series',
+          season,
+          episode: startEp,
+          ...(endEp > startEp ? { multiEpisodeRange: { start: startEp, end: endEp } } : {}),
+          jellyfinPath: normalizedJfPath,
+          containerPath: validation.containerPath,
+          pathResolved: validation.pathResolved,
+          ...(validation.reason ? { reason: validation.reason } : {}),
+        });
+      }
+    }
+
+    const episodes = Array.from(byPhysicalFile.values()).sort((a, b) => {
+      const seasonDiff = (a.season ?? 0) - (b.season ?? 0);
+      if (seasonDiff !== 0) return seasonDiff;
+      return (a.episode ?? 0) - (b.episode ?? 0);
+    });
+
+    return { items: episodes };
+  } catch (err) {
+    return {
+      items: [],
+      warning: sanitizeErrorMessage(err, secrets) || 'Failed to query Jellyfin media paths',
+    };
+  }
 }

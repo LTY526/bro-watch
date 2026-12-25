@@ -51,6 +51,10 @@ import {
   DEFAULT_MIN_MEDIA_BYTES,
   validateStagedMedia,
 } from './media-validator';
+import {
+  cleanupStagedSubtitles,
+  finalizeStagedSubtitles,
+} from './subtitles/staging';
 
 export const ACTIVE_DOWNLOAD_STATUSES: readonly DownloadStatus[] = [
   'queued',
@@ -1142,6 +1146,7 @@ export class DownloadManager {
     }
 
     this.cleanupStagingDir(row.staging_dir);
+    cleanupStagedSubtitles(this.config.mediaRoots, downloadId, row.destination_root);
     this.lastSseBroadcastAt.delete(downloadId);
     this.lastDbPersistAt.delete(downloadId);
 
@@ -1154,6 +1159,10 @@ export class DownloadManager {
            WHERE id = ?`,
         )
         .run(now, downloadId);
+
+      this.db
+        .query("DELETE FROM download_subtitles WHERE download_id = ? AND status = 'staged'")
+        .run(downloadId);
 
       // If this cancelled download wrote the current show preference (e.g. accidental wrong folder),
       // revert the preference to the prior non-cancelled download (or clear if none exist).
@@ -1415,6 +1424,8 @@ export class DownloadManager {
       );
     }
 
+    cleanupStagedSubtitles(this.config.mediaRoots, downloadId, row.destination_root);
+
     // History-only DB delete — NEVER touches final media files in media roots!
     const result = this.db.query('DELETE FROM downloads WHERE id = ?').run(downloadId);
     return result.changes > 0;
@@ -1477,12 +1488,17 @@ export class DownloadManager {
 
       if (taskStatus.status === 'removed') {
         this.cleanupStagingDir(row.staging_dir);
+        cleanupStagedSubtitles(this.config.mediaRoots, row.id, row.destination_root);
         const removedRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
               "UPDATE downloads SET status = 'cancelled', aria2_gid = NULL, speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ?",
             )
             .run(now, row.id);
+
+          this.db
+            .query("DELETE FROM download_subtitles WHERE download_id = ? AND status = 'staged'")
+            .run(row.id);
 
           const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
           const affectedRequestIds = new Set<number>();
@@ -1777,6 +1793,12 @@ export class DownloadManager {
         void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
       }
 
+      finalizeStagedSubtitles(this.db, this.config.mediaRoots, row.id, moved.finalPath, {
+        destinationRoot: row.destination_root,
+        fsOps: this.fsOps,
+        now: this.now,
+      });
+
       const completedAt = this.now();
       const outcome = withImmediateTx(this.db, () => {
         this.db
@@ -1848,6 +1870,12 @@ export class DownloadManager {
   }
 
   private completeAlreadyMovedRow(row: DownloadRow): void {
+    finalizeStagedSubtitles(this.db, this.config.mediaRoots, row.id, row.destination_path, {
+      destinationRoot: row.destination_root,
+      fsOps: this.fsOps,
+      now: this.now,
+    });
+
     const completedAt = this.now();
     const outcome = withImmediateTx(this.db, () => {
       this.db

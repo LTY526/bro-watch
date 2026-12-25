@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
 import { openDatabase, type EventJobRow } from '../src/db';
@@ -15,7 +18,9 @@ import {
   extractImdbIdFromProviderIds,
   listJellyfinLibraries,
   mapContainerToJellyfinPath,
+  mapJellyfinToContainerPath,
   notifyJellyfinLibrary,
+  resolveJellyfinMediaPaths,
   testJellyfinConnection,
 } from '../src/services/jellyfin';
 
@@ -1101,5 +1106,198 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
     });
     expect(((await avail3.json()) as { inLibrary: boolean }).inLibrary).toBe(false);
     expect(virtualFolderFetches).toBe(2);
+  });
+
+  test('mapJellyfinToContainerPath performs exact longest-prefix inverse mapping on segment boundaries', () => {
+    const roots = [
+      { id: 'all', label: 'All', containerPath: '/media', jellyfinPath: '/data' },
+      { id: 'tv', label: 'TV', containerPath: '/media/tv', jellyfinPath: '/data/shows' },
+      { id: 'movies', label: 'Movies', containerPath: '/media/movies/', jellyfinPath: '/data/films/' },
+    ];
+
+    // Longest-prefix match picks /data/shows over /data
+    expect(
+      mapJellyfinToContainerPath('/data/shows/Andor (2022)/Season 01/Andor - S01E01.mkv', roots),
+    ).toEqual({
+      containerPath: '/media/tv/Andor (2022)/Season 01/Andor - S01E01.mkv',
+      matchedRootId: 'tv',
+      mapped: true,
+    });
+
+    // Exact root match
+    expect(mapJellyfinToContainerPath('/data/films', roots)).toEqual({
+      containerPath: '/media/movies',
+      matchedRootId: 'movies',
+      mapped: true,
+    });
+
+    // Segment boundary: /data/shows2 must NOT match /data/shows (falls back to /data -> /media/shows2)
+    expect(mapJellyfinToContainerPath('/data/shows2/Ep.mkv', roots)).toEqual({
+      containerPath: '/media/shows2/Ep.mkv',
+      matchedRootId: 'all',
+      mapped: true,
+    });
+
+    // Completely unmapped path
+    expect(mapJellyfinToContainerPath('/unmapped/video.mkv', roots)).toEqual({
+      containerPath: '/unmapped/video.mkv',
+      matchedRootId: null,
+      mapped: false,
+    });
+  });
+
+  test('resolveJellyfinMediaPaths resolves movies, deduplicates multi-episode Path items, flags unmapped roots, and degrades gracefully', async () => {
+    const tempRoot = realpathSync(mkdtempSync(path.join(tmpdir(), 'bro-watch-jf-paths-')));
+    const moviesRoot = path.join(tempRoot, 'movies');
+    const tvRoot = path.join(tempRoot, 'tv');
+    const movieDir = path.join(moviesRoot, 'Dune (2021)');
+    const seasonDir = path.join(tvRoot, 'Andor (2022)', 'Season 01');
+    mkdirSync(movieDir, { recursive: true });
+    mkdirSync(seasonDir, { recursive: true });
+
+    const movieFile = path.join(movieDir, 'Dune (2021).mkv');
+    const ep1File = path.join(seasonDir, 'Andor - S01E01-E02.mkv');
+    const ep3File = path.join(seasonDir, 'Andor - S01E03.mkv');
+    writeFileSync(movieFile, 'video');
+    writeFileSync(ep1File, 'video');
+    writeFileSync(ep3File, 'video');
+
+    const db = openDatabase(':memory:');
+    try {
+      const mockJfKey = ['mock', 'jf', 'path', 'key'].join('-');
+      seedSettings(db, {
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        jellyfinApiKey: mockJfKey,
+        libraryRoots: [
+          { id: 'movies', label: 'Movies', containerPath: moviesRoot, jellyfinPath: '/jf/movies' },
+          { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/jf/tv' },
+        ],
+      });
+
+      const requestedUrls: string[] = [];
+      const mockFetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        const parsed = new URL(url);
+        if (parsed.pathname === '/Items' && parsed.searchParams.get('ParentId') === 'series-andor') {
+          expect(parsed.searchParams.get('Fields')).toContain('Path');
+          return new Response(
+            JSON.stringify({
+              Items: [
+                {
+                  Id: 'ep-1-2',
+                  Type: 'Episode',
+                  ParentIndexNumber: 1,
+                  IndexNumber: 1,
+                  IndexNumberEnd: 2,
+                  Path: '/jf/tv/Andor (2022)/Season 01/Andor - S01E01-E02.mkv',
+                },
+                {
+                  Id: 'ep-3',
+                  Type: 'Episode',
+                  ParentIndexNumber: 1,
+                  IndexNumber: 3,
+                  Path: '/jf/tv/Andor (2022)/Season 01/Andor - S01E03.mkv',
+                },
+                {
+                  Id: 'ep-unmapped',
+                  Type: 'Episode',
+                  ParentIndexNumber: 1,
+                  IndexNumber: 4,
+                  Path: '/other/root/Andor - S01E04.mkv',
+                },
+              ],
+              TotalRecordCount: 3,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'movie-dune',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt1160419' },
+                Path: '/jf/movies/Dune (2021)/Dune (2021).mkv',
+              },
+              {
+                Id: 'series-andor',
+                Type: 'Series',
+                ProviderIds: { Imdb: 'tt9253284' },
+              },
+            ],
+            TotalRecordCount: 2,
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      const movieResult = await resolveJellyfinMediaPaths(
+        db,
+        'movie',
+        'tt1160419',
+        [moviesRoot, tvRoot],
+        { fetchFn: mockFetch },
+      );
+      expect(movieResult.warning).toBeUndefined();
+      expect(movieResult.items).toHaveLength(1);
+      expect(movieResult.items[0]).toMatchObject({
+        jellyfinItemId: 'movie-dune',
+        mediaType: 'movie',
+        containerPath: movieFile,
+        pathResolved: true,
+      });
+
+      const seriesResult = await resolveJellyfinMediaPaths(
+        db,
+        'series',
+        'tt9253284',
+        [moviesRoot, tvRoot],
+        { fetchFn: mockFetch },
+      );
+      expect(seriesResult.warning).toBeUndefined();
+      expect(seriesResult.items).toHaveLength(3);
+      expect(seriesResult.items[0]).toMatchObject({
+        season: 1,
+        episode: 1,
+        multiEpisodeRange: { start: 1, end: 2 },
+        containerPath: ep1File,
+        pathResolved: true,
+      });
+      expect(seriesResult.items[1]).toMatchObject({
+        season: 1,
+        episode: 3,
+        containerPath: ep3File,
+        pathResolved: true,
+      });
+      expect(seriesResult.items[1]!.multiEpisodeRange).toBeUndefined();
+      expect(seriesResult.items[2]).toMatchObject({
+        season: 1,
+        episode: 4,
+        containerPath: null,
+        pathResolved: false,
+        reason: 'UNMAPPED_JELLYFIN_PATH',
+      });
+
+      // Unreachable Jellyfin degrades gracefully with redacted warning
+      const failingFetch = (async () => {
+        throw new Error(`Network error with ${mockJfKey}`);
+      }) as unknown as typeof fetch;
+      const degraded = await resolveJellyfinMediaPaths(
+        db,
+        'movie',
+        'tt1160419',
+        [moviesRoot, tvRoot],
+        { fetchFn: failingFetch },
+      );
+      expect(degraded.items).toEqual([]);
+      expect(degraded.warning).toBeDefined();
+      expect(degraded.warning).not.toContain(mockJfKey);
+    } finally {
+      db.close();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

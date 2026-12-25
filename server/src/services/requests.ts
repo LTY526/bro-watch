@@ -51,6 +51,11 @@ import {
   validateSavedNotificationTargetsInTx,
   type RequestNotificationTargetDTO,
 } from './notifications';
+import type {
+  SubtitleSelectionInput,
+  SubtitleWarningDTO,
+  SubtitlesService,
+} from './subtitles/service';
 import {
   buildRequestResolvedEventInTx,
   calculateRequestRollup,
@@ -210,6 +215,7 @@ export interface FulfillDispositionInput {
   action: 'download' | 'external' | 'decline' | 'pending';
   stream?: FulfillStreamInput;
   destination?: FulfillDestinationInput;
+  subtitles?: SubtitleSelectionInput[];
   note?: string | null;
   reason?: string | null;
 }
@@ -223,6 +229,7 @@ export interface FulfillRequestInput {
 export interface FulfillRequestResult {
   request: RequestDTO;
   queuedDownloads: DownloadDTO[];
+  subtitleWarnings?: SubtitleWarningDTO[];
 }
 
 export interface FulfillExternalInput {
@@ -265,6 +272,7 @@ export interface RequestsServiceOptions {
   downloadManager: DownloadManager;
   eventBus: DomainEventBus;
   creditsService?: CreditsService;
+  subtitlesService?: SubtitlesService;
   jellyfinFetch?: typeof fetch;
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   jellyfinDebounceMs?: number;
@@ -347,6 +355,7 @@ export class RequestsService {
   private readonly downloadManager: DownloadManager;
   private readonly eventBus: DomainEventBus;
   private readonly creditsService: CreditsService;
+  private readonly subtitlesService?: SubtitlesService;
   private readonly jellyfinFetch?: typeof fetch;
   private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   private readonly jellyfinDebounceMs: number;
@@ -366,6 +375,7 @@ export class RequestsService {
         eventBus: options.eventBus,
         now: this.now,
       });
+    this.subtitlesService = options.subtitlesService;
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
@@ -1334,6 +1344,8 @@ export class RequestsService {
       sourceUrl: string;
       headers: Record<string, string>;
       linkedRequestUpdates: LinkedRequestUpdate[];
+      requestItemId: number;
+      subtitles?: SubtitleSelectionInput[];
     }
 
     const txOutcome = withImmediateTx(this.db, () => {
@@ -1529,7 +1541,11 @@ export class RequestsService {
             )
             .run(prepared.download.id, admin.id, now, item.id);
 
-          preparedDownloads.push(prepared);
+          preparedDownloads.push({
+            ...prepared,
+            requestItemId: item.id,
+            ...(disp.subtitles && disp.subtitles.length > 0 ? { subtitles: disp.subtitles } : {}),
+          });
           downloadItemIds.push(item.id);
         } else if (disp.action === 'external') {
           const safeNote = this.redactUserText(disp.note);
@@ -1684,9 +1700,9 @@ export class RequestsService {
       ...txOutcome.preparedDownloads.flatMap((p) => p.linkedRequestUpdates.map((u) => u.rollup)),
     ]);
 
-    // Post-commit ONLY: dispatch prepared downloads to aria2c
     const dispatchedDownloads: DownloadDTO[] = [];
     const overlappingUpdates: LinkedRequestUpdate[] = [];
+    const subtitleWarnings: SubtitleWarningDTO[] = [];
     let dispatchChanged = false;
 
     for (const prepared of txOutcome.preparedDownloads) {
@@ -1701,6 +1717,15 @@ export class RequestsService {
         dispatchedDownloads.push(dispatched);
         overlappingUpdates.push(...prepared.linkedRequestUpdates);
         dispatchChanged = true;
+
+        if (this.subtitlesService && prepared.subtitles && prepared.subtitles.length > 0) {
+          const warnings = await this.subtitlesService.attachSubtitlesToDownload(
+            dispatched.id,
+            prepared.subtitles,
+            { requestItemId: prepared.requestItemId },
+          );
+          subtitleWarnings.push(...warnings);
+        }
       } catch {
         // dispatchPreparedDownload already marked download + request item failed and recomputed rollup
         const failedDto = this.downloadManager.getDownload(prepared.download.id) ?? prepared.download;
@@ -1715,10 +1740,10 @@ export class RequestsService {
     const finalResult: FulfillRequestResult = {
       request: finalRequest,
       queuedDownloads: dispatchedDownloads,
+      ...(subtitleWarnings.length > 0 ? { subtitleWarnings } : {}),
     };
 
-    // Update cached idempotency response with post-dispatch DTOs if downloads were dispatched
-    if (scopedKey && dispatchChanged) {
+    if (scopedKey && (dispatchChanged || subtitleWarnings.length > 0)) {
       withImmediateTx(this.db, () => {
         this.storeIdempotencyInTx(
           scopedKey,

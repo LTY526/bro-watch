@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
-import { openDatabase, type EventJobRow } from '../src/db';
+import { openDatabase, type DownloadSubtitleRow, type EventJobRow } from '../src/db';
 import { DomainEventBus } from '../src/events/bus';
 import { createAppRuntime, type AppRuntime } from '../src/index';
 import { AioStreamsError, AioStreamsService } from '../src/services/aiostreams';
@@ -27,6 +27,10 @@ import {
 } from '../src/services/aria2';
 import { DownloadManager } from '../src/services/downloader';
 import { getStagingDir } from '../src/services/filesystem';
+import {
+  getSubtitleStagingDir,
+  writeSubtitleToStagingSync,
+} from '../src/services/subtitles/staging';
 
 function makeMkvBuffer(size: number): Buffer {
   const buf = Buffer.alloc(size, 0x11);
@@ -1491,6 +1495,277 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         { requestId: reqMovedId, status: 'available' },
         { requestId: reqSeriesId, status: 'partial' },
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('finalizes staged subtitles beside post-collision video stem, recovers in completeAlreadyMovedRow, never fails video on subtitle error, survives retries, and cleans up on cancel/removed/delete', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const eventBus = new DomainEventBus();
+      const adapter = new MockDownloaderAdapter();
+      const config = loadConfig({ MEDIA_ROOTS: `${moviesRoot},${tvRoot}` });
+      const manager = new DownloadManager({
+        db,
+        config,
+        adapter,
+        eventBus,
+        minMediaBytes: 256,
+      });
+
+      // 1. Pre-create an existing movie so collision_policy='suffix' moves video to "Dune (2021) (1).mkv"
+      const movieDir = path.join(moviesRoot, 'Dune (2021)');
+      mkdirSync(movieDir, { recursive: true });
+      writeFileSync(path.join(movieDir, 'Dune (2021).mkv'), makeMkvBuffer(512));
+
+      const dlSuffix = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt1160419',
+        title: 'Dune',
+        year: '2021',
+        sourceUrl: 'https://cdn.example.invalid/dune.mkv',
+        destinationBaseDir: moviesRoot,
+        useJellyfinNaming: true,
+        collisionPolicy: 'suffix',
+      });
+
+      // Stage 2 subtitles: one valid, one whose staged file is missing (error path must NOT fail video!)
+      const stagedValid = writeSubtitleToStagingSync({
+        mountRoot: dlSuffix.destinationRoot,
+        downloadId: dlSuffix.id,
+        provider: 'opensubtitles',
+        providerFileId: '100',
+        language: 'en',
+        extension: '.srt',
+        bytes: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEnglish\n', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      const now = Date.now();
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '100', 'en', '.srt', ?, 'staged', ?, ?),
+                 (?, 'opensubtitles', '101', 'zh-cn', '.srt', ?, 'staged', ?, ?)`,
+      ).run(
+        dlSuffix.id,
+        stagedValid,
+        now,
+        now,
+        dlSuffix.id,
+        path.join(getSubtitleStagingDir(dlSuffix.destinationRoot, dlSuffix.id), 'missing.zh-cn.srt'),
+        now,
+        now,
+      );
+
+      // Complete video download
+      mkdirSync(dlSuffix.stagingDir, { recursive: true });
+      writeFileSync(path.join(dlSuffix.stagingDir, path.basename(dlSuffix.destinationPath)), makeMkvBuffer(512));
+      adapter.tasks.get(dlSuffix.aria2Gid!)!.status = 'complete';
+      await manager.pollOnce();
+
+      const completedDl = manager.getDownload(dlSuffix.id)!;
+      expect(completedDl.status).toBe('completed');
+      expect(path.basename(completedDl.destinationPath)).toBe('Dune (2021) (1).mkv');
+
+      const expectedSubPath = path.join(movieDir, 'Dune (2021) (1).en.srt');
+      expect(existsSync(expectedSubPath)).toBe(true);
+      expect(readFileSync(expectedSubPath, 'utf8')).toContain('English');
+      expect(existsSync(getSubtitleStagingDir(dlSuffix.destinationRoot, dlSuffix.id))).toBe(false);
+
+      const subRows = db
+        .query<DownloadSubtitleRow, [number]>(
+          'SELECT * FROM download_subtitles WHERE download_id = ? ORDER BY provider_file_id ASC',
+        )
+        .all(dlSuffix.id);
+      expect(subRows[0]!.status).toBe('moved');
+      expect(subRows[0]!.final_path).toBe(expectedSubPath);
+      expect(subRows[1]!.status).toBe('failed');
+      expect(subRows[1]!.error_message).toBeTruthy();
+
+      // Deleting completed download history MUST NOT touch finalized subtitle on disk
+      expect(manager.deleteDownloadHistory(dlSuffix.id)).toBe(true);
+      expect(existsSync(expectedSubPath)).toBe(true);
+
+      // 2. Crash recovery: completeAlreadyMovedRow finalizes staged subtitles
+      const recoveredDir = path.join(moviesRoot, 'Arrival (2016)');
+      mkdirSync(recoveredDir, { recursive: true });
+      const recoveredVideo = path.join(recoveredDir, 'Arrival (2016).mkv');
+      writeFileSync(recoveredVideo, makeMkvBuffer(512));
+      const recoveredDlId = Number(
+        db
+          .query(
+            `INSERT INTO downloads (
+              media_type, imdb_id, title, season_key, episode_key, status,
+              destination_root, destination_path, staging_dir, collision_policy, jellyfin_naming,
+              created_at, updated_at
+            ) VALUES ('movie', 'tt2543164', 'Arrival', -1, -1, 'moving', ?, ?, ?, 'error', 1, ?, ?)`,
+          )
+          .run(moviesRoot, recoveredVideo, path.join(moviesRoot, '.incomplete', 'missing-rec'), now, now)
+          .lastInsertRowid,
+      );
+      const recStaged = writeSubtitleToStagingSync({
+        mountRoot: moviesRoot,
+        downloadId: recoveredDlId,
+        provider: 'opensubtitles',
+        providerFileId: '200',
+        language: 'zh-tw',
+        extension: '.ass',
+        bytes: Buffer.from('[Script Info]\nTitle: Arrival\n', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '200', 'zh-tw', '.ass', ?, 'staged', ?, ?)`,
+      ).run(recoveredDlId, recStaged, now, now);
+
+      await manager.reconcileOnStartup();
+      expect(manager.getDownload(recoveredDlId)!.status).toBe('completed');
+      expect(existsSync(path.join(recoveredDir, 'Arrival (2016).zh-tw.ass'))).toBe(true);
+
+      // 3. Staged subtitles survive failed download + retryDownload() and finalize on retry completion
+      const dlRetry = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt0816692',
+        title: 'Interstellar',
+        year: '2014',
+        sourceUrl: 'https://cdn.example.invalid/interstellar-1.mkv',
+        destinationBaseDir: moviesRoot,
+        useJellyfinNaming: true,
+      });
+      const retryStaged = writeSubtitleToStagingSync({
+        mountRoot: dlRetry.destinationRoot,
+        downloadId: dlRetry.id,
+        provider: 'opensubtitles',
+        providerFileId: '300',
+        language: 'en',
+        extension: '.srt',
+        bytes: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nSurvived Retry\n', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '300', 'en', '.srt', ?, 'staged', ?, ?)`,
+      ).run(dlRetry.id, retryStaged, now, now);
+
+      adapter.tasks.get(dlRetry.aria2Gid!)!.status = 'error';
+      adapter.tasks.get(dlRetry.aria2Gid!)!.errorMessage = 'Connection reset';
+      await manager.pollOnce();
+      expect(manager.getDownload(dlRetry.id)!.status).toBe('failed');
+      // Staged subtitle MUST still exist after failure!
+      expect(existsSync(retryStaged)).toBe(true);
+
+      const retried = await manager.retryDownload(dlRetry.id, {
+        url: 'https://cdn.example.invalid/interstellar-2.mkv',
+      });
+      expect(existsSync(retryStaged)).toBe(true);
+      mkdirSync(retried.stagingDir, { recursive: true });
+      writeFileSync(path.join(retried.stagingDir, path.basename(retried.destinationPath)), makeMkvBuffer(512));
+      adapter.tasks.get(retried.aria2Gid!)!.status = 'complete';
+      await manager.pollOnce();
+      expect(existsSync(path.join(moviesRoot, 'Interstellar (2014)', 'Interstellar (2014).en.srt'))).toBe(true);
+
+      // 4. cancelDownload cleans staged subtitles
+      const dlCancel = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt0133093',
+        title: 'The Matrix',
+        year: '1999',
+        sourceUrl: 'https://cdn.example.invalid/matrix.mkv',
+        destinationBaseDir: moviesRoot,
+      });
+      const cancelStagedDir = getSubtitleStagingDir(dlCancel.destinationRoot, dlCancel.id);
+      const cancelStagedPath = writeSubtitleToStagingSync({
+        mountRoot: dlCancel.destinationRoot,
+        downloadId: dlCancel.id,
+        provider: 'opensubtitles',
+        providerFileId: '400',
+        language: 'en',
+        extension: '.srt',
+        bytes: Buffer.from('sub', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '400', 'en', '.srt', ?, 'staged', ?, ?)`,
+      ).run(dlCancel.id, cancelStagedPath, now, now);
+      expect(existsSync(cancelStagedDir)).toBe(true);
+      await manager.cancelDownload(dlCancel.id);
+      expect(existsSync(cancelStagedDir)).toBe(false);
+      expect(
+        db
+          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .all(dlCancel.id),
+      ).toHaveLength(0);
+
+      // 5. pollOnce() 'removed' branch cleans staged subtitles and staged DB rows
+      const dlRemoved = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt0110912',
+        title: 'Pulp Fiction',
+        year: '1994',
+        sourceUrl: 'https://cdn.example.invalid/pulp.mkv',
+        destinationBaseDir: moviesRoot,
+      });
+      const removedStagedDir = getSubtitleStagingDir(dlRemoved.destinationRoot, dlRemoved.id);
+      const removedStagedPath = writeSubtitleToStagingSync({
+        mountRoot: dlRemoved.destinationRoot,
+        downloadId: dlRemoved.id,
+        provider: 'opensubtitles',
+        providerFileId: '500',
+        language: 'en',
+        extension: '.srt',
+        bytes: Buffer.from('sub', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '500', 'en', '.srt', ?, 'staged', ?, ?)`,
+      ).run(dlRemoved.id, removedStagedPath, now, now);
+      expect(existsSync(removedStagedDir)).toBe(true);
+      adapter.tasks.get(dlRemoved.aria2Gid!)!.status = 'removed';
+      await manager.pollOnce();
+      expect(existsSync(removedStagedDir)).toBe(false);
+      expect(
+        db
+          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .all(dlRemoved.id),
+      ).toHaveLength(0);
+
+      // 6. deleteDownloadHistory cleans staged subtitles of failed download BEFORE DELETE FROM downloads
+      const dlFailedDel = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt0109830',
+        title: 'Forrest Gump',
+        year: '1994',
+        sourceUrl: 'https://cdn.example.invalid/gump.mkv',
+        destinationBaseDir: moviesRoot,
+      });
+      const failedDelStagedDir = getSubtitleStagingDir(dlFailedDel.destinationRoot, dlFailedDel.id);
+      writeSubtitleToStagingSync({
+        mountRoot: dlFailedDel.destinationRoot,
+        downloadId: dlFailedDel.id,
+        provider: 'opensubtitles',
+        providerFileId: '600',
+        language: 'en',
+        extension: '.srt',
+        bytes: Buffer.from('sub', 'utf8'),
+        mediaRoots: config.mediaRoots,
+      });
+      adapter.tasks.get(dlFailedDel.aria2Gid!)!.status = 'error';
+      await manager.pollOnce();
+      expect(existsSync(failedDelStagedDir)).toBe(true);
+      expect(manager.deleteDownloadHistory(dlFailedDel.id)).toBe(true);
+      expect(existsSync(failedDelStagedDir)).toBe(false);
     } finally {
       db.close();
     }

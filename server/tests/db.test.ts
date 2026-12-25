@@ -59,6 +59,7 @@ describe('SQLite database initialization and migrations', () => {
 
       expect(tables).toEqual([
         'credit_ledger',
+        'download_subtitles',
         'downloads',
         'event_jobs',
         'idempotency_keys',
@@ -110,6 +111,10 @@ describe('SQLite database initialization and migrations', () => {
       expect(migrationNames).toContainEqual({
         version: 7,
         name: '007_request_hiding_and_source_prefs',
+      });
+      expect(migrationNames).toContainEqual({
+        version: 8,
+        name: '008_download_subtitles',
       });
 
       const sessionColumns = db
