@@ -1,14 +1,26 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { Hono } from 'hono';
 import { loadConfig } from '../src/config';
 import {
   AuthRateLimiter,
+  DEFAULT_SESSION_TTL_MS,
+  MOBILE_SESSION_TTL_MS,
   SESSION_COOKIE_NAME,
+  SLIDING_RENEWAL_THRESHOLD_MS,
+  WEB_SESSION_TTL_MS,
   cleanupExpiredSessions,
+  createSession,
+  getSessionUser,
   hashSessionToken,
   requireAdmin,
   requireAuth,
 } from '../src/auth';
+import { openDatabase } from '../src/db';
 import { createAppRuntime, type AppRuntime } from '../src/index';
+import { createAuthRouter } from '../src/routes/auth';
+import { redactSecrets } from '../src/security/redact';
 
 const runtimes: AppRuntime[] = [];
 
@@ -611,5 +623,586 @@ describe('Auth setup, startup seed, and session security', () => {
     });
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ ok: true });
+  });
+});
+
+describe('Server info API, mobile Bearer auth, and sliding sessions', () => {
+  test('GET /api/info is unauthenticated and returns app, package.json version, and apiVersion without altering /api/health or /api/auth/status', async () => {
+    const pkg = JSON.parse(
+      readFileSync(path.resolve(import.meta.dir, '../package.json'), 'utf8'),
+    ) as { version: string };
+    const { app } = makeRuntime();
+
+    const infoRes = await app.request('/api/info');
+    expect(infoRes.status).toBe(200);
+    expect(await infoRes.json()).toEqual({
+      app: 'bro-watch',
+      version: pkg.version,
+      apiVersion: 1,
+    });
+
+    const healthRes = await app.request('/api/health');
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true });
+
+    const statusRes = await app.request('/api/auth/status');
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({ needsSetup: true });
+  });
+
+  test('opt-in mobile setup and login return bearer token with 90-day TTL, Cache-Control: no-store, no Set-Cookie, and web keeps 30-day cookie contract', async () => {
+    expect(WEB_SESSION_TTL_MS).toBe(30 * 24 * 60 * 60 * 1000);
+    expect(MOBILE_SESSION_TTL_MS).toBe(90 * 24 * 60 * 60 * 1000);
+    expect(DEFAULT_SESSION_TTL_MS).toBe(WEB_SESSION_TTL_MS);
+    expect(SLIDING_RENEWAL_THRESHOLD_MS).toBe(24 * 60 * 60 * 1000);
+
+    const { app, db } = makeRuntime();
+
+    // Invalid clientType on setup -> 400
+    const badSetup = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'StrongPassword123!',
+        clientType: 'ios',
+      }),
+    });
+    expect(badSetup.status).toBe(400);
+
+    // Valid mobile setup -> 201, { user, token, expiresAt }, Cache-Control: no-store, no Set-Cookie
+    const beforeSetup = Date.now();
+    const mobileSetup = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'StrongPassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    const afterSetup = Date.now();
+    expect(mobileSetup.status).toBe(201);
+    expect(mobileSetup.headers.get('set-cookie')).toBeNull();
+    expect(mobileSetup.headers.get('cache-control')).toBe('no-store');
+
+    const setupBody = (await mobileSetup.json()) as {
+      user: { id: number; username: string; role: string };
+      token: string;
+      expiresAt: number;
+    };
+    expect(setupBody.user).toEqual({ id: 1, username: 'admin', role: 'admin' });
+    expect(typeof setupBody.token).toBe('string');
+    expect(setupBody.token.length).toBeGreaterThanOrEqual(32);
+    expect(setupBody.expiresAt).toBeGreaterThanOrEqual(beforeSetup + MOBILE_SESSION_TTL_MS);
+    expect(setupBody.expiresAt).toBeLessThanOrEqual(afterSetup + MOBILE_SESSION_TTL_MS);
+
+    const setupSessionRow = db
+      .query<{ token_hash: string; client_type: string; expires_at: number }, [string]>(
+        'SELECT token_hash, client_type, expires_at FROM sessions WHERE token_hash = ?',
+      )
+      .get(hashSessionToken(setupBody.token));
+    expect(setupSessionRow?.client_type).toBe('mobile');
+    expect(setupSessionRow?.expires_at).toBe(setupBody.expiresAt);
+
+    // Invalid clientType on login -> 400 (even with missing/valid credentials)
+    for (const badClientType of ['ios', '', null, 123]) {
+      const badLogin = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'admin',
+          password: 'StrongPassword123!',
+          clientType: badClientType,
+        }),
+      });
+      expect(badLogin.status).toBe(400);
+    }
+
+    // Missing/empty username or password on login still returns 401 generic error
+    const emptyLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: '', password: '' }),
+    });
+    expect(emptyLogin.status).toBe(401);
+    expect(await emptyLogin.json()).toEqual({ error: 'Invalid username or password' });
+
+    // Mobile login -> 200, { user, token, expiresAt }, Cache-Control: no-store, no Set-Cookie
+    const beforeLogin = Date.now();
+    const mobileLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'StrongPassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    const afterLogin = Date.now();
+    expect(mobileLogin.status).toBe(200);
+    expect(mobileLogin.headers.get('set-cookie')).toBeNull();
+    expect(mobileLogin.headers.get('cache-control')).toBe('no-store');
+
+    const mobileLoginBody = (await mobileLogin.json()) as {
+      user: { id: number; username: string; role: string };
+      token: string;
+      expiresAt: number;
+    };
+    expect(mobileLoginBody.user).toEqual({ id: 1, username: 'admin', role: 'admin' });
+    expect(mobileLoginBody.expiresAt).toBeGreaterThanOrEqual(beforeLogin + MOBILE_SESSION_TTL_MS);
+    expect(mobileLoginBody.expiresAt).toBeLessThanOrEqual(afterLogin + MOBILE_SESSION_TTL_MS);
+
+    // redactSecrets scrubs the issued Bearer token in Authorization headers
+    expect(redactSecrets(`Authorization: Bearer ${mobileLoginBody.token}`)).not.toContain(
+      mobileLoginBody.token,
+    );
+
+    // Web login (explicit "web" and omitted) returns exact { user } and 30-day Max-Age=2592000 cookie
+    for (const payload of [
+      { username: 'admin', password: 'StrongPassword123!' },
+      { username: 'admin', password: 'StrongPassword123!', clientType: 'web' },
+    ]) {
+      const webLogin = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(webLogin.status).toBe(200);
+      expect(await webLogin.json()).toEqual({
+        user: { id: 1, username: 'admin', role: 'admin' },
+      });
+      const cookieHeader = webLogin.headers.get('set-cookie');
+      expect(cookieHeader).toContain('HttpOnly');
+      expect(cookieHeader).toContain('SameSite=Lax');
+      expect(cookieHeader).toContain('Path=/');
+      expect(cookieHeader).toContain('Max-Age=2592000');
+
+      const cookieToken = extractCookieToken(cookieHeader)!;
+      const webRow = db
+        .query<{ client_type: string }, [string]>(
+          'SELECT client_type FROM sessions WHERE token_hash = ?',
+        )
+        .get(hashSessionToken(cookieToken));
+      expect(webRow?.client_type).toBe('web');
+    }
+  });
+
+  test('mobile setup and login enforce per-IP and per-username rate limiting (429 + Retry-After)', async () => {
+    const setupRuntime = makeRuntime({
+      env: { TRUST_PROXY: 'true' },
+      rateLimiter: new AuthRateLimiter({ maxAttempts: 2, windowMs: 60_000 }),
+    });
+    for (let i = 0; i < 2; i++) {
+      const res = await setupRuntime.app.request('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.7.7.1' },
+        body: JSON.stringify({ username: 'admin', password: 'short', clientType: 'mobile' }),
+      });
+      expect(res.status).toBe(400);
+    }
+    const throttledMobileSetup = await setupRuntime.app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.7.7.1' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'ValidPassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    expect(throttledMobileSetup.status).toBe(429);
+    expect(throttledMobileSetup.headers.get('retry-after')).toBeTruthy();
+
+    const loginRuntime = makeRuntime({
+      env: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Password123!', TRUST_PROXY: 'true' },
+      rateLimiter: new AuthRateLimiter({ maxAttempts: 2, windowMs: 60_000 }),
+    });
+    for (let i = 0; i < 2; i++) {
+      const res = await loginRuntime.app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `10.6.6.${i + 1}` },
+        body: JSON.stringify({ username: 'admin', password: 'wrong', clientType: 'mobile' }),
+      });
+      expect(res.status).toBe(401);
+    }
+    const throttledMobileUser = await loginRuntime.app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.6.6.99' },
+      body: JSON.stringify({ username: 'admin', password: 'Password123!', clientType: 'mobile' }),
+    });
+    expect(throttledMobileUser.status).toBe(429);
+    expect(throttledMobileUser.headers.get('retry-after')).toBeTruthy();
+
+    for (let i = 0; i < 2; i++) {
+      const res = await loginRuntime.app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.6.7.5' },
+        body: JSON.stringify({ username: `other${i}`, password: 'wrong', clientType: 'mobile' }),
+      });
+      expect(res.status).toBe(401);
+    }
+    const throttledMobileIp = await loginRuntime.app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '10.6.7.5' },
+      body: JSON.stringify({ username: 'another', password: 'wrong', clientType: 'mobile' }),
+    });
+    expect(throttledMobileIp.status).toBe(429);
+    expect(throttledMobileIp.headers.get('retry-after')).toBeTruthy();
+  });
+
+  test('createAuthRouter honors explicit deps.sessionTtlMs override for web and mobile initial sessions', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const customTtlMs = 120_000;
+      const app = new Hono();
+      app.route(
+        '/api/auth',
+        createAuthRouter({
+          db,
+          config: loadConfig({}),
+          rateLimiter: new AuthRateLimiter({ maxAttempts: 20, windowMs: 60_000 }),
+          sessionTtlMs: customTtlMs,
+        }),
+      );
+
+      const beforeSetup = Date.now();
+      const setupRes = await app.request('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: 'admin',
+          password: 'Password123!',
+          clientType: 'mobile',
+        }),
+      });
+      const afterSetup = Date.now();
+      expect(setupRes.status).toBe(201);
+      const setupBody = (await setupRes.json()) as { token: string; expiresAt: number };
+      expect(setupBody.expiresAt).toBeGreaterThanOrEqual(beforeSetup + customTtlMs);
+      expect(setupBody.expiresAt).toBeLessThanOrEqual(afterSetup + customTtlMs);
+
+      const beforeWeb = Date.now();
+      const webLogin = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'Password123!', clientType: 'web' }),
+      });
+      const afterWeb = Date.now();
+      expect(webLogin.status).toBe(200);
+      expect(webLogin.headers.get('set-cookie')).toContain('Max-Age=120');
+      const webToken = extractCookieToken(webLogin.headers.get('set-cookie'))!;
+      const webRow = db
+        .query<{ expires_at: number }, [string]>(
+          'SELECT expires_at FROM sessions WHERE token_hash = ?',
+        )
+        .get(hashSessionToken(webToken));
+      expect(webRow?.expires_at).toBeGreaterThanOrEqual(beforeWeb + customTtlMs);
+      expect(webRow?.expires_at).toBeLessThanOrEqual(afterWeb + customTtlMs);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('enforces strict Bearer non-fallback, reverse-proxy Basic auth compatibility, RBAC, CSRF preservation, and Bearer logout', async () => {
+    const { app, db } = makeRuntime({
+      env: { ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'AdminPassword123!' },
+    });
+
+    // Admin web cookie + mobile Bearer token
+    const webLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookieToken = extractCookieToken(webLogin.headers.get('set-cookie'))!;
+
+    const mobileLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'AdminPassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    const adminBearerToken = ((await mobileLogin.json()) as { token: string }).token;
+
+    // Create normal user via headerless native Bearer mutation (passes CSRF guard + admin RBAC)
+    const createUserRes = await app.request('/api/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `bearer ${adminBearerToken}`,
+      },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!', role: 'user' }),
+    });
+    expect(createUserRes.status).toBe(201);
+
+    // Case-insensitive BEARER works on /api/auth/me and feature routers
+    const meUpper = await app.request('/api/auth/me', {
+      headers: { Authorization: `BEARER   ${adminBearerToken}  ` },
+    });
+    expect(meUpper.status).toBe(200);
+    expect(await meUpper.json()).toEqual({
+      user: { id: 1, username: 'admin', role: 'admin' },
+    });
+
+    // Normal user Bearer token enforces RBAC (200 on /api/auth/me, 403 on admin /api/users)
+    const aliceMobile = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'alice',
+        password: 'AlicePassword123!',
+        clientType: 'mobile',
+      }),
+    });
+    const aliceBearer = ((await aliceMobile.json()) as { token: string }).token;
+
+    expect(
+      (await app.request('/api/auth/me', { headers: { Authorization: `Bearer ${aliceBearer}` } }))
+        .status,
+    ).toBe(200);
+    expect(
+      (await app.request('/api/users', { headers: { Authorization: `Bearer ${aliceBearer}` } }))
+        .status,
+    ).toBe(403);
+
+    // Strict non-fallback: invalid, empty, or expired Bearer NEVER falls back to valid bw_session cookie
+    for (const headerVal of ['Bearer invalid-token', 'Bearer ', 'Bearer', 'bearer   ']) {
+      const res = await app.request('/api/auth/me', {
+        headers: {
+          Authorization: headerVal,
+          Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}`,
+        },
+      });
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: 'Authentication required' });
+    }
+
+    // Expired Bearer token alongside valid cookie -> 401
+    const expiredMobile = createSession(db, 1, -1000, Date.now(), 'mobile');
+    const expiredBearerRes = await app.request('/api/auth/me', {
+      headers: {
+        Authorization: `Bearer ${expiredMobile.token}`,
+        Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}`,
+      },
+    });
+    expect(expiredBearerRes.status).toBe(401);
+
+    // Non-Bearer Authorization (e.g., reverse-proxy Basic auth) does NOT interfere with cookie auth
+    const basicProxyRes = await app.request('/api/auth/me', {
+      headers: {
+        Authorization: 'Basic dXNlcjpwYXNz',
+        Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}`,
+      },
+    });
+    expect(basicProxyRes.status).toBe(200);
+
+    // CSRF guard remains enforced even when Authorization: Bearer is present
+    const csrfOrigin = await app.request('http://192.168.1.50:8080/api/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: '192.168.1.50:8080',
+        Origin: 'https://evil.example',
+        Authorization: `Bearer ${adminBearerToken}`,
+      },
+      body: JSON.stringify({ username: 'bob', password: 'BobPassword123!', role: 'user' }),
+    });
+    expect(csrfOrigin.status).toBe(403);
+
+    const csrfFetchSite = await app.request('http://192.168.1.50:8080/api/users', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: '192.168.1.50:8080',
+        'Sec-Fetch-Site': 'cross-site',
+        Authorization: `Bearer ${adminBearerToken}`,
+      },
+      body: JSON.stringify({ username: 'bob', password: 'BobPassword123!', role: 'user' }),
+    });
+    expect(csrfFetchSite.status).toBe(403);
+
+    // Bearer logout revokes ONLY the Bearer session and omits Set-Cookie
+    const bearerLogout = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminBearerToken}`,
+        Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}`,
+      },
+    });
+    expect(bearerLogout.status).toBe(200);
+    expect(await bearerLogout.json()).toEqual({ ok: true });
+    expect(bearerLogout.headers.get('set-cookie')).toBeNull();
+
+    // Revoked Bearer fails with 401 (even alongside valid cookie), while cookie alone still works
+    expect(
+      (
+        await app.request('/api/auth/me', {
+          headers: {
+            Authorization: `Bearer ${adminBearerToken}`,
+            Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}`,
+          },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request('/api/auth/me', {
+          headers: { Cookie: `${SESSION_COOKIE_NAME}=${adminCookieToken}` },
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  test('24-hour-throttled atomic sliding renewal updates web cookies and mobile tokens cleanly without redundant writes', async () => {
+    const runtime = makeRuntime({
+      env: {
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'Password123!',
+        COOKIE_SECURE: 'auto',
+        TRUST_PROXY: 'true',
+      },
+    });
+    const { app, db } = runtime;
+
+    // Unit-level sliding throttle, concurrency atomicity, and { slide: false }
+    const t0 = 1_700_000_000_000;
+    const webSession = createSession(db, 1, WEB_SESSION_TTL_MS, t0, 'web');
+    const mobileSession = createSession(db, 1, MOBILE_SESSION_TTL_MS, t0, 'mobile');
+
+    // Within 24h -> no slide, zero SQLite writes
+    const changesBeforeEarly = db
+      .query<{ changes: number }, []>('SELECT total_changes() AS changes')
+      .get()!.changes;
+    const within24h = t0 + SLIDING_RENEWAL_THRESHOLD_MS - 1_000;
+    const webEarly = getSessionUser(db, webSession.token, within24h);
+    expect(webEarly?.slid).toBe(false);
+    expect(webEarly?.expiresAt).toBe(t0 + WEB_SESSION_TTL_MS);
+
+    const mobileEarly = getSessionUser(db, mobileSession.token, within24h);
+    expect(mobileEarly?.slid).toBe(false);
+    expect(mobileEarly?.expiresAt).toBe(t0 + MOBILE_SESSION_TTL_MS);
+    const changesAfterEarly = db
+      .query<{ changes: number }, []>('SELECT total_changes() AS changes')
+      .get()!.changes;
+    expect(changesAfterEarly).toBe(changesBeforeEarly);
+
+    // At 24h + 1s with { slide: false } -> no slide, zero SQLite writes
+    const past24h = t0 + SLIDING_RENEWAL_THRESHOLD_MS + 1_000;
+    const noSlideCheck = getSessionUser(db, webSession.token, past24h, { slide: false });
+    expect(noSlideCheck?.slid).toBe(false);
+    expect(noSlideCheck?.expiresAt).toBe(t0 + WEB_SESSION_TTL_MS);
+    expect(
+      db.query<{ changes: number }, []>('SELECT total_changes() AS changes').get()!.changes,
+    ).toBe(changesBeforeEarly);
+
+    // At 24h + 1s -> first caller wins atomic slide, second caller sees slid: false
+    const webWin = getSessionUser(db, webSession.token, past24h);
+    const webSecond = getSessionUser(db, webSession.token, past24h);
+    expect(webWin?.slid).toBe(true);
+    expect(webWin?.expiresAt).toBe(past24h + WEB_SESSION_TTL_MS);
+    expect(webSecond?.slid).toBe(false);
+
+    const mobileWin = getSessionUser(db, mobileSession.token, past24h);
+    const mobileSecond = getSessionUser(db, mobileSession.token, past24h);
+    expect(mobileWin?.slid).toBe(true);
+    expect(mobileWin?.expiresAt).toBe(past24h + MOBILE_SESSION_TTL_MS);
+    expect(mobileSecond?.slid).toBe(false);
+
+    // HTTP-level web cookie sliding via createSessionSlideMiddleware
+    const webLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
+    });
+    const webToken = extractCookieToken(webLogin.headers.get('set-cookie'))!;
+
+    // Fresh web session (< 24h old) -> NO Set-Cookie header emitted
+    const freshMe = await app.request('/api/auth/me', {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+    });
+    expect(freshMe.status).toBe(200);
+    expect(freshMe.headers.get('set-cookie')).toBeNull();
+
+    // Age web session past 24h threshold -> slides and emits refreshed Set-Cookie (respecting X-Forwarded-Proto)
+    const agedWebExpiry = Date.now() + WEB_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
+    db.query('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
+      agedWebExpiry,
+      hashSessionToken(webToken),
+    );
+
+    const slidWebResponses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        app.request('http://127.0.0.1:8080/api/auth/me', {
+          headers: {
+            Cookie: `${SESSION_COOKIE_NAME}=${webToken}`,
+            'X-Forwarded-Proto': 'https',
+          },
+        }),
+      ),
+    );
+    for (const res of slidWebResponses) {
+      expect(res.status).toBe(200);
+    }
+    const refreshedCookies = slidWebResponses
+      .map((res) => res.headers.get('set-cookie'))
+      .filter((v): v is string => v !== null);
+    expect(refreshedCookies).toHaveLength(1);
+    const refreshedCookie = refreshedCookies[0]!;
+    expect(refreshedCookie).toContain(`${SESSION_COOKIE_NAME}=${webToken}`);
+    expect(refreshedCookie).toContain('HttpOnly');
+    expect(refreshedCookie).toContain('SameSite=Lax');
+    expect(refreshedCookie).toContain('Max-Age=2592000');
+    expect(refreshedCookie).toContain('; Secure');
+
+    const dbAfterWebSlide = db
+      .query<{ expires_at: number }, [string]>(
+        'SELECT expires_at FROM sessions WHERE token_hash = ?',
+      )
+      .get(hashSessionToken(webToken));
+    expect(dbAfterWebSlide!.expires_at).toBeGreaterThan(agedWebExpiry + SLIDING_RENEWAL_THRESHOLD_MS);
+
+    // Subsequent immediate request -> NO Set-Cookie header emitted
+    const afterSlideRes = await app.request('http://127.0.0.1:8080/api/auth/me', {
+      headers: { Cookie: `${SESSION_COOKIE_NAME}=${webToken}` },
+    });
+    expect(afterSlideRes.status).toBe(200);
+    expect(afterSlideRes.headers.get('set-cookie')).toBeNull();
+
+    // HTTP-level mobile Bearer sliding -> updates DB expires_at to ~90d, emits NO Set-Cookie
+    const mobileLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'Password123!',
+        clientType: 'mobile',
+      }),
+    });
+    const mobileToken = ((await mobileLogin.json()) as { token: string }).token;
+
+    const agedMobileExpiry =
+      Date.now() + MOBILE_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
+    db.query('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
+      agedMobileExpiry,
+      hashSessionToken(mobileToken),
+    );
+
+    const slidMobileRes = await app.request('/api/auth/me', {
+      headers: { Authorization: `Bearer ${mobileToken}` },
+    });
+    expect(slidMobileRes.status).toBe(200);
+    expect(slidMobileRes.headers.get('set-cookie')).toBeNull();
+
+    const dbAfterMobileSlide = db
+      .query<{ expires_at: number }, [string]>(
+        'SELECT expires_at FROM sessions WHERE token_hash = ?',
+      )
+      .get(hashSessionToken(mobileToken));
+    expect(dbAfterMobileSlide!.expires_at).toBeGreaterThan(
+      agedMobileExpiry + SLIDING_RENEWAL_THRESHOLD_MS,
+    );
   });
 });

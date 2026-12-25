@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { SESSION_COOKIE_NAME } from '../src/auth';
+import {
+  MOBILE_SESSION_TTL_MS,
+  SESSION_COOKIE_NAME,
+  SLIDING_RENEWAL_THRESHOLD_MS,
+  WEB_SESSION_TTL_MS,
+  hashSessionToken,
+} from '../src/auth';
 import { loadConfig } from '../src/config';
 import { createAppRuntime, type AppRuntime } from '../src/index';
 
@@ -531,5 +537,173 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
       aliceReader.cancel(),
       bobReader.cancel(),
     ]);
+  });
+
+  test('supports Bearer auth on SSE streams with RBAC, immediate disconnect on Bearer logout, and non-sliding revalidation', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app, db, sseBroker } = runtime;
+    const { adminCookie } = await setupUsers(runtime);
+
+    // Issue two mobile Bearer tokens for admin and one for alice
+    const adminBearer1 = (
+      (await (
+        await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'admin',
+            password: 'AdminPassword123!',
+            clientType: 'mobile',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    const adminBearer2 = (
+      (await (
+        await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'admin',
+            password: 'AdminPassword123!',
+            clientType: 'mobile',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    const aliceBearer = (
+      (await (
+        await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'alice',
+            password: 'AlicePassword123!',
+            clientType: 'mobile',
+          }),
+        })
+      ).json()) as { token: string }
+    ).token;
+
+    // RBAC with Bearer tokens
+    expect(
+      (
+        await app.request('/api/downloads/events', {
+          headers: { Authorization: `Bearer ${aliceBearer}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Strict non-fallback on SSE: invalid Bearer alongside valid admin cookie -> 401
+    expect(
+      (
+        await app.request('/api/downloads/events', {
+          headers: {
+            Authorization: 'Bearer invalid-token',
+            Cookie: adminCookie,
+          },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Open two admin SSE streams (Bearer 1 and Bearer 2) and one alice SSE stream (Bearer)
+    const adminStream1 = await app.request('/api/downloads/events', {
+      headers: { Authorization: `Bearer ${adminBearer1}` },
+    });
+    expect(adminStream1.status).toBe(200);
+    expect(adminStream1.headers.get('set-cookie')).toBeNull();
+    const adminReader1 = adminStream1.body!.getReader();
+    await readChunksUntil(adminReader1, (s) => s.includes(': connected\n\n'));
+
+    const adminStream2 = await app.request('/api/downloads/events', {
+      headers: { Authorization: `Bearer ${adminBearer2}` },
+    });
+    expect(adminStream2.status).toBe(200);
+    const adminReader2 = adminStream2.body!.getReader();
+    await readChunksUntil(adminReader2, (s) => s.includes(': connected\n\n'));
+
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Authorization: `Bearer ${aliceBearer}` },
+    });
+    expect(aliceStream.status).toBe(200);
+    const aliceReader = aliceStream.body!.getReader();
+    await readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n'));
+
+    // Bearer logout of adminBearer1 immediately disconnects stream 1 ONLY, omitting Set-Cookie
+    const logoutRes = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminBearer1}` },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('set-cookie')).toBeNull();
+
+    const stream1Closed = await readChunksUntil(adminReader1, () => false, 1000);
+    expect(stream1Closed.done).toBe(true);
+    expect(sseBroker.getClientCount()).toBe(2);
+
+    // Age adminBearer2 past the 24h slide threshold and run revalidateAll(): must NOT slide or write SQLite
+    const agedMobileExpiry =
+      Date.now() + MOBILE_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
+    db.query('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
+      agedMobileExpiry,
+      hashSessionToken(adminBearer2),
+    );
+    const changesBeforeRevalidate = db
+      .query<{ changes: number }, []>('SELECT total_changes() AS changes')
+      .get()!.changes;
+    sseBroker.revalidateAll();
+    const changesAfterRevalidate = db
+      .query<{ changes: number }, []>('SELECT total_changes() AS changes')
+      .get()!.changes;
+    expect(changesAfterRevalidate).toBe(changesBeforeRevalidate);
+
+    const afterRevalidate = db
+      .query<{ expires_at: number }, [string]>(
+        'SELECT expires_at FROM sessions WHERE token_hash = ?',
+      )
+      .get(hashSessionToken(adminBearer2));
+    expect(afterRevalidate?.expires_at).toBe(agedMobileExpiry);
+    expect(sseBroker.getClientCount()).toBe(2);
+
+    // Cookie SSE stream with aged session (>24h) omits Set-Cookie on text/event-stream response
+    const cookieToken = adminCookie.split('=')[1]!;
+    const agedWebExpiry =
+      Date.now() + WEB_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
+    db.query('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
+      agedWebExpiry,
+      hashSessionToken(cookieToken),
+    );
+    const cookieSseRes = await app.request('/api/downloads/events', {
+      headers: { Cookie: adminCookie },
+    });
+    expect(cookieSseRes.status).toBe(200);
+    expect(cookieSseRes.headers.get('content-type')).toContain('text/event-stream');
+    expect(cookieSseRes.headers.get('set-cookie')).toBeNull();
+
+    const cookieReader = cookieSseRes.body!.getReader();
+    await readChunksUntil(cookieReader, (s) => s.includes(': connected\n\n'));
+
+    // Password change disconnects alice's Bearer SSE stream immediately
+    const aliceId = (
+      db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'alice'").get()!
+    ).id;
+    const patchAlice = await app.request(`/api/users/${aliceId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ password: 'NewAlicePassword123!' }),
+    });
+    expect(patchAlice.status).toBe(200);
+
+    const aliceClosed = await readChunksUntil(aliceReader, () => false, 1000);
+    expect(aliceClosed.done).toBe(true);
+
+    await Promise.all([adminReader2.cancel(), cookieReader.cancel()]);
   });
 });

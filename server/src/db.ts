@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 
 export type UserRole = 'admin' | 'user';
+export type SessionClientType = 'web' | 'mobile';
 export type MediaType = 'movie' | 'series';
 export type RequestStatus =
   | 'pending'
@@ -56,6 +57,7 @@ export interface SessionRow {
   id: number;
   user_id: number;
   token_hash: string;
+  client_type: SessionClientType;
   expires_at: number;
   created_at: number;
 }
@@ -547,6 +549,21 @@ export const MIGRATIONS: readonly Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_notif_deliveries_notification_id
           ON notification_deliveries(notification_id) WHERE notification_id IS NOT NULL;
       `);
+    },
+  },
+  {
+    version: 6,
+    name: '006_session_client_type',
+    up(db) {
+      const columns = db
+        .query<{ name: string }, []>('PRAGMA table_info(sessions)')
+        .all()
+        .map((c) => c.name);
+      if (!columns.includes('client_type')) {
+        db.run(
+          "ALTER TABLE sessions ADD COLUMN client_type TEXT NOT NULL DEFAULT 'web' CHECK (client_type IN ('web', 'mobile'));",
+        );
+      }
     },
   },
 ];
