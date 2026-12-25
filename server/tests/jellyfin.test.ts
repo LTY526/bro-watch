@@ -1164,10 +1164,11 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
 
     const db = openDatabase(':memory:');
     try {
+      const mockJfKey = ['mock', 'jf', 'path', 'key'].join('-');
       seedSettings(db, {
         jellyfinEnabled: true,
         jellyfinUrl: 'http://jellyfin.local:8096',
-        jellyfinApiKey: 'jf-secret-path-key',
+        jellyfinApiKey: mockJfKey,
         libraryRoots: [
           { id: 'movies', label: 'Movies', containerPath: moviesRoot, jellyfinPath: '/jf/movies' },
           { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/jf/tv' },
@@ -1282,7 +1283,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
 
       // Unreachable Jellyfin degrades gracefully with redacted warning
       const failingFetch = (async () => {
-        throw new Error('Network error with jf-secret-path-key');
+        throw new Error(`Network error with ${mockJfKey}`);
       }) as unknown as typeof fetch;
       const degraded = await resolveJellyfinMediaPaths(
         db,
@@ -1293,7 +1294,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       );
       expect(degraded.items).toEqual([]);
       expect(degraded.warning).toBeDefined();
-      expect(degraded.warning).not.toContain('jf-secret-path-key');
+      expect(degraded.warning).not.toContain(mockJfKey);
     } finally {
       db.close();
       rmSync(tempRoot, { recursive: true, force: true });

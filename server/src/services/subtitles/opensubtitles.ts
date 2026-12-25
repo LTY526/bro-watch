@@ -131,7 +131,9 @@ function normalizeOpenSubtitlesBaseUrl(rawBaseUrl: unknown, fallbackBaseUrl: str
 function normalizeImdbNumeric(rawImdbId: string): string | null {
   const cleaned = rawImdbId.trim().toLowerCase();
   const match = cleaned.match(/^(?:tt)?(\d+)$/);
-  return match?.[1] ?? null;
+  if (!match?.[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? String(parsed) : null;
 }
 
 async function fetchWithTimeout(
@@ -467,14 +469,17 @@ export class OpenSubtitlesProvider implements SubtitleProvider {
       }
       if (query.mediaType === 'series') {
         params.set('parent_imdb_id', numericImdb);
-        if (typeof query.season === 'number' && Number.isInteger(query.season) && query.season >= 0) {
-          params.set('season_number', String(query.season));
-        }
-        if (typeof query.episode === 'number' && Number.isInteger(query.episode) && query.episode >= 0) {
-          params.set('episode_number', String(query.episode));
-        }
       } else {
         params.set('imdb_id', numericImdb);
+      }
+    }
+
+    if (query.mediaType === 'series') {
+      if (typeof query.season === 'number' && Number.isInteger(query.season) && query.season >= 0) {
+        params.set('season_number', String(query.season));
+      }
+      if (typeof query.episode === 'number' && Number.isInteger(query.episode) && query.episode >= 0) {
+        params.set('episode_number', String(query.episode));
       }
     }
 

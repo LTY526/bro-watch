@@ -1680,7 +1680,7 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         destinationBaseDir: moviesRoot,
       });
       const cancelStagedDir = getSubtitleStagingDir(dlCancel.destinationRoot, dlCancel.id);
-      writeSubtitleToStagingSync({
+      const cancelStagedPath = writeSubtitleToStagingSync({
         mountRoot: dlCancel.destinationRoot,
         downloadId: dlCancel.id,
         provider: 'opensubtitles',
@@ -1690,11 +1690,22 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         bytes: Buffer.from('sub', 'utf8'),
         mediaRoots: config.mediaRoots,
       });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '400', 'en', '.srt', ?, 'staged', ?, ?)`,
+      ).run(dlCancel.id, cancelStagedPath, now, now);
       expect(existsSync(cancelStagedDir)).toBe(true);
       await manager.cancelDownload(dlCancel.id);
       expect(existsSync(cancelStagedDir)).toBe(false);
+      expect(
+        db
+          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .all(dlCancel.id),
+      ).toHaveLength(0);
 
-      // 5. pollOnce() 'removed' branch cleans staged subtitles
+      // 5. pollOnce() 'removed' branch cleans staged subtitles and staged DB rows
       const dlRemoved = await manager.enqueueDownload({
         mediaType: 'movie',
         imdbId: 'tt0110912',
@@ -1704,7 +1715,7 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         destinationBaseDir: moviesRoot,
       });
       const removedStagedDir = getSubtitleStagingDir(dlRemoved.destinationRoot, dlRemoved.id);
-      writeSubtitleToStagingSync({
+      const removedStagedPath = writeSubtitleToStagingSync({
         mountRoot: dlRemoved.destinationRoot,
         downloadId: dlRemoved.id,
         provider: 'opensubtitles',
@@ -1714,10 +1725,21 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         bytes: Buffer.from('sub', 'utf8'),
         mediaRoots: config.mediaRoots,
       });
+      db.query(
+        `INSERT INTO download_subtitles (
+          download_id, provider, provider_file_id, language, extension,
+          staged_path, status, created_at, updated_at
+        ) VALUES (?, 'opensubtitles', '500', 'en', '.srt', ?, 'staged', ?, ?)`,
+      ).run(dlRemoved.id, removedStagedPath, now, now);
       expect(existsSync(removedStagedDir)).toBe(true);
       adapter.tasks.get(dlRemoved.aria2Gid!)!.status = 'removed';
       await manager.pollOnce();
       expect(existsSync(removedStagedDir)).toBe(false);
+      expect(
+        db
+          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .all(dlRemoved.id),
+      ).toHaveLength(0);
 
       // 6. deleteDownloadHistory cleans staged subtitles of failed download BEFORE DELETE FROM downloads
       const dlFailedDel = await manager.enqueueDownload({

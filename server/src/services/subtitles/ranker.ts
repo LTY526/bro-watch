@@ -225,12 +225,44 @@ export function scoreSubtitleCandidate(
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
+export function mergeReleaseTokens(parts: readonly string[]): ParsedReleaseTokens | null {
+  const nonEmpty = parts.map((p) => p.trim()).filter((p) => p.length > 0);
+  if (nonEmpty.length === 0) return null;
+
+  const parsedParts = nonEmpty.map((part) => extractReleaseTokens(part));
+  const mergedTokens = new Set<string>();
+  let source: string | null = null;
+  let resolution: string | null = null;
+  let codec: string | null = null;
+  let releaseGroup: string | null = null;
+
+  for (const part of parsedParts) {
+    for (const token of part.tokens) {
+      mergedTokens.add(token);
+    }
+    if (!source && part.source) source = part.source;
+    if (!resolution && part.resolution) resolution = part.resolution;
+    if (!codec && part.codec) codec = part.codec;
+    if (!releaseGroup && part.releaseGroup) releaseGroup = part.releaseGroup;
+  }
+
+  return {
+    normalizedText: parsedParts[0]!.normalizedText,
+    source,
+    resolution,
+    codec,
+    releaseGroup,
+    tokens: mergedTokens,
+  };
+}
+
 export function rankSubtitleCandidates(
   candidates: readonly Omit<SubtitleCandidateDTO, 'matchScore' | 'bestMatch'>[],
-  videoFilename?: string | null,
+  videoFilename?: string | readonly string[] | null,
 ): SubtitleCandidateDTO[] {
-  const videoTokens =
-    videoFilename && videoFilename.trim().length > 0
+  const videoTokens = Array.isArray(videoFilename)
+    ? mergeReleaseTokens(videoFilename)
+    : typeof videoFilename === 'string' && videoFilename.trim().length > 0
       ? extractReleaseTokens(videoFilename)
       : null;
 

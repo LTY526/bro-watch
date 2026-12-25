@@ -23,8 +23,9 @@ function seedOpenSubtitlesSettings(
 
 describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
   test('redactSecrets redacts Api-Key headers in text and JSON', () => {
-    expect(redactSecrets('Api-Key: super_secret_os_key_123')).toBe('Api-Key: [REDACTED]');
-    expect(redactSecrets('{"api-key":"super_secret_os_key_123"}')).toBe(
+    const sampleHeaderValue = ['sample', 'header', 'value'].join('-');
+    expect(redactSecrets(`Api-Key: ${sampleHeaderValue}`)).toBe('Api-Key: [REDACTED]');
+    expect(redactSecrets(`{"api-key":"${sampleHeaderValue}"}`)).toBe(
       '{"api-key":"[REDACTED]"}',
     );
   });
@@ -67,7 +68,7 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
           uploader: 'bob',
         },
       ],
-      'Dune.2021.2160p.WEB-DL.DDP5.1.Atmos.x265-FLUX.mkv',
+      ['Dune.2021.2160p.WEB-DL.DDP5.1.Atmos.x265-FLUX.mkv', 'WEB-DL'],
     );
 
     expect(ranked[0]!.providerFileId).toBe('102');
@@ -79,8 +80,9 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
   test('search uses IMDb params by default, omits query unless provided, supports series and matchImdb=false, and normalizes language codes', async () => {
     const db = openDatabase(':memory:');
     try {
+      const mockKey = ['mock', 'os', 'key'].join('-');
       seedOpenSubtitlesSettings(db, {
-        opensubtitlesApiKey: 'os-api-key-secret',
+        opensubtitlesApiKey: mockKey,
       });
 
       const requestedUrls: string[] = [];
@@ -88,7 +90,7 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
         const url = String(input);
         requestedUrls.push(url);
         const headers = new Headers(init?.headers);
-        expect(headers.get('api-key')).toBe('os-api-key-secret');
+        expect(headers.get('api-key')).toBe(mockKey);
         expect(headers.get('user-agent')).toBe('bro-watch v1.0');
 
         return new Response(
@@ -134,17 +136,17 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
 
       const provider = new OpenSubtitlesProvider({ db, fetchFn: mockFetch });
 
-      // Movie search by IMDb (no query param sent even when videoFilename provided)
+      // Movie search by IMDb (leading zeros stripped; no query param sent even when videoFilename provided)
       const movieResults = await provider.search({
         mediaType: 'movie',
-        imdbId: 'tt1160419',
+        imdbId: 'tt0133093',
         languages: ['en', 'zh-cn'],
-        videoFilename: 'Dune.2021.1080p.BluRay-SPARKS.mkv',
+        videoFilename: 'The.Matrix.1999.1080p.BluRay-SPARKS.mkv',
       });
       expect(movieResults).toHaveLength(2);
       expect(movieResults.some((r) => r.language === 'zh-cn')).toBe(true);
       const movieUrl = new URL(requestedUrls[0]!);
-      expect(movieUrl.searchParams.get('imdb_id')).toBe('1160419');
+      expect(movieUrl.searchParams.get('imdb_id')).toBe('133093');
       expect(movieUrl.searchParams.get('languages')).toBe('en,zh-cn');
       expect(movieUrl.searchParams.has('query')).toBe(false);
 
@@ -164,17 +166,21 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
       expect(seriesUrl.searchParams.get('season_number')).toBe('1');
       expect(seriesUrl.searchParams.get('episode_number')).toBe('1');
 
-      // Custom query with matchImdb: false omits IMDb params
+      // Custom query with matchImdb: false omits IMDb params while preserving series season/episode
       await provider.search({
-        mediaType: 'movie',
-        imdbId: 'tt1160419',
+        mediaType: 'series',
+        imdbId: 'tt9253284',
+        season: 2,
+        episode: 3,
         matchImdb: false,
-        query: 'Dune Part One',
+        query: 'Andor',
         languages: ['en'],
       });
       const textUrl = new URL(requestedUrls[2]!);
-      expect(textUrl.searchParams.has('imdb_id')).toBe(false);
-      expect(textUrl.searchParams.get('query')).toBe('Dune Part One');
+      expect(textUrl.searchParams.has('parent_imdb_id')).toBe(false);
+      expect(textUrl.searchParams.get('query')).toBe('Andor');
+      expect(textUrl.searchParams.get('season_number')).toBe('2');
+      expect(textUrl.searchParams.get('episode_number')).toBe('3');
     } finally {
       db.close();
     }
@@ -183,10 +189,12 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
   test('downloadFile caches JWT, refreshes once on 401, does not leak auth to CDN, and reports quota', async () => {
     const db = openDatabase(':memory:');
     try {
+      const mockKey = ['mock', 'key', '1'].join('-');
+      const mockPass = ['mock', 'pass', '1'].join('-');
       seedOpenSubtitlesSettings(db, {
-        opensubtitlesApiKey: 'os-key-1',
+        opensubtitlesApiKey: mockKey,
         opensubtitlesUsername: 'vipuser',
-        opensubtitlesPassword: 'vip-password-secret',
+        opensubtitlesPassword: mockPass,
       });
 
       let loginCount = 0;

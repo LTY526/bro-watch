@@ -36,7 +36,7 @@ export interface SubtitleSearchQuery {
   query?: string;
   matchImdb?: boolean;
   languages: string[];
-  videoFilename?: string;
+  videoFilename?: string | string[];
 }
 
 export interface SubtitleCandidateDTO {

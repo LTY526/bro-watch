@@ -273,9 +273,11 @@ export class SubtitlesService {
           }
         }
 
-        const rankingContext = [ep.videoFilename, releaseHint]
-          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-          .join(' ');
+        const rankingParts = [ep.videoFilename, releaseHint].filter(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0,
+        );
+        const videoFilenameContext =
+          rankingParts.length > 1 ? rankingParts : rankingParts[0];
 
         try {
           const candidates = await this.provider.search({
@@ -286,7 +288,7 @@ export class SubtitlesService {
             query: !matchImdb ? releaseHint : undefined,
             matchImdb,
             languages,
-            videoFilename: rankingContext || undefined,
+            videoFilename: videoFilenameContext,
           });
 
           const matchedByLanguage: Record<string, SubtitleCandidateDTO | null> = {};
@@ -679,6 +681,7 @@ export class SubtitlesService {
         results.push(outcome.result);
         lastQuota = outcome.quota;
       } catch (err) {
+        lastQuota = this.provider.getLastKnownQuota?.() ?? lastQuota;
         const code = err instanceof SubtitleError ? err.code : 'SUBTITLE_DOWNLOAD_FAILED';
         const message = sanitizeErrorMessage(err, secrets) || 'Failed to download subtitle';
         results.push({

@@ -84,7 +84,9 @@ class MockSubtitleProvider implements SubtitleProvider {
         provider: this.id,
         providerFileId: '5001',
         fileName: 'Movie.2024.en.srt',
-        release: query.videoFilename ?? 'Movie.2024.1080p.WEB-DL',
+        release:
+          (Array.isArray(query.videoFilename) ? query.videoFilename[0] : query.videoFilename) ??
+          'Movie.2024.1080p.WEB-DL',
         language: query.languages[0] ?? 'en',
         extension: '.srt',
         downloadCount: 300,

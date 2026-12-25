@@ -451,6 +451,32 @@ describe('SubtitlesService: Naming, Targets, Serialized No-Clobber Writes & Batc
       expect(result.results[2]!.matchedSubtitle).toBeNull();
       expect(result.results[2]!.error).toContain('Transient timeout');
       expect(existsSync(moviesRoot)).toBe(true);
+
+      // Verify downloadSubtitlesBatch reflects updated provider quota after a 406 failure
+      const movieFile = path.join(moviesRoot, 'QuotaTest.mkv');
+      writeFileSync(movieFile, 'video');
+      provider.downloadHandler = async (fileId) => {
+        if (fileId === 'q2') {
+          provider.lastQuota = { remaining: 0, resetTimeUtc: '2026-12-26T00:00:00Z' };
+          throw new Error('Daily quota exceeded');
+        }
+        provider.lastQuota = { remaining: 1, resetTimeUtc: '2026-12-26T00:00:00Z' };
+        return {
+          provider: 'opensubtitles',
+          providerFileId: fileId,
+          fileName: `${fileId}.srt`,
+          extension: '.srt',
+          bytes: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nHi\n', 'utf8'),
+          quota: { ...provider.lastQuota },
+        };
+      };
+      const batchDl = await service.downloadSubtitlesBatch([
+        { providerFileId: 'q1', language: 'en', videoPath: movieFile },
+        { providerFileId: 'q2', language: 'zh-cn', videoPath: movieFile },
+      ]);
+      expect(batchDl.results[0]!.status).toBe('saved');
+      expect(batchDl.results[1]!.status).toBe('failed');
+      expect(batchDl.quota.remaining).toBe(0);
     } finally {
       db.close();
     }
