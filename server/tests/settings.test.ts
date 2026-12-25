@@ -550,4 +550,61 @@ describe('Admin Write-Only Settings API', () => {
       expect(res.status).toBe(400);
     }
   });
+
+  test('emits email.config_updated only when emailEnabled changes', async () => {
+    const { app, eventBus } = makeRuntime();
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    const emitted: boolean[] = [];
+    const unsub = eventBus.on('email.config_updated', (payload) => {
+      emitted.push(payload.enabled);
+    });
+
+    try {
+      const unrelatedRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ maxConcurrentDownloads: 4 }),
+      });
+      expect(unrelatedRes.status).toBe(200);
+      expect(emitted).toEqual([]);
+
+      const noopRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ emailEnabled: false }),
+      });
+      expect(noopRes.status).toBe(200);
+      expect(emitted).toEqual([]);
+
+      const enableRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          emailEnabled: true,
+          emailFromAddress: 'alerts@example.com',
+        }),
+      });
+      expect(enableRes.status).toBe(200);
+      expect(emitted).toEqual([true]);
+
+      const stillEnabledRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ emailFromName: 'Bro Watch' }),
+      });
+      expect(stillEnabledRes.status).toBe(200);
+      expect(emitted).toEqual([true]);
+
+      const disableRes = await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ emailEnabled: false }),
+      });
+      expect(disableRes.status).toBe(200);
+      expect(emitted).toEqual([true, false]);
+    } finally {
+      unsub();
+    }
+  });
 });

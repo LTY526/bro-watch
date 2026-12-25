@@ -24,6 +24,7 @@ import {
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SessionClientType, type UserRow } from '../db';
 import type { DomainEventBus } from '../events/bus';
+import { getRawSettings } from './settings';
 
 export interface AuthRouterDeps {
   db: Database;
@@ -140,11 +141,14 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
       return c.json({ error: 'Setup has already been completed' }, 409);
     }
 
+    const emailEnabled = getRawSettings(db).emailEnabled;
+
     if (outcome.clientType === 'mobile') {
       c.header('Cache-Control', 'no-store');
       return c.json(
         {
           user: outcome.user,
+          emailEnabled,
           token: outcome.session.token,
           expiresAt: outcome.session.expiresAt,
         },
@@ -155,7 +159,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
     const secure = isRequestSecure(c, config);
     const maxAgeSec = Math.floor(outcome.ttlMs / 1000);
     c.header('Set-Cookie', buildSessionCookie(outcome.session.token, maxAgeSec, secure));
-    return c.json({ user: outcome.user }, 201);
+    return c.json({ user: outcome.user, emailEnabled }, 201);
   });
 
   router.post('/login', async (c) => {
@@ -227,11 +231,14 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
       role: userRow.role,
     };
 
+    const emailEnabled = getRawSettings(db).emailEnabled;
+
     if (clientType === 'mobile') {
       c.header('Cache-Control', 'no-store');
       return c.json(
         {
           user: publicUser,
+          emailEnabled,
           token: session.token,
           expiresAt: session.expiresAt,
         },
@@ -243,7 +250,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
     const maxAgeSec = Math.floor(ttlMs / 1000);
     c.header('Set-Cookie', buildSessionCookie(session.token, maxAgeSec, secure));
 
-    return c.json({ user: publicUser }, 200);
+    return c.json({ user: publicUser, emailEnabled }, 200);
   });
 
   router.post('/logout', (c) => {
@@ -267,7 +274,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
 
   router.get('/me', requireAuth, (c) => {
     const user = c.get('user');
-    return c.json({ user }, 200);
+    return c.json({ user, emailEnabled: getRawSettings(db).emailEnabled }, 200);
   });
 
   return router;

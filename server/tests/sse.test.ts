@@ -706,4 +706,182 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
 
     await Promise.all([adminReader2.cancel(), cookieReader.cancel()]);
   });
+
+  test('broadcasts email.config_updated to all clients and strictly scopes request.visibility_updated per user', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app, db } = runtime;
+    const { adminCookie, aliceCookie, bobCookie, aliceId } = await setupUsers(runtime);
+
+    const createAdmin2 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!', role: 'admin' }),
+    });
+    const admin2Id = ((await createAdmin2.json()) as { user: { id: number } }).user.id;
+    const admin2Cookie = extractCookie(
+      await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!' }),
+      }),
+    );
+
+    const admin1Id = (
+      db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'").get()!
+    ).id;
+
+    const admin1Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: adminCookie },
+    });
+    const admin2Stream = await app.request('/api/downloads/events', {
+      headers: { Cookie: admin2Cookie },
+    });
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    const bobStream = await app.request('/api/requests/events', {
+      headers: { Cookie: bobCookie },
+    });
+
+    const admin1Reader = admin1Stream.body!.getReader();
+    const admin2Reader = admin2Stream.body!.getReader();
+    const aliceReader = aliceStream.body!.getReader();
+    const bobReader = bobStream.body!.getReader();
+
+    await Promise.all([
+      readChunksUntil(admin1Reader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(admin2Reader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n')),
+      readChunksUntil(bobReader, (s) => s.includes(': connected\n\n')),
+    ]);
+
+    const enableRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        emailEnabled: true,
+        emailFromAddress: 'alerts@example.com',
+      }),
+    });
+    expect(enableRes.status).toBe(200);
+
+    const disableRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ emailEnabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+
+    const [a1Email, a2Email, aliceEmail, bobEmail] = await Promise.all([
+      readChunksUntil(admin1Reader, (s) => s.includes('{"enabled":false}')),
+      readChunksUntil(admin2Reader, (s) => s.includes('{"enabled":false}')),
+      readChunksUntil(aliceReader, (s) => s.includes('{"enabled":false}')),
+      readChunksUntil(bobReader, (s) => s.includes('{"enabled":false}')),
+    ]);
+
+    for (const out of [a1Email, a2Email, aliceEmail, bobEmail]) {
+      expect(out.text).toContain('event: email.config_updated\ndata: {"enabled":true}');
+      expect(out.text).toContain('event: email.config_updated\ndata: {"enabled":false}');
+    }
+
+    const reqRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt1375666', title: 'Inception' }),
+    });
+    const reqId = ((await reqRes.json()) as { request: { id: number } }).request.id;
+
+    expect(
+      (
+        await app.request(`/api/requests/${reqId}/decline`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({ reason: 'Not available' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request(`/api/requests/${reqId}/hide`, {
+          method: 'POST',
+          headers: { Cookie: aliceCookie },
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request(`/api/requests/${reqId}/hide`, {
+          method: 'POST',
+          headers: { Cookie: adminCookie },
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request(`/api/requests/${reqId}/reopen`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: admin2Cookie },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(200);
+
+    const [a1Vis, a2Vis, aliceVis, bobVis] = await Promise.all([
+      readChunksUntil(
+        admin1Reader,
+        (s) => s.includes('event: request.visibility_updated') && s.includes('"hidden":false'),
+      ),
+      readChunksUntil(admin2Reader, () => false, 150),
+      readChunksUntil(
+        aliceReader,
+        (s) => s.includes('event: request.visibility_updated') && s.includes('"hidden":false'),
+      ),
+      readChunksUntil(bobReader, () => false, 150),
+    ]);
+
+    const parseVis = (raw: string) =>
+      raw
+        .split('\n\n')
+        .map((frame) => {
+          const eventMatch = frame.match(/^event: (.+)$/m);
+          const dataMatch = frame.match(/^data: (.+)$/m);
+          if (!eventMatch || !dataMatch || eventMatch[1]!.trim() !== 'request.visibility_updated') {
+            return null;
+          }
+          return JSON.parse(dataMatch[1]!) as {
+            userId: number;
+            requestId: number;
+            hidden: boolean;
+            hiddenCount: number;
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null);
+
+    expect(parseVis(aliceVis.text)).toEqual([
+      { userId: aliceId, requestId: reqId, hidden: true, hiddenCount: 1 },
+      { userId: aliceId, requestId: reqId, hidden: false, hiddenCount: 0 },
+    ]);
+    expect(parseVis(a1Vis.text)).toEqual([
+      { userId: admin1Id, requestId: reqId, hidden: true, hiddenCount: 1 },
+      { userId: admin1Id, requestId: reqId, hidden: false, hiddenCount: 0 },
+    ]);
+    expect(parseVis(a2Vis.text)).toEqual([]);
+    expect(parseVis(bobVis.text)).toEqual([]);
+    expect(admin2Id).not.toBe(admin1Id);
+
+    await Promise.all([
+      admin1Reader.cancel(),
+      admin2Reader.cancel(),
+      aliceReader.cancel(),
+      bobReader.cancel(),
+    ]);
+  });
 });

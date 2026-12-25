@@ -16,6 +16,12 @@ export interface AppEventMap {
     status: string;
     counts?: Record<string, number>;
   };
+  'request.visibility_updated': {
+    userId: number;
+    requestId: number;
+    hidden: boolean;
+    hiddenCount: number;
+  };
   'request.fulfilled': {
     requestId: number;
     userId: number;
@@ -85,6 +91,9 @@ export interface AppEventMap {
     creditSummary: CreditSummaryDTO;
   };
   'credits.config_updated': {
+    enabled: boolean;
+  };
+  'email.config_updated': {
     enabled: boolean;
   };
   'notification.created': {

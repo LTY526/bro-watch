@@ -109,6 +109,7 @@ export interface SettingsRouterDeps {
   onJellyfinSettingsChanged?: () => void;
   onDownloaderSettingsChanged?: () => void | Promise<void>;
   onCreditsConfigChanged?: (enabled: boolean) => void;
+  onEmailConfigChanged?: (enabled: boolean) => void;
   onDigestSettingsChanged?: (changed: DigestSettingsChangeSet) => void;
 }
 
@@ -757,6 +758,7 @@ export function createSettingsRouter(
     onJellyfinSettingsChanged,
     onDownloaderSettingsChanged,
     onCreditsConfigChanged,
+    onEmailConfigChanged,
     onDigestSettingsChanged,
   } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
@@ -949,6 +951,7 @@ export function createSettingsRouter(
         validationError: null,
         updatedRaw: next,
         creditsEnabledChanged: next.creditsEnabled !== current.creditsEnabled,
+        emailEnabledChanged: next.emailEnabled !== current.emailEnabled,
         digestChangeSet: {
           admin: !digestConfigsEqual(current.adminDigest, next.adminDigest),
           user: !digestConfigsEqual(current.userDigest, next.userDigest),
@@ -961,10 +964,14 @@ export function createSettingsRouter(
       return c.json({ error: outcome.validationError }, 400);
     }
 
-    const { updatedRaw, creditsEnabledChanged, digestChangeSet } = outcome;
+    const { updatedRaw, creditsEnabledChanged, emailEnabledChanged, digestChangeSet } = outcome;
 
     if (creditsEnabledChanged) {
       onCreditsConfigChanged?.(updatedRaw.creditsEnabled);
+    }
+
+    if (emailEnabledChanged) {
+      onEmailConfigChanged?.(updatedRaw.emailEnabled);
     }
 
     if (digestChangeSet.admin || digestChangeSet.user || digestChangeSet.timezone) {

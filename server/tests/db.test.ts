@@ -73,7 +73,9 @@ describe('SQLite database initialization and migrations', () => {
         'title_download_preferences',
         'user_catalog_preferences',
         'user_credits',
+        'user_hidden_requests',
         'user_notification_targets',
+        'user_source_picker_preferences',
         'users',
       ]);
 
@@ -104,6 +106,10 @@ describe('SQLite database initialization and migrations', () => {
       expect(migrationNames).toContainEqual({
         version: 6,
         name: '006_session_client_type',
+      });
+      expect(migrationNames).toContainEqual({
+        version: 7,
+        name: '007_request_hiding_and_source_prefs',
       });
 
       const sessionColumns = db
@@ -704,6 +710,147 @@ describe('SQLite database initialization and migrations', () => {
           'INSERT INTO sessions (user_id, token_hash, client_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?)',
         ).run(aliceId, 'null_client_type_001', null, now + 86_400_000, now);
       }).toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  test('migration 007 creates user_hidden_requests and user_source_picker_preferences with CHECK constraints, cascades, and pre-v7 backup on v6 upgrade', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v6-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const v6Db = new Database(dbPath, { create: true });
+    v6Db.run('PRAGMA foreign_keys = ON;');
+    v6Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 6)) {
+      migration.up(v6Db);
+      v6Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+    const adminId = Number(
+      v6Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('admin', 'hash', 'admin', now, now).lastInsertRowid,
+    );
+    const aliceId = Number(
+      v6Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+    );
+    const req1Id = Number(
+      v6Db
+        .query(
+          `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+           VALUES (?, 'movie', 'tt1375666', 'Inception', 'available', 1, ?, ?)`,
+        )
+        .run(aliceId, now, now).lastInsertRowid,
+    );
+    const req2Id = Number(
+      v6Db
+        .query(
+          `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+           VALUES (?, 'movie', 'tt0816692', 'Interstellar', 'available', 1, ?, ?)`,
+        )
+        .run(aliceId, now, now).lastInsertRowid,
+    );
+    v6Db.close();
+
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+      expect(backups[0]).toContain(`pre-v${latestVersion}`);
+
+      const backupDb = new Database(path.join(backupDir, backups[0]!), { readonly: true });
+      try {
+        const backupTables = backupDb
+          .query<{ name: string }, []>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('user_hidden_requests', 'user_source_picker_preferences')",
+          )
+          .all();
+        expect(backupTables).toHaveLength(0);
+      } finally {
+        backupDb.close();
+      }
+
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(aliceId, req1Id, now);
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(adminId, req1Id, now);
+      db.query(
+        'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+      ).run(aliceId, req2Id, now);
+
+      expect(() => {
+        db.query(
+          'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+        ).run(aliceId, req1Id, now + 1);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          `INSERT INTO user_source_picker_preferences (user_id, resolution, sort_order, cached_only, updated_at)
+           VALUES (?, '4k', 'addon', 1, ?)`,
+        ).run(adminId, now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          `INSERT INTO user_source_picker_preferences (user_id, resolution, sort_order, cached_only, updated_at)
+           VALUES (?, '1080p', 'newest', 1, ?)`,
+        ).run(adminId, now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          `INSERT INTO user_source_picker_preferences (user_id, resolution, sort_order, cached_only, updated_at)
+           VALUES (?, '1080p', 'addon', 2, ?)`,
+        ).run(adminId, now);
+      }).toThrow();
+
+      db.query(
+        `INSERT INTO user_source_picker_preferences (user_id, resolution, sort_order, cached_only, updated_at)
+         VALUES (?, '480p', 'size_asc', 0, ?)`,
+      ).run(adminId, now);
+
+      db.query('DELETE FROM requests WHERE id = ?').run(req1Id);
+      const remainingHiddenAfterReqDelete = db
+        .query<{ user_id: number; request_id: number }, []>(
+          'SELECT user_id, request_id FROM user_hidden_requests',
+        )
+        .all();
+      expect(remainingHiddenAfterReqDelete).toEqual([{ user_id: aliceId, request_id: req2Id }]);
+
+      db.query('DELETE FROM users WHERE id = ?').run(aliceId);
+      expect(
+        db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM user_hidden_requests').get()
+          ?.count,
+      ).toBe(0);
+
+      db.query('DELETE FROM users WHERE id = ?').run(adminId);
+      expect(
+        db
+          .query<{ count: number }, []>(
+            'SELECT COUNT(*) AS count FROM user_source_picker_preferences',
+          )
+          .get()?.count,
+      ).toBe(0);
     } finally {
       db.close();
     }

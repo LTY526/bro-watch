@@ -54,6 +54,9 @@ import {
 import {
   buildRequestResolvedEventInTx,
   calculateRequestRollup,
+  canHideRequest,
+  countHiddenRequestsForUser,
+  emitAutoUnhideEvents,
   recomputeRequestSummary,
   reconcileRequestsOnStartup,
   snapshotRequestRollupInTx,
@@ -66,6 +69,7 @@ import {
 
 export {
   calculateRequestRollup,
+  canHideRequest,
   recomputeRequestSummary,
   reconcileRequestsOnStartup,
   type ReconcileRequestsSummary,
@@ -139,10 +143,19 @@ export interface RequestDTO {
   progress: number;
   items: RequestItemDTO[];
   notifyTargets: RequestNotificationTargetDTO[];
+  hidden: boolean;
   createdAt: number;
   updatedAt: number;
   hasOverlap?: boolean;
   overlappingRequests?: RequestOverlapInfo[];
+}
+
+export type RequestVisibility = 'active' | 'hidden';
+
+export interface RequestVisibilityResult {
+  requestId: number;
+  hidden: boolean;
+  hiddenCount: number;
 }
 
 export interface CreateRequestEpisodeInput {
@@ -243,6 +256,7 @@ export interface PaginatedRequestsResult {
   requests: RequestDTO[];
   pagination: PaginationMeta;
   statusCounts: RequestStatusCounts;
+  hiddenCount: number;
 }
 
 export interface RequestsServiceOptions {
@@ -549,6 +563,7 @@ export class RequestsService {
     isAdmin: boolean,
     overlaps?: RequestOverlapInfo[],
     notifyTargets?: RequestNotificationTargetDTO[],
+    hidden: boolean = false,
   ): RequestDTO {
     const items: RequestItemDTO[] = rawItems.map((row) => {
       const base: RequestItemDTO = {
@@ -594,6 +609,7 @@ export class RequestsService {
       progress,
       items,
       notifyTargets: notifyTargets ?? [],
+      hidden,
       createdAt: req.created_at,
       updatedAt: req.updated_at,
     };
@@ -608,7 +624,20 @@ export class RequestsService {
     return dto;
   }
 
-  private loadRequestDTOById(requestId: number, isAdmin: boolean): RequestDTO | null {
+  private isRequestHiddenByUser(userId: number, requestId: number): boolean {
+    const row = this.db
+      .query<{ found: number }, [number, number]>(
+        'SELECT 1 AS found FROM user_hidden_requests WHERE user_id = ? AND request_id = ?',
+      )
+      .get(userId, requestId);
+    return row?.found === 1;
+  }
+
+  private loadRequestDTOById(
+    requestId: number,
+    isAdmin: boolean,
+    viewerUserId?: number,
+  ): RequestDTO | null {
     const req = this.db
       .query<RequestWithUserRow, [number]>(
         `SELECT r.*, u.username
@@ -625,8 +654,10 @@ export class RequestsService {
     const overlaps = isAdmin
       ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
       : undefined;
+    const hidden =
+      viewerUserId !== undefined ? this.isRequestHiddenByUser(viewerUserId, requestId) : false;
 
-    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps, targetsByReq.get(requestId));
+    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps, targetsByReq.get(requestId), hidden);
   }
 
   async createRequest(
@@ -715,18 +746,21 @@ export class RequestsService {
         }
       }
 
-      let validatedNotifyTargets: RequestNotificationTargetDTO[];
-      try {
-        validatedNotifyTargets = validateSavedNotificationTargetsInTx(
-          this.db,
-          actor.id,
-          input.notifyTargets,
-        );
-      } catch (err) {
-        if (err instanceof NotificationError) {
-          throw new RequestError(err.code, err.message, err.statusCode, err.details);
+      const emailEnabled = getRawSettings(this.db).emailEnabled;
+      let validatedNotifyTargets: RequestNotificationTargetDTO[] = [];
+      if (emailEnabled) {
+        try {
+          validatedNotifyTargets = validateSavedNotificationTargetsInTx(
+            this.db,
+            actor.id,
+            input.notifyTargets,
+          );
+        } catch (err) {
+          if (err instanceof NotificationError) {
+            throw new RequestError(err.code, err.message, err.statusCode, err.details);
+          }
+          throw err;
         }
-        throw err;
       }
 
       // Re-check local available items inside the transaction so concurrent completions are seen,
@@ -888,7 +922,7 @@ export class RequestsService {
         throw err;
       }
 
-      const createdDto = this.loadRequestDTOById(requestId, actor.role === 'admin')!;
+      const createdDto = this.loadRequestDTOById(requestId, actor.role === 'admin', actor.id)!;
       const body: CreateRequestResult['body'] = {
         request: createdDto,
         addedCount: netNewItems.length,
@@ -935,12 +969,18 @@ export class RequestsService {
 
   listRequests(
     actor: AuthUser,
-    options?: { statuses?: RequestStatus[]; limit?: number; offset?: number },
+    options?: {
+      statuses?: RequestStatus[];
+      visibility?: RequestVisibility;
+      limit?: number;
+      offset?: number;
+    },
   ): RequestDTO[] {
     const pageSize = Math.max(1, Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.limit ?? 100)));
     const offset = Math.max(0, Math.floor(options?.offset ?? 0));
     return this.listRequestsPaginated(actor, {
       statuses: options?.statuses,
+      visibility: options?.visibility,
       page: Math.floor(offset / pageSize) + 1,
       pageSize,
       offset,
@@ -951,12 +991,14 @@ export class RequestsService {
     actor: AuthUser,
     options?: {
       statuses?: RequestStatus[];
+      visibility?: RequestVisibility;
       page?: number;
       pageSize?: number;
       offset?: number;
     },
   ): PaginatedRequestsResult {
     const isAdmin = actor.role === 'admin';
+    const visibility: RequestVisibility = options?.visibility ?? 'active';
     const pageSize = Math.max(
       1,
       Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.pageSize ?? DEFAULT_PAGE_SIZE)),
@@ -966,41 +1008,100 @@ export class RequestsService {
       options?.offset !== undefined
         ? Math.max(0, Math.floor(options.offset))
         : (page - 1) * pageSize;
-    const statuses = options?.statuses && options.statuses.length > 0 ? options.statuses : null;
+    const statuses =
+      visibility === 'active' && options?.statuses && options.statuses.length > 0
+        ? options.statuses
+        : null;
 
-    const whereClauses: string[] = [];
-    const whereParams: Array<number | RequestStatus> = [];
+    let total: number;
+    let rows: RequestWithUserRow[];
 
-    if (!isAdmin) {
-      whereClauses.push('r.user_id = ?');
-      whereParams.push(actor.id);
+    if (visibility === 'hidden') {
+      const hiddenWhere = isAdmin ? '' : 'WHERE r.user_id = ?';
+      const hiddenParams: number[] = isAdmin ? [actor.id] : [actor.id, actor.id];
+
+      const countRow = this.db
+        .query<{ count: number }, number[]>(
+          `SELECT COUNT(*) AS count
+           FROM requests r
+           INNER JOIN user_hidden_requests uhr ON uhr.request_id = r.id AND uhr.user_id = ?
+           ${hiddenWhere}`,
+        )
+        .get(...hiddenParams);
+      total = Number(countRow?.count ?? 0);
+
+      rows = this.db
+        .query<RequestWithUserRow, number[]>(
+          `SELECT r.*, u.username
+           FROM requests r
+           INNER JOIN users u ON u.id = r.user_id
+           INNER JOIN user_hidden_requests uhr ON uhr.request_id = r.id AND uhr.user_id = ?
+           ${hiddenWhere}
+           ORDER BY uhr.hidden_at DESC, r.id DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...hiddenParams, pageSize, offset);
+    } else {
+      const whereClauses: string[] = [
+        'NOT EXISTS (SELECT 1 FROM user_hidden_requests uhr WHERE uhr.user_id = ? AND uhr.request_id = r.id)',
+      ];
+      const whereParams: Array<number | RequestStatus> = [actor.id];
+
+      if (!isAdmin) {
+        whereClauses.push('r.user_id = ?');
+        whereParams.push(actor.id);
+      }
+      if (statuses) {
+        const placeholders = statuses.map(() => '?').join(', ');
+        whereClauses.push(`r.status IN (${placeholders})`);
+        whereParams.push(...statuses);
+      }
+
+      const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
+
+      const countRow = this.db
+        .query<{ count: number }, Array<number | RequestStatus>>(
+          `SELECT COUNT(*) AS count FROM requests r ${whereSql}`,
+        )
+        .get(...whereParams);
+      total = Number(countRow?.count ?? 0);
+
+      rows = this.db
+        .query<RequestWithUserRow, Array<number | RequestStatus>>(
+          `SELECT r.*, u.username
+           FROM requests r
+           INNER JOIN users u ON u.id = r.user_id
+           ${whereSql}
+           ORDER BY r.created_at DESC, r.id DESC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...whereParams, pageSize, offset);
     }
-    if (statuses) {
-      const placeholders = statuses.map(() => '?').join(', ');
-      whereClauses.push(`r.status IN (${placeholders})`);
-      whereParams.push(...statuses);
-    }
-
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-
-    const countRow = this.db
-      .query<{ count: number }, Array<number | RequestStatus>>(
-        `SELECT COUNT(*) AS count FROM requests r ${whereSql}`,
-      )
-      .get(...whereParams);
-    const total = Number(countRow?.count ?? 0);
 
     const statusRows = isAdmin
       ? this.db
-          .query<{ status: RequestStatus; count: number }, []>(
-            'SELECT status, COUNT(*) AS count FROM requests GROUP BY status',
-          )
-          .all()
-      : this.db
           .query<{ status: RequestStatus; count: number }, [number]>(
-            'SELECT status, COUNT(*) AS count FROM requests WHERE user_id = ? GROUP BY status',
+            `SELECT r.status, COUNT(*) AS count
+             FROM requests r
+             WHERE NOT EXISTS (
+               SELECT 1 FROM user_hidden_requests uhr
+               WHERE uhr.user_id = ? AND uhr.request_id = r.id
+             )
+             GROUP BY r.status`,
           )
-          .all(actor.id);
+          .all(actor.id)
+      : this.db
+          .query<{ status: RequestStatus; count: number }, [number, number]>(
+            `SELECT r.status, COUNT(*) AS count
+             FROM requests r
+             WHERE r.user_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM user_hidden_requests uhr
+                 WHERE uhr.user_id = ? AND uhr.request_id = r.id
+               )
+             GROUP BY r.status`,
+          )
+          .all(actor.id, actor.id);
 
     const statusCounts: RequestStatusCounts = {
       all: 0,
@@ -1034,16 +1135,7 @@ export class RequestsService {
       }
     }
 
-    const rows = this.db
-      .query<RequestWithUserRow, Array<number | RequestStatus>>(
-        `SELECT r.*, u.username
-         FROM requests r
-         INNER JOIN users u ON u.id = r.user_id
-         ${whereSql}
-         ORDER BY r.created_at DESC, r.id DESC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(...whereParams, pageSize, offset);
+    const hiddenCount = countHiddenRequestsForUser(this.db, actor.id, actor.role);
 
     const requestIds = rows.map((r) => r.id);
     const itemsByReq = this.loadItemsForRequestIds(requestIds);
@@ -1057,6 +1149,7 @@ export class RequestsService {
         isAdmin,
         overlapsByReq?.get(row.id),
         targetsByReq.get(row.id),
+        visibility === 'hidden',
       ),
     );
 
@@ -1064,6 +1157,7 @@ export class RequestsService {
       requests,
       pagination: buildPaginationMeta(page, pageSize, total),
       statusCounts,
+      hiddenCount,
     };
   }
 
@@ -1091,6 +1185,7 @@ export class RequestsService {
     const overlaps = isAdmin
       ? this.computeCrossUserOverlaps([req], itemsByReq).get(requestId)
       : undefined;
+    const hidden = this.isRequestHiddenByUser(actor.id, requestId);
 
     return this.buildRequestDTO(
       req,
@@ -1098,7 +1193,114 @@ export class RequestsService {
       isAdmin,
       overlaps,
       targetsByReq.get(requestId),
+      hidden,
     );
+  }
+
+  hideRequest(actor: AuthUser, requestId: number): RequestVisibilityResult {
+    const now = this.now();
+    const outcome = withImmediateTx(this.db, () => {
+      const req = this.db
+        .query<Pick<RequestRow, 'id' | 'user_id' | 'status'>, [number]>(
+          'SELECT id, user_id, status FROM requests WHERE id = ?',
+        )
+        .get(requestId);
+
+      if (!req) {
+        throw new RequestError('NOT_FOUND', 'Request not found', 404);
+      }
+
+      if (actor.role !== 'admin' && req.user_id !== actor.id) {
+        throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
+      }
+
+      const items = this.db
+        .query<Pick<RequestItemRow, 'status' | 'fulfillment_method'>, [number]>(
+          'SELECT status, fulfillment_method FROM request_items WHERE request_id = ?',
+        )
+        .all(requestId);
+
+      const calculated = calculateRequestRollup(items, req.status);
+      if (!canHideRequest(calculated.counts)) {
+        throw new RequestError(
+          'REQUEST_NOT_HIDEABLE',
+          'Cannot hide a request while items are pending or downloading',
+          409,
+          { counts: calculated.counts },
+        );
+      }
+
+      const insertResult = this.db
+        .query(
+          `INSERT OR IGNORE INTO user_hidden_requests (user_id, request_id, hidden_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(actor.id, requestId, now);
+
+      const hiddenCount = countHiddenRequestsForUser(this.db, actor.id, actor.role);
+      return {
+        changed: insertResult.changes > 0,
+        result: {
+          requestId,
+          hidden: true,
+          hiddenCount,
+        } satisfies RequestVisibilityResult,
+      };
+    });
+
+    if (outcome.changed) {
+      this.eventBus.emit('request.visibility_updated', {
+        userId: actor.id,
+        requestId,
+        hidden: true,
+        hiddenCount: outcome.result.hiddenCount,
+      });
+    }
+
+    return outcome.result;
+  }
+
+  unhideRequest(actor: AuthUser, requestId: number): RequestVisibilityResult {
+    const outcome = withImmediateTx(this.db, () => {
+      const req = this.db
+        .query<Pick<RequestRow, 'id' | 'user_id'>, [number]>(
+          'SELECT id, user_id FROM requests WHERE id = ?',
+        )
+        .get(requestId);
+
+      if (!req) {
+        throw new RequestError('NOT_FOUND', 'Request not found', 404);
+      }
+
+      if (actor.role !== 'admin' && req.user_id !== actor.id) {
+        throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
+      }
+
+      const deleteResult = this.db
+        .query('DELETE FROM user_hidden_requests WHERE user_id = ? AND request_id = ?')
+        .run(actor.id, requestId);
+
+      const hiddenCount = countHiddenRequestsForUser(this.db, actor.id, actor.role);
+      return {
+        changed: deleteResult.changes > 0,
+        result: {
+          requestId,
+          hidden: false,
+          hiddenCount,
+        } satisfies RequestVisibilityResult,
+      };
+    });
+
+    if (outcome.changed) {
+      this.eventBus.emit('request.visibility_updated', {
+        userId: actor.id,
+        requestId,
+        hidden: false,
+        hiddenCount: outcome.result.hiddenCount,
+      });
+    }
+
+    return outcome.result;
   }
 
   private async executeAtomicFulfill(
@@ -1439,7 +1641,7 @@ export class RequestsService {
         }
       }
 
-      const requestDto = this.loadRequestDTOById(requestId, true)!;
+      const requestDto = this.loadRequestDTOById(requestId, true, admin.id)!;
       const result: FulfillRequestResult = {
         request: requestDto,
         queuedDownloads: preparedDownloads.map((p) => p.download),
@@ -1477,6 +1679,11 @@ export class RequestsService {
       return txOutcome.result;
     }
 
+    emitAutoUnhideEvents(this.db, this.eventBus, [
+      txOutcome.rollup,
+      ...txOutcome.preparedDownloads.flatMap((p) => p.linkedRequestUpdates.map((u) => u.rollup)),
+    ]);
+
     // Post-commit ONLY: dispatch prepared downloads to aria2c
     const dispatchedDownloads: DownloadDTO[] = [];
     const overlappingUpdates: LinkedRequestUpdate[] = [];
@@ -1503,7 +1710,7 @@ export class RequestsService {
     }
 
     const finalRequest = dispatchChanged
-      ? this.loadRequestDTOById(requestId, true) ?? txOutcome.result.request
+      ? this.loadRequestDTOById(requestId, true, admin.id) ?? txOutcome.result.request
       : txOutcome.result.request;
     const finalResult: FulfillRequestResult = {
       request: finalRequest,
@@ -1793,7 +2000,7 @@ export class RequestsService {
         .run(requestId);
 
       const rollup = recomputeRequestSummary(this.db, requestId, now)!;
-      const dto = this.loadRequestDTOById(requestId, true)!;
+      const dto = this.loadRequestDTOById(requestId, true, admin.id)!;
       return { dto, rollup, userId: reqRow.user_id };
     });
 
@@ -1803,6 +2010,7 @@ export class RequestsService {
       status: outcome.rollup.status,
       counts: { ...outcome.rollup.counts },
     });
+    emitAutoUnhideEvents(this.db, this.eventBus, [outcome.rollup]);
 
     return outcome.dto;
   }
@@ -1855,7 +2063,7 @@ export class RequestsService {
           'Request cancelled by requester',
           now,
         );
-        const dto = this.loadRequestDTOById(requestId, false)!;
+        const dto = this.loadRequestDTOById(requestId, false, actor.id)!;
         return { dto, rollup, userId: reqRow.user_id, refundOutcome };
       });
 
@@ -1986,7 +2194,7 @@ export class RequestsService {
           cancelledByAdmin,
         },
       );
-      const dto = this.loadRequestDTOById(requestId, true)!;
+      const dto = this.loadRequestDTOById(requestId, true, actor.id)!;
       return { dto, rollup, userId: reqRow.user_id, refundOutcome, resolvedEvent };
     });
 
