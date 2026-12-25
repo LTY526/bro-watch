@@ -13,6 +13,10 @@ log() {
   echo "[entrypoint] $*"
 }
 
+warn() {
+  echo "[entrypoint] WARN: $*" >&2
+}
+
 err() {
   echo "[entrypoint] ERROR: $*" >&2
 }
@@ -81,36 +85,52 @@ if ! su-exec "${PUID}:${PGID}" sh -c 'test -d "$1" && test -w "$1"' -- "$CONFIG_
   exit 1
 fi
 
-# Verify every configured media root exists and is writable without recursive chown
+# Verify every configured media root exists and is writable without recursive chown.
+# Individual root checks warn instead of exiting so a temporarily unmounted or
+# misconfigured FUSE/rclone/network mount never crash-loops the container.
 trim_ws() {
   printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
 validate_media_root() {
   root="$1"
+  while [ "$root" != "/" ] && [ "${root%/}" != "$root" ]; do
+    root="${root%/}"
+  done
+
   if [ ! -d "$root" ]; then
-    err "Media root '${root}' does not exist. Mount it into the container or adjust MEDIA_ROOTS / MEDIA_DIR."
-    exit 1
+    warn "Media root '${root}' is not accessible or does not exist. Verify the mount path (for FUSE/rclone mounts on Unraid, use Access Mode 'Read/Write - Slave' and mount rclone with '--allow-other')."
+    return 1
   fi
 
   if ! su-exec "${PUID}:${PGID}" sh -c 'test -d "$1" && test -r "$1" && test -w "$1"' -- "$root"; then
-    err "Media root '${root}' is not writable by ${PUID}:${PGID}. Adjust host directory permissions or PUID/PGID."
-    exit 1
+    warn "Media root '${root}' is not writable by ${PUID}:${PGID}. Adjust host directory permissions, PUID/PGID, or FUSE/rclone mount options (--allow-other, --uid ${PUID}, --gid ${PGID})."
+    return 1
   fi
 
   incomplete_dir="${root}/.incomplete"
   if [ ! -d "$incomplete_dir" ]; then
-    su-exec "${PUID}:${PGID}" mkdir -p "$incomplete_dir"
+    if ! su-exec "${PUID}:${PGID}" mkdir -p "$incomplete_dir"; then
+      warn "Failed to create staging directory '${incomplete_dir}' as ${PUID}:${PGID} (for rclone mounts ensure write access and --vfs-cache-mode writes/full)."
+      return 1
+    fi
   fi
-  chown -R "${PUID}:${PGID}" "$incomplete_dir"
 
   if ! su-exec "${PUID}:${PGID}" sh -c 'test -d "$1" && test -w "$1"' -- "$incomplete_dir"; then
-    err "Staging directory '${incomplete_dir}' is not writable by ${PUID}:${PGID}"
-    exit 1
+    # Best-effort ownership fix for POSIX filesystems; ignore failures on FUSE/rclone/SMB/NFS
+    chown -R "${PUID}:${PGID}" "$incomplete_dir" 2>/dev/null || true
   fi
+
+  if ! su-exec "${PUID}:${PGID}" sh -c 'test -d "$1" && test -w "$1"' -- "$incomplete_dir"; then
+    warn "Staging directory '${incomplete_dir}' is not writable by ${PUID}:${PGID}"
+    return 1
+  fi
+
+  return 0
 }
 
-validated_count=0
+configured_count=0
+writable_count=0
 if [ -n "$MEDIA_ROOTS" ]; then
   old_ifs="$IFS"
   IFS=','
@@ -118,16 +138,25 @@ if [ -n "$MEDIA_ROOTS" ]; then
     IFS="$old_ifs"
     root="$(trim_ws "$raw_root")"
     if [ -n "$root" ]; then
-      validate_media_root "$root"
-      validated_count=$((validated_count + 1))
+      configured_count=$((configured_count + 1))
+      if validate_media_root "$root"; then
+        writable_count=$((writable_count + 1))
+      fi
     fi
     IFS=','
   done
   IFS="$old_ifs"
 fi
 
-if [ "$validated_count" -eq 0 ]; then
-  validate_media_root "$MEDIA_DIR"
+if [ "$configured_count" -eq 0 ]; then
+  configured_count=1
+  if validate_media_root "$MEDIA_DIR"; then
+    writable_count=$((writable_count + 1))
+  fi
+fi
+
+if [ "$writable_count" -eq 0 ]; then
+  warn "No configured media roots are currently writable by ${PUID}:${PGID}; starting server anyway (/api/ready will report storage unhealthy until mounts recover)."
 fi
 
 # Load or generate persistent 0600 ARIA2_RPC_SECRET unless explicitly provided
