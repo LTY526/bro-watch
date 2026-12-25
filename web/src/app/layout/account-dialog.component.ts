@@ -214,8 +214,8 @@ type AccountDialogTab = 'emails' | 'credits';
                     class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
                   >
                     <ng-icon name="lucideInfo" size="15" class="shrink-0" />
-                    <p hlmAlertDescription class="text-xs leading-relaxed">
-                      Email notifications are currently disabled by your administrator. Existing saved addresses remain visible and can be deleted, while adding or editing preferences is disabled.
+                    <p hlmAlertDescription class="text-xs leading-relaxed text-current">
+                      Email notifications are currently disabled by your administrator. Existing saved addresses remain visible and can be deleted, while adding or changing preferences is disabled.
                     </p>
                   </div>
                 }

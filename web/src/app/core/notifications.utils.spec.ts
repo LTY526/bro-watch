@@ -160,7 +160,7 @@ describe('notifications.utils', () => {
     // Strips notifyTargets completely when outbound email is disabled globally
     expect(
       buildCreateRequestNotifyTargets(true, ['alex@example.com'], saved, false),
-    ).toBeUndefined();
+    ).toBe(undefined);
 
     // Submit blocking helper respects emailEnabled=false regardless of target loading or toggle state
     expect(

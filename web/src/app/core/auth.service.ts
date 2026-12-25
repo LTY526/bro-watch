@@ -39,7 +39,7 @@ export class AuthService {
         try {
           const me = await this.api.get<AuthUserResponse>('/api/auth/me');
           this.user.set(me.user);
-          this.emailEnabled.set(me.emailEnabled ?? true);
+          this.emailEnabled.set(me.emailEnabled ?? false);
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             this.user.set(null);
@@ -71,7 +71,7 @@ export class AuthService {
         password,
       });
       this.user.set(res.user);
-      this.emailEnabled.set(res.emailEnabled ?? true);
+      this.emailEnabled.set(res.emailEnabled ?? false);
       this.needsSetup.set(false);
       this.initialized.set(true);
       return res.user;
@@ -88,7 +88,7 @@ export class AuthService {
         password,
       });
       this.user.set(res.user);
-      this.emailEnabled.set(res.emailEnabled ?? true);
+      this.emailEnabled.set(res.emailEnabled ?? false);
       this.needsSetup.set(false);
       this.initialized.set(true);
       return res.user;

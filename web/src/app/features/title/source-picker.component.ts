@@ -1920,7 +1920,11 @@ export class SourcePickerComponent {
       this.cachedOnly.set(mergedPrefs.cachedOnly);
 
       const userId = this.auth.user()?.id ?? null;
-      if (prefsRes?.preferences || localPrefs || this.userEditedPrefFields.size > 0) {
+      if (
+        (prefsRes?.preferences && !prefsRes.preferences.isDefault) ||
+        localPrefs ||
+        this.userEditedPrefFields.size > 0
+      ) {
         writeLocalSourcePickerPreferences(userId, mergedPrefs);
       }
       if (

@@ -947,6 +947,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
   private loadSeq = 0;
   private focusSeq = 0;
   private initialized = false;
+  private destroyed = false;
   private querySub: Subscription | null = null;
   private scrollTimer: ReturnType<typeof setTimeout> | null = null;
   private liveReloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -990,6 +991,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.loadSeq += 1;
     this.focusSeq += 1;
     this.querySub?.unsubscribe();
@@ -1466,6 +1468,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
         this.requests.update((list) => list.filter((item) => item.id !== req.id));
       }
       this.toast.success(`Restored "${req.title}"`);
+      if (this.destroyed) return;
       if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
         this.visibilityMode.set('active');
         this.page.set(1);
@@ -1489,6 +1492,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
         this.requests.update((list) => list.filter((item) => item.id !== req.id));
       }
       this.toast.success(`Restored "${req.title}"`);
+      if (this.destroyed) return;
       if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
         this.visibilityMode.set('active');
         this.page.set(1);
