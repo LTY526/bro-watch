@@ -12,7 +12,9 @@ services:
       - PGID=1000 # Use 100 on Unraid
       - UMASK=022
       - TZ=UTC
-      - MEDIA_ROOTS=/media/movies,/media/tv
+      # Optional: leave MEDIA_ROOTS unset to browse mounted folders and pick Library Roots in Settings.
+      # Uncomment to lock browsing and downloads to an explicit comma-separated allowlist:
+      # - MEDIA_ROOTS=/media/movies,/media/tv
       - COOKIE_SECURE=auto
       - TRUST_PROXY=true
       # Optional first-run admin bootstrap (otherwise use the built-in web Setup Wizard):

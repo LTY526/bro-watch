@@ -32,7 +32,8 @@
          - PGID=1000
          - UMASK=022
          - TZ=UTC
-         - MEDIA_ROOTS=/media/movies,/media/tv
+         # Optional: leave unset to pick mounted Library Roots dynamically in Settings
+         # - MEDIA_ROOTS=/media/movies,/media/tv
          - COOKIE_SECURE=auto
          - TRUST_PROXY=true
        volumes:
@@ -61,7 +62,6 @@ docker run -d \
   -e PGID=$(id -g) \
   -e UMASK=022 \
   -e TZ=UTC \
-  -e MEDIA_ROOTS=/media/movies,/media/tv \
   -e COOKIE_SECURE=auto \
   -e TRUST_PROXY=true \
   -v /srv/bro-watch/config:/config \
@@ -84,10 +84,10 @@ docker run -d \
    - **AppData Config (`/config`):** `/mnt/user/appdata/bro-watch` (ensure the `appdata` share lives on an SSD/cache pool)
    - **Movies Media Path (`/media/movies`):** `/mnt/user/data/media/movies`
    - **TV Shows Media Path (`/media/tv`):** `/mnt/user/data/media/tv`
-   - **Media Roots (`MEDIA_ROOTS`):** `/media/movies,/media/tv`
+   - **Media Roots (`MEDIA_ROOTS`, Advanced / Optional):** leave blank to browse mounted folders inside **Settings → Library Roots**, or set an explicit comma-separated allowlist to restrict browsing and downloads
    - **PUID / PGID / UMASK:** `99` / `100` / `022`
    - **Extra Parameters:** `--restart=unless-stopped`
-4. To add more libraries (for example `/media/anime`), add another **Path** entry and append it to `MEDIA_ROOTS` (`/media/movies,/media/tv,/media/anime`).
+4. To add more libraries (for example `/media/anime` or `/mnt/rclone/tv`), add another **Path** entry in Unraid, apply the container update, and select the folder in **Settings → Library Roots** (only update `MEDIA_ROOTS` if you explicitly set it for lock-down mode).
 5. Click **Apply** and open `http://<unraid-ip>:8080`.
 
 ## Build from Source
@@ -108,15 +108,15 @@ To verify the built image end-to-end on a Docker host:
 
 - **Keep `/config` on local SSD storage:** SQLite runs in WAL mode (`PRAGMA journal_mode = WAL`). Placing `/config` on an NFS or SMB network mount can cause database locking or corruption. Use a local disk or SSD cache pool.
 - **Arbitrary `PUID`/`PGID` support:** The container entrypoint dynamically maps or creates a runtime user and group matching any numeric `PUID` and `PGID` (defaults `99:100` in the image; set `1000:1000` or your host user IDs on standard Linux/NAS hosts).
-- **Safe media permissions (no recursive `chown`):** At startup, the entrypoint verifies that `/config` and every path in `MEDIA_ROOTS` (or `MEDIA_DIR`) exist and are writable by `PUID:PGID`. It sets ownership on `/config` (`0700`), creates each mount's `<root>/.incomplete` staging folder as `PUID:PGID` (skipping `chown` when already writable and ignoring `chown` errors on FUSE/network mounts), and **never** runs `chown -R` across your existing media library. If a media root is temporarily unmounted or not writable at boot, `bro-watch` logs a warning and starts anyway while `/api/ready` reports storage unhealthy until the mount recovers.
+- **Safe media permissions (no recursive `chown`):** At startup, the entrypoint verifies that `/config` exists and is writable by `PUID:PGID` (`0700`) and **never** runs `chown -R` across your existing media library. When `MEDIA_ROOTS` is unset (dynamic Library Roots mode), the container starts cleanly without media-root warnings and lets admins select mounted Library Roots in Settings; `/api/ready` checks `/config` plus any configured Library Roots. When `MEDIA_ROOTS` is explicitly set, the entrypoint verifies each listed root, creates `<root>/.incomplete` as `PUID:PGID` (skipping `chown` when already writable and ignoring `chown` errors on FUSE/network mounts), and logs a warning without crash-looping if a mount is temporarily unavailable.
 - **rclone / FUSE cloud mounts (including Unraid `/mnt/disks/...`):** Set the container path Access Mode to **Read/Write - Slave** (`rw,slave`) so FUSE mount propagation works reliably inside Docker. Mount rclone with `--allow-other`, permissions readable/writable by `PUID`/`PGID` (for example `--uid 99 --gid 100 --umask 002` on Unraid), and `--vfs-cache-mode writes` (or `full`) so multi-connection `aria2c` staging and renames succeed.
-- **Same-mount atomic staging:** Active downloads stage inside `<destinationMountRoot>/.incomplete/<downloadId>/` so completed files move into their final library path via an instant same-filesystem atomic rename. `.incomplete` is automatically hidden from the WebUI folder browser.
+- **Same-mount atomic staging:** Active downloads and download-attached subtitles stage inside `<chosenLibraryRoot>/.incomplete/<downloadId>/` (or `<destinationMountRoot>/.incomplete/<downloadId>/` in explicit `MEDIA_ROOTS` mode) so completed files move into their final library path via an instant same-filesystem atomic rename without writing to `docker.img`. `.incomplete` is hidden from folder browsing.
 
 ## Multi-Mount Jellyfin Path Mapping
 
 Just like Jellyfin, `bro-watch` supports multiple independent media mounts:
 
-1. Bind-mount each media share into `bro-watch` (e.g., `/media/movies`, `/media/tv`) and list them in `MEDIA_ROOTS`.
+1. Bind-mount each media share into `bro-watch` (for example `/media/movies`, `/media/tv`, or `/mnt/rclone/gdrive/tv`). Leaving `MEDIA_ROOTS` unset lets you browse mounted folders directly from `/` (excluding container system directories and `/config`) inside Settings; setting `MEDIA_ROOTS` locks browsing and downloads to that explicit list.
 2. In **Settings → Library Roots**, create a preset for each root and optionally set **Jellyfin Path** to the path Jellyfin sees inside its own container:
 
 | Library Label | `bro-watch` Container Path | Jellyfin Container Path |
@@ -160,8 +160,8 @@ location / {
 | --- | --- | --- |
 | `PORT` | `8080` | HTTP listen port inside the container |
 | `CONFIG_DIR` | `/config` | Directory for SQLite DB (`bro-watch.db`), pre-migration backups, and `aria2-rpc-secret` |
-| `MEDIA_ROOTS` | *(unset)* | Comma-separated list of allowed media mount roots (e.g. `/media/movies,/media/tv`) |
-| `MEDIA_DIR` | `/media` | Fallback media root when `MEDIA_ROOTS` is unset |
+| `MEDIA_ROOTS` | *(unset)* | Optional comma-separated allowlist of media mount roots (for example `/media/movies,/media/tv`). Leave unset to browse mounted folders dynamically and pick Library Roots in Settings. |
+| `MEDIA_DIR` | `/media` | Fallback media root when `MEDIA_ROOTS` is unset and no Library Roots are configured yet (used only if it exists and is writable) |
 | `STATIC_DIR` | `/app/public` | Path to compiled Angular browser assets |
 | `PUID` | `99` | Runtime user ID (`1000` on typical Linux/NAS hosts; `99` on Unraid) |
 | `PGID` | `100` | Runtime group ID (`1000` on typical Linux/NAS hosts; `100` on Unraid) |

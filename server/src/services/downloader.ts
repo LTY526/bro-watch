@@ -42,6 +42,8 @@ import {
   FilesystemError,
   buildDestinationPath,
   checkDestinationCollision,
+  getEffectiveMediaRoots,
+  getEffectiveMediaRootsWithRowRoot,
   getStagingDir,
   moveStagedFileSafely,
   resolveSafeMediaPath,
@@ -179,6 +181,7 @@ export interface DownloadManagerOptions {
   dbCheckpointMs?: number;
   minMediaBytes?: number;
   jellyfinDebounceMs?: number;
+  denylistedSystemRoots?: readonly string[];
   resolveFreshStreamUrl?: FreshStreamUrlResolver;
   fsOps?: MoveFsOps;
   now?: () => number;
@@ -280,6 +283,7 @@ export class DownloadManager {
   private readonly dbCheckpointMs: number;
   private readonly minMediaBytes: number;
   private readonly jellyfinDebounceMs: number;
+  private readonly denylistedSystemRoots?: readonly string[];
   private readonly resolveFreshStreamUrl?: FreshStreamUrlResolver;
   private readonly fsOps?: MoveFsOps;
   private readonly now: () => number;
@@ -301,6 +305,7 @@ export class DownloadManager {
     this.dbCheckpointMs = options.dbCheckpointMs ?? 10_000;
     this.minMediaBytes = options.minMediaBytes ?? DEFAULT_MIN_MEDIA_BYTES;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
+    this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.resolveFreshStreamUrl = options.resolveFreshStreamUrl;
     this.fsOps = options.fsOps;
     this.now = options.now ?? (() => Date.now());
@@ -308,6 +313,19 @@ export class DownloadManager {
 
   getAdapter(): DownloaderAdapter {
     return this.adapter;
+  }
+
+  private getEffectiveMediaRoots(): string[] {
+    return getEffectiveMediaRoots(this.db, this.config, this.denylistedSystemRoots);
+  }
+
+  private getMediaRootsForRow(destinationRoot: string | null | undefined): string[] {
+    return getEffectiveMediaRootsWithRowRoot(
+      this.db,
+      this.config,
+      destinationRoot,
+      this.denylistedSystemRoots,
+    );
   }
 
   /**
@@ -611,7 +629,7 @@ export class DownloadManager {
     try {
       built = buildDestinationPath({
         baseDir: input.destinationBaseDir,
-        mediaRoots: this.config.mediaRoots,
+        mediaRoots: this.getEffectiveMediaRoots(),
         mediaType: input.mediaType,
         title: input.title,
         year: input.year,
@@ -986,9 +1004,11 @@ export class DownloadManager {
       )
       .get(mediaType, trimmedImdb);
 
+    const effectiveRoots = this.getEffectiveMediaRoots();
+
     if (pref?.destination_base_dir) {
       try {
-        const verified = resolveSafeMediaPath(pref.destination_base_dir, this.config.mediaRoots);
+        const verified = resolveSafeMediaPath(pref.destination_base_dir, effectiveRoots);
         return {
           destinationBaseDir: verified.resolvedPath,
           useJellyfinNaming: pref.use_jellyfin_naming === 1,
@@ -1037,7 +1057,7 @@ export class DownloadManager {
       if (!candidateBaseDir) continue;
 
       try {
-        const verified = resolveSafeMediaPath(candidateBaseDir, this.config.mediaRoots);
+        const verified = resolveSafeMediaPath(candidateBaseDir, effectiveRoots);
         return {
           destinationBaseDir: verified.resolvedPath,
           useJellyfinNaming,
@@ -1146,7 +1166,11 @@ export class DownloadManager {
     }
 
     this.cleanupStagingDir(row.staging_dir);
-    cleanupStagedSubtitles(this.config.mediaRoots, downloadId, row.destination_root);
+    cleanupStagedSubtitles(
+      this.getMediaRootsForRow(row.destination_root),
+      downloadId,
+      row.destination_root,
+    );
     this.lastSseBroadcastAt.delete(downloadId);
     this.lastDbPersistAt.delete(downloadId);
 
@@ -1303,7 +1327,7 @@ export class DownloadManager {
     const collisionPolicy: CollisionPolicy = input.collisionPolicy ?? row.collision_policy;
     let nextDestPath: string;
     try {
-      const verified = resolveSafeMediaPath(row.destination_path, this.config.mediaRoots, {
+      const verified = resolveSafeMediaPath(row.destination_path, this.getEffectiveMediaRoots(), {
         rejectSymlinkLeaf: true,
       });
       const reserved = this.getActiveReservedDestinationPaths(downloadId);
@@ -1424,7 +1448,11 @@ export class DownloadManager {
       );
     }
 
-    cleanupStagedSubtitles(this.config.mediaRoots, downloadId, row.destination_root);
+    cleanupStagedSubtitles(
+      this.getMediaRootsForRow(row.destination_root),
+      downloadId,
+      row.destination_root,
+    );
 
     // History-only DB delete — NEVER touches final media files in media roots!
     const result = this.db.query('DELETE FROM downloads WHERE id = ?').run(downloadId);
@@ -1488,7 +1516,11 @@ export class DownloadManager {
 
       if (taskStatus.status === 'removed') {
         this.cleanupStagingDir(row.staging_dir);
-        cleanupStagedSubtitles(this.config.mediaRoots, row.id, row.destination_root);
+        cleanupStagedSubtitles(
+          this.getMediaRootsForRow(row.destination_root),
+          row.id,
+          row.destination_root,
+        );
         const removedRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
@@ -1612,9 +1644,13 @@ export class DownloadManager {
         const stagingHasFiles = existsSync(row.staging_dir);
         if (!stagingHasFiles && existsSync(row.destination_path)) {
           try {
-            resolveSafeMediaPath(row.destination_path, this.config.mediaRoots, {
-              rejectSymlinkLeaf: true,
-            });
+            resolveSafeMediaPath(
+              row.destination_path,
+              this.getMediaRootsForRow(row.destination_root),
+              {
+                rejectSymlinkLeaf: true,
+              },
+            );
             // Crash occurred right after atomic rename before DB commit
             this.completeAlreadyMovedRow(row);
             summary.completed += 1;
@@ -1772,12 +1808,13 @@ export class DownloadManager {
         .query("UPDATE downloads SET status = 'moving', updated_at = ? WHERE id = ?")
         .run(this.now(), row.id);
 
+      const rowMediaRoots = this.getMediaRootsForRow(row.destination_root);
       let moved;
       try {
         moved = moveStagedFileSafely({
           sourcePath: validation.filePath,
           destinationPath: row.destination_path,
-          mediaRoots: this.config.mediaRoots,
+          mediaRoots: rowMediaRoots,
           collisionPolicy: row.collision_policy,
           fsOps: this.fsOps,
         });
@@ -1793,7 +1830,7 @@ export class DownloadManager {
         void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
       }
 
-      finalizeStagedSubtitles(this.db, this.config.mediaRoots, row.id, moved.finalPath, {
+      finalizeStagedSubtitles(this.db, rowMediaRoots, row.id, moved.finalPath, {
         destinationRoot: row.destination_root,
         fsOps: this.fsOps,
         now: this.now,
@@ -1870,11 +1907,17 @@ export class DownloadManager {
   }
 
   private completeAlreadyMovedRow(row: DownloadRow): void {
-    finalizeStagedSubtitles(this.db, this.config.mediaRoots, row.id, row.destination_path, {
-      destinationRoot: row.destination_root,
-      fsOps: this.fsOps,
-      now: this.now,
-    });
+    finalizeStagedSubtitles(
+      this.db,
+      this.getMediaRootsForRow(row.destination_root),
+      row.id,
+      row.destination_path,
+      {
+        destinationRoot: row.destination_root,
+        fsOps: this.fsOps,
+        now: this.now,
+      },
+    );
 
     const completedAt = this.now();
     const outcome = withImmediateTx(this.db, () => {

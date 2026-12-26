@@ -54,6 +54,7 @@ import {
 import { CinemetaService, type FetchLike } from './services/cinemeta';
 import { CreditsService } from './services/credits';
 import { DownloadError, DownloadManager } from './services/downloader';
+import { getCanonicalMediaRoots, getEffectiveMediaRoots } from './services/filesystem';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
 import {
   NotificationsService,
@@ -75,12 +76,28 @@ export interface ReadinessCheckResult {
 
 export type ReadinessCheck = () => ReadinessCheckResult | Promise<ReadinessCheckResult>;
 
-export function checkStorageReadiness(config: AppConfig): ReadinessCheckResult {
-  const dirsToCheck = [config.configDir, ...config.mediaRoots];
+export function checkStorageReadiness(
+  config: AppConfig,
+  db?: Database,
+  denylistedSystemRoots?: readonly string[],
+): ReadinessCheckResult {
+  const mediaDirs = config.mediaRootsExplicit
+    ? getCanonicalMediaRoots(config.mediaRoots)
+    : db
+      ? getEffectiveMediaRoots(db, config, denylistedSystemRoots)
+      : [];
+
+  for (const mediaDir of mediaDirs) {
+    if (mediaDir === path.sep) {
+      return { ok: false, detail: 'Filesystem root cannot be used as a media root' };
+    }
+  }
+
+  const dirsToCheck = [config.configDir, ...mediaDirs];
   for (const dir of dirsToCheck) {
     try {
       const resolved = realpathSync(dir);
-      if (!statSync(resolved).isDirectory()) {
+      if (resolved === path.sep || !statSync(resolved).isDirectory()) {
         return { ok: false, detail: 'Configured storage path is not a directory' };
       }
       accessSync(resolved, fsConstants.R_OK | fsConstants.W_OK);
@@ -155,6 +172,8 @@ export interface CreateAppOptions {
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   jellyfinDebounceMs?: number;
   minMediaBytes?: number;
+  denylistedSystemRoots?: readonly string[];
+  enableStorageReadinessCheck?: boolean;
   startBackgroundWorkers?: boolean;
   sessionCleanupIntervalMs?: number;
   registerRoutes?: (app: Hono, config: AppConfig, context?: AppRuntimeContext) => void;
@@ -366,6 +385,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       eventBus,
       minMediaBytes: options.minMediaBytes,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
+      denylistedSystemRoots: options.denylistedSystemRoots,
       resolveFreshStreamUrl: async (download) => {
         const rawSettings = getRawSettings(db);
         const manifestUrl = rawSettings.aiostreamsManifestUrl;
@@ -440,6 +460,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       jellyfinFetch: options.jellyfinFetch,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
       batchDelayMs: options.subtitleBatchDelayMs,
+      denylistedSystemRoots: options.denylistedSystemRoots,
     });
 
   const requestsService =
@@ -454,6 +475,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
+      denylistedSystemRoots: options.denylistedSystemRoots,
     });
 
   const sseBroker =
@@ -467,6 +489,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
 
   const unregisterJellyfin = registerJellyfinListener({
     db,
+    config,
+    denylistedSystemRoots: options.denylistedSystemRoots,
     eventBus,
     outboxWorker,
     availabilityCache: jellyfinAvailabilityCache,
@@ -537,6 +561,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   const aria2Enabled = Boolean(config.aria2RpcUrl || options.downloaderAdapter);
   const mergedReadinessChecks: Record<string, ReadinessCheck> = {
     database: () => checkDatabaseHealth(db),
+    ...(options.enableStorageReadinessCheck
+      ? {
+          storage: () => checkStorageReadiness(config, db, options.denylistedSystemRoots),
+        }
+      : {}),
     ...(aria2Enabled ? { aria2: () => downloaderAdapter.ping() } : {}),
     ...(options.readinessChecks ?? {}),
   };
@@ -592,6 +621,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     '/api/settings',
     createSettingsRouter({
       db,
+      config,
+      denylistedSystemRoots: options.denylistedSystemRoots,
       onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
       onDownloaderSettingsChanged: () =>
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
@@ -616,7 +647,14 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       availabilityCache: jellyfinAvailabilityCache,
     }),
   );
-  app.route('/api/files', createFilesRouter({ db, config }));
+  app.route(
+    '/api/files',
+    createFilesRouter({
+      db,
+      config,
+      denylistedSystemRoots: options.denylistedSystemRoots,
+    }),
+  );
   app.route(
     '/api/downloads',
     createDownloadsRouter({ db, downloadManager, sseBroker, subtitlesService }),
@@ -776,9 +814,7 @@ if (import.meta.main) {
   const runtime = createAppRuntime({
     config,
     startBackgroundWorkers: true,
-    readinessChecks: {
-      storage: () => checkStorageReadiness(config),
-    },
+    enableStorageReadinessCheck: true,
   });
   const server = Bun.serve({
     port: config.port,

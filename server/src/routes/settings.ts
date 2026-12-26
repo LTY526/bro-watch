@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite';
+import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
@@ -9,6 +10,12 @@ import {
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SettingRow } from '../db';
 import { maskManifestHost } from '../security/redact';
+import {
+  FilesystemError,
+  canonicalizePathPreservingMissingSuffix,
+  isWithinRoot,
+  validateLibraryRootPath,
+} from '../services/filesystem';
 import {
   SUBTITLE_LANGUAGE_PATTERN,
   normalizeSubtitlePreferredLanguages,
@@ -118,6 +125,8 @@ export interface DigestSettingsChangeSet {
 
 export interface SettingsRouterDeps {
   db: Database;
+  config?: AppConfig;
+  denylistedSystemRoots?: readonly string[];
   onJellyfinSettingsChanged?: () => void;
   onDownloaderSettingsChanged?: () => void | Promise<void>;
   onCreditsConfigChanged?: (enabled: boolean) => void;
@@ -854,6 +863,8 @@ export function createSettingsRouter(
 ): Hono<{ Variables: AuthVariables }> {
   const {
     db,
+    config,
+    denylistedSystemRoots,
     onJellyfinSettingsChanged,
     onDownloaderSettingsChanged,
     onCreditsConfigChanged,
@@ -1017,21 +1028,100 @@ export function createSettingsRouter(
       const nextEmailEnabled = input.emailEnabled ?? current.emailEnabled;
       if (nextEmailEnabled && !nextEmailFromAddress) {
         return {
-          validationError:
+          ok: false as const,
+          error:
             'emailFromAddress must be a valid email address when emailEnabled is true',
-        } as const;
+          code: undefined,
+          status: 400 as const,
+        };
       }
       if (nextAdminDigest.maxWaitMinutes < nextAdminDigest.debounceMinutes) {
         return {
-          validationError:
+          ok: false as const,
+          error:
             'adminDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
-        } as const;
+          code: undefined,
+          status: 400 as const,
+        };
       }
       if (nextUserDigest.maxWaitMinutes < nextUserDigest.debounceMinutes) {
         return {
-          validationError:
+          ok: false as const,
+          error:
             'userDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
-        } as const;
+          code: undefined,
+          status: 400 as const,
+        };
+      }
+
+      if (input.libraryRoots !== undefined) {
+        const nextCanonicalRoots: string[] = [];
+        for (const root of input.libraryRoots) {
+          try {
+            const canonical = validateLibraryRootPath({
+              containerPath: root.containerPath,
+              config,
+              denylistedSystemRoots,
+            });
+            nextCanonicalRoots.push(canonical);
+          } catch (err) {
+            if (err instanceof FilesystemError) {
+              return {
+                ok: false as const,
+                error: err.message,
+                code: err.code,
+                status: 400 as const,
+              };
+            }
+            throw err;
+          }
+        }
+
+        const nextCanonicalSet = new Set(nextCanonicalRoots);
+        const removedCanonicalRoots: string[] = [];
+        for (const prevRoot of current.libraryRoots) {
+          const prevCanonical = canonicalizePathPreservingMissingSuffix(
+            path.resolve(prevRoot.containerPath),
+          ).canonicalPath;
+          if (!nextCanonicalSet.has(prevCanonical)) {
+            removedCanonicalRoots.push(prevCanonical);
+          }
+        }
+
+        const activeDownloads = db
+          .query<{ id: number; destination_root: string; destination_path: string }, []>(
+            `SELECT id, destination_root, destination_path
+             FROM downloads
+             WHERE status IN ('queued', 'downloading', 'paused', 'validating', 'moving')`,
+          )
+          .all();
+
+        for (const active of activeDownloads) {
+          const activeRoot = canonicalizePathPreservingMissingSuffix(
+            path.resolve(active.destination_root),
+          ).canonicalPath;
+          const activePath = canonicalizePathPreservingMissingSuffix(
+            path.resolve(active.destination_path),
+          ).canonicalPath;
+
+          const matchesRemovedRoot = removedCanonicalRoots.some(
+            (removed) => activeRoot === removed || isWithinRoot(activePath, removed),
+          );
+          const dropsDynamicActiveRoot =
+            !config?.mediaRootsExplicit &&
+            nextCanonicalSet.size > 0 &&
+            !nextCanonicalSet.has(activeRoot);
+
+          if (matchesRemovedRoot || dropsDynamicActiveRoot) {
+            return {
+              ok: false as const,
+              error:
+                'Cannot remove or replace a library root while active downloads are using it',
+              code: 'LIBRARY_ROOT_IN_USE',
+              status: 409 as const,
+            };
+          }
+        }
       }
 
       const next: RawSettings = {
@@ -1082,7 +1172,7 @@ export function createSettingsRouter(
       }
 
       return {
-        validationError: null,
+        ok: true as const,
         updatedRaw: next,
         creditsEnabledChanged: next.creditsEnabled !== current.creditsEnabled,
         emailEnabledChanged: next.emailEnabled !== current.emailEnabled,
@@ -1091,11 +1181,17 @@ export function createSettingsRouter(
           user: !digestConfigsEqual(current.userDigest, next.userDigest),
           timezone: current.serverTimezone !== next.serverTimezone,
         },
-      } as const;
+      };
     });
 
-    if (outcome.validationError) {
-      return c.json({ error: outcome.validationError }, 400);
+    if (!outcome.ok) {
+      return c.json(
+        {
+          error: outcome.error,
+          ...(outcome.code ? { code: outcome.code } : {}),
+        },
+        outcome.status,
+      );
     }
 
     const { updatedRaw, creditsEnabledChanged, emailEnabledChanged, digestChangeSet } = outcome;

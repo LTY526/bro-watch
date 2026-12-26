@@ -14,7 +14,13 @@ import {
 } from '../../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
-import { FilesystemError, resolveSafeMediaPath, type MoveFsOps } from '../filesystem';
+import {
+  FilesystemError,
+  getEffectiveMediaRoots,
+  getEffectiveMediaRootsWithRowRoot,
+  resolveSafeMediaPath,
+  type MoveFsOps,
+} from '../filesystem';
 import {
   normalizeSubtitleLanguage,
   normalizeSubtitlePreferredLanguages,
@@ -138,6 +144,7 @@ export interface SubtitlesServiceOptions {
   jellyfinDebounceMs?: number;
   batchConcurrency?: number;
   batchDelayMs?: number;
+  denylistedSystemRoots?: readonly string[];
   fsOps?: MoveFsOps;
   now?: () => number;
 }
@@ -155,6 +162,7 @@ export class SubtitlesService {
   private readonly jellyfinDebounceMs: number;
   private readonly batchConcurrency: number;
   private readonly batchDelayMs: number;
+  private readonly denylistedSystemRoots?: readonly string[];
   private readonly fsOps?: MoveFsOps;
   private readonly now: () => number;
   private readonly dirLocks = new Map<string, Promise<void>>();
@@ -167,12 +175,26 @@ export class SubtitlesService {
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
     this.batchConcurrency = Math.max(1, options.batchConcurrency ?? DEFAULT_SUBTITLE_BATCH_CONCURRENCY);
     this.batchDelayMs = Math.max(0, options.batchDelayMs ?? DEFAULT_SUBTITLE_BATCH_DELAY_MS);
+    this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.fsOps = options.fsOps;
     this.now = options.now ?? (() => Date.now());
   }
 
   getProvider(): SubtitleProvider {
     return this.provider;
+  }
+
+  private getEffectiveMediaRoots(): string[] {
+    return getEffectiveMediaRoots(this.db, this.config, this.denylistedSystemRoots);
+  }
+
+  private getMediaRootsForRow(destinationRoot: string | null | undefined): string[] {
+    return getEffectiveMediaRootsWithRowRoot(
+      this.db,
+      this.config,
+      destinationRoot,
+      this.denylistedSystemRoots,
+    );
   }
 
   private resolveLanguages(requested?: readonly string[]): string[] {
@@ -213,7 +235,7 @@ export class SubtitlesService {
   async getTargets(mediaType: MediaType, imdbId: string): Promise<SubtitleTargetsResponse> {
     return getSubtitleTargets({
       db: this.db,
-      mediaRoots: this.config.mediaRoots,
+      mediaRoots: this.getEffectiveMediaRoots(),
       mediaType,
       imdbId,
       jellyfinFetch: this.jellyfinFetch,
@@ -361,9 +383,10 @@ export class SubtitlesService {
       throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${input.language}"`, 400);
     }
 
+    const effectiveRoots = this.getEffectiveMediaRoots();
     let verifiedVideo;
     try {
-      verifiedVideo = resolveSafeMediaPath(input.videoPath, this.config.mediaRoots, {
+      verifiedVideo = resolveSafeMediaPath(input.videoPath, effectiveRoots, {
         rejectSymlinkLeaf: true,
       });
     } catch (err) {
@@ -384,7 +407,7 @@ export class SubtitlesService {
         bytes: downloaded.bytes,
         language: normalizedLang,
         extension: downloaded.extension,
-        mediaRoots: this.config.mediaRoots,
+        mediaRoots: effectiveRoots,
         fsOps: this.fsOps,
       });
       this.enqueueJellyfinRefreshIfEnabled(saved.finalPath, saved.mountRoot);
@@ -438,9 +461,13 @@ export class SubtitlesService {
     if (preRow.status === 'completed') {
       let verifiedCompleted;
       try {
-        verifiedCompleted = resolveSafeMediaPath(preRow.destination_path, this.config.mediaRoots, {
-          rejectSymlinkLeaf: true,
-        });
+        verifiedCompleted = resolveSafeMediaPath(
+          preRow.destination_path,
+          this.getMediaRootsForRow(preRow.destination_root),
+          {
+            rejectSymlinkLeaf: true,
+          },
+        );
       } catch (err) {
         if (err instanceof FilesystemError) {
           throw new SubtitleError(err.code, err.message, err.statusCode);
@@ -504,12 +531,14 @@ export class SubtitlesService {
 
         const now = this.now();
 
+        const rowMediaRoots = this.getMediaRootsForRow(currentRow.destination_root);
+
         if (currentRow.status === 'completed') {
           let verifiedCompleted;
           try {
             verifiedCompleted = resolveSafeMediaPath(
               currentRow.destination_path,
-              this.config.mediaRoots,
+              rowMediaRoots,
               { rejectSymlinkLeaf: true },
             );
           } catch (err) {
@@ -532,7 +561,7 @@ export class SubtitlesService {
             bytes: downloaded.bytes,
             language: normalizedLang,
             extension: downloaded.extension,
-            mediaRoots: this.config.mediaRoots,
+            mediaRoots: rowMediaRoots,
             fsOps: this.fsOps,
           });
 
@@ -587,7 +616,7 @@ export class SubtitlesService {
           language: normalizedLang,
           extension: downloaded.extension,
           bytes: downloaded.bytes,
-          mediaRoots: this.config.mediaRoots,
+          mediaRoots: rowMediaRoots,
         });
 
         this.db
