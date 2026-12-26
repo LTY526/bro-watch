@@ -490,6 +490,13 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     const items = created.items;
     expect(items.length).toBe(5);
 
+    // Allow all 4 fulfilled downloads to dispatch concurrently for the 4-item progress rollup check
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 4 }),
+    });
+
     // Single atomic pass: E01-E04 Download + E05 Decline
     const fulfillPayload = {
       expectedVersion: 1,

@@ -1300,4 +1300,153 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
+
+  test('POST /api/jellyfin/refresh enforces admin RBAC, triggers /Library/Refresh with saved or candidate credentials, invalidates availability cache, and redacts errors', async () => {
+    const refreshCalls: Array<{ url: string; auth: string | null }> = [];
+    let itemsFetches = 0;
+    let shouldFail = false;
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const parsed = new URL(url);
+      const auth = new Headers(init?.headers).get('Authorization');
+
+      if (parsed.pathname === '/Library/Refresh' && init?.method === 'POST') {
+        refreshCalls.push({ url, auth });
+        if (shouldFail) {
+          throw new Error('Upstream error using secret-cand-key');
+        }
+        return new Response(null, { status: 204 });
+      }
+
+      if (parsed.pathname === '/Items') {
+        itemsFetches += 1;
+        return new Response(
+          JSON.stringify({
+            Items: [
+              {
+                Id: 'm1',
+                Type: 'Movie',
+                ProviderIds: { Imdb: 'tt0133093' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      return new Response('Not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const runtime = createAppRuntime({
+      config: loadConfig({ COOKIE_SECURE: 'false' }),
+      dbPath: ':memory:',
+      jellyfinFetch: mockFetch,
+    });
+
+    try {
+      const { app } = runtime;
+
+      const setupRes = await app.request('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+      });
+      const adminCookie = extractCookie(setupRes);
+
+      await app.request('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!', role: 'user' }),
+      });
+      const aliceCookie = extractCookie(
+        await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!' }),
+        }),
+      );
+
+      // Non-admin user gets 403
+      const userRes = await app.request('/api/jellyfin/refresh', {
+        method: 'POST',
+        headers: { Cookie: aliceCookie },
+      });
+      expect(userRes.status).toBe(403);
+
+      // Unconfigured Jellyfin gets 400
+      const unconfiguredRes = await app.request('/api/jellyfin/refresh', {
+        method: 'POST',
+        headers: { Cookie: adminCookie },
+      });
+      expect(unconfiguredRes.status).toBe(400);
+
+      // Save Jellyfin settings
+      await app.request('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          jellyfinEnabled: true,
+          jellyfinUrl: 'http://jellyfin.local:8096',
+          jellyfinApiKey: 'saved-jf-secret-key',
+        }),
+      });
+
+      // Populate availability cache first
+      const avail1 = await app.request('/api/library/availability/tt0133093', {
+        headers: { Cookie: adminCookie },
+      });
+      expect(avail1.status).toBe(200);
+      expect(itemsFetches).toBe(1);
+
+      // Trigger refresh with saved credentials
+      const refreshRes = await app.request('/api/jellyfin/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+      expect(refreshRes.status).toBe(200);
+      expect(await refreshRes.json()).toEqual({ ok: true });
+      expect(refreshCalls).toHaveLength(1);
+      expect(refreshCalls[0]!.url).toBe('http://jellyfin.local:8096/Library/Refresh');
+      expect(refreshCalls[0]!.auth).toContain('Token="saved-jf-secret-key"');
+
+      // Availability cache was invalidated so next check fetches fresh /Items
+      const avail2 = await app.request('/api/library/availability/tt0133093', {
+        headers: { Cookie: adminCookie },
+      });
+      expect(avail2.status).toBe(200);
+      expect(itemsFetches).toBe(2);
+
+      // Candidate override works without saving
+      const candidateRes = await app.request('/api/jellyfin/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          jellyfinUrl: 'http://other-jellyfin.local:8096/',
+          jellyfinApiKey: 'secret-cand-key',
+        }),
+      });
+      expect(candidateRes.status).toBe(200);
+      expect(refreshCalls).toHaveLength(2);
+      expect(refreshCalls[1]!.url).toBe('http://other-jellyfin.local:8096/Library/Refresh');
+      expect(refreshCalls[1]!.auth).toContain('Token="secret-cand-key"');
+
+      // Upstream error returns 502 with secret redacted
+      shouldFail = true;
+      const errRes = await app.request('/api/jellyfin/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({
+          jellyfinUrl: 'http://other-jellyfin.local:8096',
+          jellyfinApiKey: 'secret-cand-key',
+        }),
+      });
+      expect(errRes.status).toBe(502);
+      const errBody = (await errRes.json()) as { error: string };
+      expect(errBody.error).not.toContain('secret-cand-key');
+    } finally {
+      runtime.close();
+    }
+  });
 });

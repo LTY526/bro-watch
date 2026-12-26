@@ -637,7 +637,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   );
   app.route(
     '/api/jellyfin',
-    createJellyfinAdminRouter({ db, fetchFn: options.jellyfinFetch }),
+    createJellyfinAdminRouter({
+      db,
+      fetchFn: options.jellyfinFetch,
+      availabilityCache: jellyfinAvailabilityCache,
+    }),
   );
   app.route(
     '/api/library',

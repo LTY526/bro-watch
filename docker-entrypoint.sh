@@ -255,6 +255,8 @@ su-exec "${PUID}:${PGID}" aria2c \
   --split=16 \
   --min-split-size=1M \
   --max-concurrent-downloads=3 \
+  --max-tries=5 \
+  --retry-wait=5 \
   --console-log-level=warn \
   --summary-interval=0 &
 ARIA2_PID=$!

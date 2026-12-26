@@ -910,8 +910,23 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               >
                 {{ testingJellyfin() ? 'Testing…' : 'Test Connection' }}
               </button>
+              <button
+                hlmBtn
+                type="button"
+                variant="outline"
+                class="gap-1.5"
+                [disabled]="refreshingJellyfin() || (!jellyfinUrl().trim() && !s.jellyfinUrl)"
+                (click)="refreshJellyfinLibrary()"
+              >
+                <ng-icon
+                  name="lucideRefreshCw"
+                  size="14"
+                  [class.animate-spin]="refreshingJellyfin()"
+                />
+                <span>{{ refreshingJellyfin() ? 'Refreshing…' : 'Refresh Library' }}</span>
+              </button>
               <span class="text-[11px] text-muted-foreground">
-                Tests your unsaved URL/key or stored credentials without saving.
+                Uses your unsaved URL/key or stored credentials without saving.
               </span>
             </div>
           </section>
@@ -2696,6 +2711,7 @@ export class SettingsComponent implements OnInit {
   protected readonly librariesError = signal<string | null>(null);
   protected readonly savingJellyfin = signal<boolean>(false);
   protected readonly testingJellyfin = signal<boolean>(false);
+  protected readonly refreshingJellyfin = signal<boolean>(false);
   protected readonly jellyfinTestResult = signal<JellyfinTestResult | null>(null);
 
   // OpenSubtitles form state (write-only API key & password)
@@ -3134,6 +3150,21 @@ export class SettingsComponent implements OnInit {
       });
     } finally {
       this.testingJellyfin.set(false);
+    }
+  }
+
+  protected async refreshJellyfinLibrary(): Promise<void> {
+    this.refreshingJellyfin.set(true);
+    try {
+      const payload = buildTestJellyfinPayload(this.jellyfinUrl(), this.jellyfinApiKeyInput());
+      await this.api.post<{ ok: boolean }>('/api/jellyfin/refresh', payload);
+      this.toast.success('Jellyfin library refresh triggered');
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Failed to trigger Jellyfin library refresh',
+      );
+    } finally {
+      this.refreshingJellyfin.set(false);
     }
   }
 

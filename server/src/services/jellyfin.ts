@@ -847,6 +847,78 @@ export async function listJellyfinLibraries(
   return fetchJellyfinVirtualFolders(baseUrl, apiKeyCandidate, fetchFn, timeoutMs, secrets);
 }
 
+export async function triggerJellyfinLibraryRefresh(
+  db: Database,
+  candidate?: TestJellyfinCandidate,
+  options: JellyfinAvailabilityOptions = {},
+): Promise<{ ok: true }> {
+  const raw = getRawSettings(db);
+  const urlCandidate =
+    candidate?.jellyfinUrl && candidate.jellyfinUrl.trim().length > 0
+      ? candidate.jellyfinUrl.trim()
+      : raw.jellyfinUrl;
+  const apiKeyCandidate =
+    candidate?.jellyfinApiKey && candidate.jellyfinApiKey.trim().length > 0
+      ? candidate.jellyfinApiKey.trim()
+      : raw.jellyfinApiKey;
+
+  const secrets = [...getKnownSecrets(db)];
+  if (apiKeyCandidate) secrets.push(apiKeyCandidate);
+
+  if (!urlCandidate) {
+    throw new JellyfinServiceError('JELLYFIN_NOT_CONFIGURED', 'Jellyfin URL is not configured', 400);
+  }
+  if (!apiKeyCandidate) {
+    throw new JellyfinServiceError(
+      'JELLYFIN_NOT_CONFIGURED',
+      'Jellyfin API key is not configured',
+      400,
+    );
+  }
+
+  let baseUrl: string;
+  try {
+    baseUrl = normalizeBaseUrl(urlCandidate);
+  } catch (err) {
+    throw new JellyfinServiceError('INVALID_JELLYFIN_URL', sanitizeErrorMessage(err, secrets), 400);
+  }
+
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+
+  try {
+    const res = await fetchWithTimeout(
+      fetchFn,
+      `${baseUrl}/Library/Refresh`,
+      {
+        method: 'POST',
+        headers: buildJellyfinHeaders(apiKeyCandidate),
+      },
+      timeoutMs,
+    );
+
+    if (!res.ok) {
+      throw new JellyfinServiceError(
+        'JELLYFIN_UPSTREAM_ERROR',
+        `Jellyfin returned HTTP ${res.status}`,
+        502,
+      );
+    }
+
+    (options.cache ?? defaultAvailabilityCache).clear();
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof JellyfinServiceError) {
+      throw err;
+    }
+    throw new JellyfinServiceError(
+      'JELLYFIN_UNREACHABLE',
+      sanitizeErrorMessage(err, secrets) || 'Failed to trigger Jellyfin library refresh',
+      502,
+    );
+  }
+}
+
 interface JellyfinItemPayload {
   Id?: string;
   Type?: string;

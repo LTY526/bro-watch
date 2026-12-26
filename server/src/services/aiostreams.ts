@@ -1,9 +1,13 @@
 import { maskManifestHost, redactSecrets, sanitizeErrorMessage } from '../security/redact';
 import type { CatalogMediaType, FetchLike } from './cinemeta';
+import { parseRetryAfterMs } from './url-resolver';
 
 export const DEFAULT_AIOSTREAMS_TIMEOUT_MS = 25_000;
 export const DEFAULT_AIOSTREAMS_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
-export const DEFAULT_BATCH_MATCH_CONCURRENCY = 4;
+export const DEFAULT_BATCH_MATCH_CONCURRENCY = 2;
+export const DEFAULT_AIOSTREAMS_MAX_RATE_LIMIT_RETRIES = 2;
+export const DEFAULT_AIOSTREAMS_RATE_LIMIT_BASE_BACKOFF_MS = 1_500;
+export const DEFAULT_AIOSTREAMS_RATE_LIMIT_MAX_BACKOFF_MS = 15_000;
 
 export const MOVIE_STREMIO_ID_PATTERN = /^tt\d+$/;
 export const SERIES_STREMIO_ID_PATTERN = /^tt\d+:\d+:\d+$/;
@@ -208,6 +212,9 @@ export interface AioStreamsServiceOptions {
   timeoutMs?: number;
   maxResponseBytes?: number;
   batchConcurrency?: number;
+  maxRateLimitRetries?: number;
+  rateLimitBaseBackoffMs?: number;
+  rateLimitMaxBackoffMs?: number;
 }
 
 export interface FetchParsedStreamsOptions extends AioStreamsServiceOptions {
@@ -1643,6 +1650,9 @@ export class AioStreamsService {
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
   private readonly batchConcurrency: number;
+  private readonly maxRateLimitRetries: number;
+  private readonly rateLimitBaseBackoffMs: number;
+  private readonly rateLimitMaxBackoffMs: number;
 
   constructor(options: AioStreamsServiceOptions = {}) {
     this.fetchFn = options.fetchFn ?? fetch;
@@ -1652,49 +1662,89 @@ export class AioStreamsService {
       1,
       Math.min(8, options.batchConcurrency ?? DEFAULT_BATCH_MATCH_CONCURRENCY),
     );
+    this.maxRateLimitRetries = Math.max(
+      0,
+      Math.floor(options.maxRateLimitRetries ?? DEFAULT_AIOSTREAMS_MAX_RATE_LIMIT_RETRIES),
+    );
+    this.rateLimitBaseBackoffMs = Math.max(
+      10,
+      options.rateLimitBaseBackoffMs ?? DEFAULT_AIOSTREAMS_RATE_LIMIT_BASE_BACKOFF_MS,
+    );
+    this.rateLimitMaxBackoffMs = Math.max(
+      this.rateLimitBaseBackoffMs,
+      options.rateLimitMaxBackoffMs ?? DEFAULT_AIOSTREAMS_RATE_LIMIT_MAX_BACKOFF_MS,
+    );
   }
 
   private async fetchAddonJson(
     url: string,
     secrets: string[],
+    options?: {
+      onRateLimit?: (delayMs: number) => void;
+      waitForCooldown?: () => Promise<void>;
+    },
   ): Promise<unknown> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    for (let attempt = 0; attempt <= this.maxRateLimitRetries; attempt++) {
+      if (options?.waitForCooldown) {
+        await options.waitForCooldown();
+      }
 
-    try {
-      const response = await this.fetchFn(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
-      if (!response.ok) {
+      try {
+        const response = await this.fetchFn(url, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+
+        if (response.status === 429 && attempt < this.maxRateLimitRetries) {
+          void response.body?.cancel().catch(() => {});
+          const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'));
+          const expDelay = Math.min(
+            this.rateLimitMaxBackoffMs,
+            this.rateLimitBaseBackoffMs * Math.pow(2, attempt),
+          );
+          const delayMs =
+            retryAfter !== null
+              ? Math.min(this.rateLimitMaxBackoffMs, Math.max(expDelay, retryAfter))
+              : expDelay;
+          options?.onRateLimit?.(delayMs);
+          await Bun.sleep(delayMs);
+          continue;
+        }
+
+        if (!response.ok) {
+          throw new AioStreamsError(
+            502,
+            'UPSTREAM_ERROR',
+            `AIOStreams upstream returned HTTP ${response.status}`,
+          );
+        }
+
+        return await readJsonWithLimits(response, this.maxResponseBytes, secrets);
+      } catch (err) {
+        if (err instanceof AioStreamsError) {
+          throw new AioStreamsError(err.status, err.code, redactSecrets(err.message, secrets));
+        }
+        if (
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          throw new AioStreamsError(502, 'UPSTREAM_TIMEOUT', 'AIOStreams upstream request timed out');
+        }
         throw new AioStreamsError(
           502,
           'UPSTREAM_ERROR',
-          `AIOStreams upstream returned HTTP ${response.status}`,
+          `AIOStreams upstream request failed: ${sanitizeErrorMessage(err, secrets)}`,
         );
+      } finally {
+        clearTimeout(timer);
       }
-
-      return await readJsonWithLimits(response, this.maxResponseBytes, secrets);
-    } catch (err) {
-      if (err instanceof AioStreamsError) {
-        throw new AioStreamsError(err.status, err.code, redactSecrets(err.message, secrets));
-      }
-      if (
-        (err instanceof DOMException && err.name === 'AbortError') ||
-        (err instanceof Error && err.name === 'AbortError')
-      ) {
-        throw new AioStreamsError(502, 'UPSTREAM_TIMEOUT', 'AIOStreams upstream request timed out');
-      }
-      throw new AioStreamsError(
-        502,
-        'UPSTREAM_ERROR',
-        `AIOStreams upstream request failed: ${sanitizeErrorMessage(err, secrets)}`,
-      );
-    } finally {
-      clearTimeout(timer);
     }
+
+    throw new AioStreamsError(502, 'UPSTREAM_ERROR', 'AIOStreams upstream returned HTTP 429');
   }
 
   async testManifest(
@@ -1778,6 +1828,10 @@ export class AioStreamsService {
     type: CatalogMediaType,
     stremioId: string,
     knownSecrets: Iterable<string | null | undefined> = [],
+    rateLimitHooks?: {
+      onRateLimit?: (delayMs: number) => void;
+      waitForCooldown?: () => Promise<void>;
+    },
   ): Promise<ParsedStreamDTO[]> {
     const normalized = normalizeManifestUrl(rawManifestUrl);
     const streamUrl = normalized.buildStreamUrl(type, stremioId);
@@ -1787,7 +1841,7 @@ export class AioStreamsService {
       if (secret) secrets.push(secret);
     }
 
-    const payload = await this.fetchAddonJson(streamUrl, secrets);
+    const payload = await this.fetchAddonJson(streamUrl, secrets, rateLimitHooks);
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       throw new AioStreamsError(502, 'UPSTREAM_ERROR', 'AIOStreams response is not a JSON object');
     }
@@ -1834,6 +1888,22 @@ export class AioStreamsService {
     const anchorBingeGroup = request.anchorBingeGroup ?? request.anchorFingerprint.bingeGroup ?? null;
     const results: BatchMatchEpisodeResult[] = new Array(uniqueEpisodes.length);
     let cursor = 0;
+    let sharedCooldownUntil = 0;
+
+    const rateLimitHooks = {
+      onRateLimit: (delayMs: number) => {
+        const until = Date.now() + delayMs;
+        if (until > sharedCooldownUntil) {
+          sharedCooldownUntil = until;
+        }
+      },
+      waitForCooldown: async () => {
+        const remaining = sharedCooldownUntil - Date.now();
+        if (remaining > 0) {
+          await Bun.sleep(remaining);
+        }
+      },
+    };
 
     const workerCount = Math.min(this.batchConcurrency, uniqueEpisodes.length);
     const workers = Array.from({ length: workerCount }, async () => {
@@ -1850,6 +1920,7 @@ export class AioStreamsService {
             'series',
             stremioId,
             secrets,
+            rateLimitHooks,
           );
           const match = selectBestCandidate(
             parsedStreams,

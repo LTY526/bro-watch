@@ -1805,6 +1805,13 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     });
     const adminCookie = extractCookie(setupRes);
 
+    // Keep concurrency high enough for all active mock tasks created throughout this end-to-end test
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 12 }),
+    });
+
     await app.request('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -2163,5 +2170,355 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(afterRemovedDirect.items[0]!.status).toBe('cancelled');
 
     expect(updatedEvents.length).toBeGreaterThan(0);
+  });
+
+  test('slot-gated dispatch caps active engine tasks to maxConcurrentDownloads and handles pause/resume/cancel of pending queued items', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      const now = Date.now();
+      db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+        'maxConcurrentDownloads',
+        '2',
+        now,
+      );
+
+      const adapter = new MockDownloaderAdapter();
+      const eventBus = new DomainEventBus();
+      const manager = new DownloadManager({
+        db,
+        config: loadConfig({ MEDIA_ROOTS: tvRoot }),
+        adapter,
+        eventBus,
+        minMediaBytes: 512,
+      });
+
+      const batch = await manager.enqueueBatch(
+        [1, 2, 3, 4, 5].map((ep) => ({
+          mediaType: 'series' as const,
+          imdbId: 'tt9000001',
+          title: 'Slot Gated Show',
+          season: 1,
+          episode: ep,
+          sourceUrl: `https://cdn.example.invalid/ep${ep}.mkv`,
+          destinationBaseDir: tvRoot,
+          originalFilename: `ep${ep}.mkv`,
+          expectedBytes: 2048,
+        })),
+      );
+
+      // Only first 2 dispatched immediately; episodes 3-5 wait in memory with aria2Gid=null
+      expect(adapter.addedInputs).toHaveLength(2);
+      expect(batch[0]!.aria2Gid).toBe('gid-1');
+      expect(batch[1]!.aria2Gid).toBe('gid-2');
+      expect(batch[2]!.aria2Gid).toBeNull();
+      expect(batch[3]!.aria2Gid).toBeNull();
+      expect(batch[4]!.aria2Gid).toBeNull();
+
+      // Pause ep3 before dispatch and cancel ep5 before dispatch
+      const pausedEp3 = await manager.pauseDownload(batch[2]!.id);
+      expect(pausedEp3.status).toBe('paused');
+      const cancelledEp5 = await manager.cancelDownload(batch[4]!.id);
+      expect(cancelledEp5.status).toBe('cancelled');
+
+      // Complete ep1 -> ep4 dispatches immediately (skipping paused ep3 and cancelled ep5)
+      mkdirSync(batch[0]!.stagingDir, { recursive: true });
+      writeFileSync(
+        path.join(batch[0]!.stagingDir, path.basename(batch[0]!.destinationPath)),
+        makeMkvBuffer(2048),
+      );
+      adapter.tasks.get('gid-1')!.status = 'complete';
+      await manager.pollOnce();
+
+      expect(manager.getDownload(batch[0]!.id)!.status).toBe('completed');
+      expect(adapter.addedInputs).toHaveLength(3);
+      expect(manager.getDownload(batch[3]!.id)!.aria2Gid).toBe('gid-3');
+      expect(manager.getDownload(batch[2]!.id)!.aria2Gid).toBeNull();
+
+      // Resume paused ep3 -> stays queued while 2 slots are full, then dispatches when concurrency increases to 3
+      const resumedEp3 = await manager.resumeDownload(batch[2]!.id);
+      expect(resumedEp3.status).toBe('queued');
+      expect(resumedEp3.aria2Gid).toBeNull();
+
+      db.query('UPDATE settings SET value_json = ? WHERE key = ?').run('3', 'maxConcurrentDownloads');
+      await manager.syncEngineSettings();
+
+      expect(adapter.addedInputs).toHaveLength(4);
+      expect(manager.getDownload(batch[2]!.id)!.aria2Gid).toBe('gid-4');
+      // Cancelled ep5 was never sent to aria2
+      expect(adapter.addedInputs.some((a) => a.input.url.includes('ep5.mkv'))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('pre-resolves redirects with per-host pacing and automatically backs off + retries HTTP 429 during redirect resolution and inside aria2 with split step-down', async () => {
+    const db = openDatabase(':memory:');
+    try {
+      let currentNow = 1_000_000;
+      const adapter = new MockDownloaderAdapter();
+      const eventBus = new DomainEventBus();
+      const failedEvents: Array<{ downloadId: number; error: string }> = [];
+      eventBus.on('download.failed', (evt) => {
+        failedEvents.push(evt);
+      });
+
+      let resolveCalls = 0;
+      let rateLimitEp2Once = true;
+
+      const redirectFetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        resolveCalls += 1;
+        if (url.includes('/resolve/ep2') && rateLimitEp2Once) {
+          rateLimitEp2Once = false;
+          return new Response('Too Many Requests', {
+            status: 429,
+            headers: { 'Retry-After': '10' },
+          });
+        }
+        if (url.includes('/resolve/')) {
+          const name = path.basename(new URL(url).pathname);
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `https://tb-cdn.example/files/${name}` },
+          });
+        }
+        return new Response(new Uint8Array([0x1a]), { status: 206 });
+      }) as unknown as typeof fetch;
+
+      const manager = new DownloadManager({
+        db,
+        config: loadConfig({ MEDIA_ROOTS: tvRoot }),
+        adapter,
+        eventBus,
+        resolveRedirects: true,
+        redirectFetchFn: redirectFetch,
+        hostDispatchIntervalMs: 1_500,
+        rateLimitBaseBackoffMs: 5_000,
+        maxRateLimitRetries: 3,
+        minMediaBytes: 512,
+        now: () => currentNow,
+      });
+
+      // Enqueue 2 episodes on torrentio.strem.fun + 1 on another host
+      const batch = await manager.enqueueBatch([
+        {
+          mediaType: 'series',
+          imdbId: 'tt9000002',
+          title: 'Rate Limit Show',
+          season: 2,
+          episode: 1,
+          sourceUrl: 'https://torrentio.strem.fun/resolve/ep1.mkv',
+          destinationBaseDir: tvRoot,
+          originalFilename: 'ep1.mkv',
+          expectedBytes: 2048,
+        },
+        {
+          mediaType: 'series',
+          imdbId: 'tt9000002',
+          title: 'Rate Limit Show',
+          season: 2,
+          episode: 2,
+          sourceUrl: 'https://torrentio.strem.fun/resolve/ep2.mkv',
+          destinationBaseDir: tvRoot,
+          originalFilename: 'ep2.mkv',
+          expectedBytes: 2048,
+        },
+        {
+          mediaType: 'series',
+          imdbId: 'tt9000002',
+          title: 'Rate Limit Show',
+          season: 2,
+          episode: 3,
+          sourceUrl: 'https://other-host.example/resolve/ep3.mkv',
+          destinationBaseDir: tvRoot,
+          originalFilename: 'ep3.mkv',
+          expectedBytes: 2048,
+        },
+      ]);
+
+      // Ep1 resolved to CDN & dispatched; Ep2 paced on torrentio.strem.fun; Ep3 dispatched immediately on other-host.example
+      expect(adapter.addedInputs).toHaveLength(2);
+      expect(adapter.addedInputs[0]!.input.url).toBe('https://tb-cdn.example/files/ep1.mkv');
+      expect(adapter.addedInputs[0]!.input.split).toBe(16);
+      expect(adapter.addedInputs[1]!.input.url).toBe('https://tb-cdn.example/files/ep3.mkv');
+      expect(batch[1]!.aria2Gid).toBeNull();
+
+      // Advance 1.5s -> Ep2 attempts resolve and hits HTTP 429 (Retry-After: 10s) -> stays queued, NOT failed!
+      currentNow += 1_500;
+      await manager.pollOnce();
+      expect(manager.getDownload(batch[1]!.id)!.status).toBe('queued');
+      expect(manager.getDownload(batch[1]!.id)!.aria2Gid).toBeNull();
+      expect(failedEvents).toHaveLength(0);
+
+      // Advance only 5s (< 10s Retry-After) -> still waiting on cooldown
+      const callsBefore = resolveCalls;
+      currentNow += 5_000;
+      await manager.pollOnce();
+      expect(resolveCalls).toBe(callsBefore);
+
+      // Advance past 10s Retry-After -> Ep2 resolves cleanly to CDN & dispatches!
+      currentNow += 5_000;
+      await manager.pollOnce();
+      const ep2Dispatched = manager.getDownload(batch[1]!.id)!;
+      expect(ep2Dispatched.aria2Gid).toBe('gid-3');
+      expect(adapter.addedInputs[2]!.input.url).toBe('https://tb-cdn.example/files/ep2.mkv');
+
+      // Now simulate aria2 hitting HTTP 429 on Ep1 -> backs off, halves split (16 -> 8), does NOT fail!
+      adapter.tasks.get('gid-1')!.status = 'error';
+      adapter.tasks.get('gid-1')!.errorCode = '22';
+      adapter.tasks.get('gid-1')!.errorMessage = 'The response status is not successful. status=429';
+
+      await manager.pollOnce();
+      expect(manager.getDownload(batch[0]!.id)!.status).toBe('queued');
+      expect(manager.getDownload(batch[0]!.id)!.aria2Gid).toBeNull();
+      expect(failedEvents).toHaveLength(0);
+
+      // Advance past 5s backoff -> Ep1 re-dispatches with split halved from 16 to 8!
+      currentNow += 5_000;
+      await manager.pollOnce();
+      const ep1Retried = manager.getDownload(batch[0]!.id)!;
+      expect(ep1Retried.aria2Gid).toBe('gid-4');
+      expect(adapter.addedInputs[3]!.input.split).toBe(8);
+      expect(adapter.addedInputs[3]!.input.maxConnectionPerServer).toBe(8);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('live aria2c smoke test: pre-resolves 302 redirect so /resolve endpoint is hit exactly once even with split=16', async () => {
+    const aria2Bin = Bun.which('aria2c');
+    expect(aria2Bin).toBeTruthy();
+
+    // 4 MiB MKV triggers multiple 1 MiB split chunks in aria2c
+    const validMkvBytes = makeMkvBuffer(4 * 1024 * 1024);
+    let resolveHitCount = 0;
+    let cdnHitCount = 0;
+
+    const httpServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/resolve/torbox/rezero-s02e25.mkv') {
+          resolveHitCount += 1;
+          if (resolveHitCount > 1) {
+            return new Response('Too Many Requests', { status: 429 });
+          }
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: `${url.origin}/cdn/rezero-s02e25.mkv`,
+            },
+          });
+        }
+        if (url.pathname === '/cdn/rezero-s02e25.mkv') {
+          cdnHitCount += 1;
+          const range = req.headers.get('range');
+          if (range) {
+            const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+            if (m) {
+              const start = Number(m[1]);
+              const end = m[2] ? Number(m[2]) : validMkvBytes.length - 1;
+              return new Response(new Uint8Array(validMkvBytes.subarray(start, end + 1)), {
+                status: 206,
+                headers: {
+                  'Content-Range': `bytes ${start}-${end}/${validMkvBytes.length}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Type': 'video/x-matroska',
+                },
+              });
+            }
+          }
+          return new Response(new Uint8Array(validMkvBytes), {
+            status: 200,
+            headers: {
+              'Accept-Ranges': 'bytes',
+              'Content-Type': 'video/x-matroska',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    const portProbe = Bun.serve({ port: 0, fetch: () => new Response('ok') });
+    const rpcPort = portProbe.port!;
+    portProbe.stop(true);
+
+    const rpcSecret = 'test-aria2-redirect-secret';
+    const aria2Proc = Bun.spawn(
+      [
+        aria2Bin!,
+        '--enable-rpc=true',
+        '--rpc-listen-all=false',
+        `--rpc-listen-port=${rpcPort}`,
+        `--rpc-secret=${rpcSecret}`,
+        '--allow-overwrite=true',
+        '--auto-file-renaming=false',
+        '--file-allocation=none',
+        '--min-split-size=1M',
+        '--quiet=true',
+      ],
+      { stdout: 'ignore', stderr: 'ignore' },
+    );
+
+    const db = openDatabase(':memory:');
+    try {
+      const adapter = new Aria2Adapter({
+        rpcUrl: `http://127.0.0.1:${rpcPort}/jsonrpc`,
+        rpcSecret,
+      });
+
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        if ((await adapter.ping()).ok) {
+          ready = true;
+          break;
+        }
+        await Bun.sleep(100);
+      }
+      expect(ready).toBe(true);
+
+      const manager = new DownloadManager({
+        db,
+        config: loadConfig({ MEDIA_ROOTS: tvRoot }),
+        adapter,
+        eventBus: new DomainEventBus(),
+        minMediaBytes: 4096,
+      });
+
+      const dl = await manager.enqueueDownload({
+        mediaType: 'series',
+        imdbId: 'tt5607616',
+        title: 'Re:ZERO',
+        year: '2016',
+        season: 2,
+        episode: 25,
+        sourceUrl: `http://127.0.0.1:${httpServer.port}/resolve/torbox/rezero-s02e25.mkv`,
+        destinationBaseDir: tvRoot,
+        originalFilename: 'rezero-s02e25.mkv',
+        useJellyfinNaming: true,
+        expectedBytes: validMkvBytes.length,
+      });
+
+      for (let i = 0; i < 80; i++) {
+        await manager.pollOnce();
+        const cur = manager.getDownload(dl.id)!;
+        if (cur.status === 'completed' || cur.status === 'failed') {
+          break;
+        }
+        await Bun.sleep(100);
+      }
+
+      const finalDl = manager.getDownload(dl.id)!;
+      expect(finalDl.status).toBe('completed');
+      expect(resolveHitCount).toBe(1);
+      expect(cdnHitCount).toBeGreaterThanOrEqual(2);
+      expect(readFileSync(finalDl.destinationPath).equals(validMkvBytes)).toBe(true);
+    } finally {
+      aria2Proc.kill();
+      await aria2Proc.exited;
+      httpServer.stop(true);
+      db.close();
+    }
   });
 });

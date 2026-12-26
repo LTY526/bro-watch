@@ -36,9 +36,16 @@ import {
 } from '../routes/pagination';
 import { redactSecrets, sanitizeErrorMessage } from '../security/redact';
 import {
+  Aria2Adapter,
   validateProxyHeaders,
   type DownloaderAdapter,
 } from './aria2';
+import {
+  DownloadRateLimitError,
+  extractHostname,
+  isAria2RateLimitError,
+  resolveDownloadUrl,
+} from './url-resolver';
 import {
   FilesystemError,
   buildDestinationPath,
@@ -185,9 +192,34 @@ export interface DownloadManagerOptions {
   jellyfinDebounceMs?: number;
   denylistedSystemRoots?: readonly string[];
   resolveFreshStreamUrl?: FreshStreamUrlResolver;
+  resolveRedirects?: boolean;
+  redirectFetchFn?: typeof fetch;
+  hostDispatchIntervalMs?: number;
+  maxRateLimitRetries?: number;
+  rateLimitBaseBackoffMs?: number;
+  rateLimitMaxBackoffMs?: number;
   fsOps?: MoveFsOps;
   now?: () => number;
 }
+
+interface PendingDispatchEntry {
+  url: string;
+  headers?: Record<string, string>;
+  notBeforeMs: number;
+  retryCount: number;
+  splitOverride?: number;
+}
+
+interface DispatchedSourceMeta {
+  url: string;
+  headers?: Record<string, string>;
+  resolvedUrl: string;
+  splitUsed: number;
+  retryCount: number;
+}
+
+const RATE_LIMIT_FAILED_MESSAGE =
+  'Rate limited by upstream server (HTTP 429) — try lowering concurrent downloads or connections per file in Settings, then retry.';
 
 export type LinkedRequestRollup = RequestRollup;
 
@@ -295,13 +327,24 @@ export class DownloadManager {
   private readonly jellyfinDebounceMs: number;
   private readonly denylistedSystemRoots?: readonly string[];
   private readonly resolveFreshStreamUrl?: FreshStreamUrlResolver;
+  private readonly resolveRedirects: boolean;
+  private readonly redirectFetchFn?: typeof fetch;
+  private readonly hostDispatchIntervalMs: number;
+  private readonly maxRateLimitRetries: number;
+  private readonly rateLimitBaseBackoffMs: number;
+  private readonly rateLimitMaxBackoffMs: number;
   private readonly fsOps?: MoveFsOps;
   private readonly now: () => number;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
+  private drainingPending = false;
   private engineSettingsSynced = false;
   private readonly finalizingIds = new Set<number>();
+  private readonly dispatchingIds = new Set<number>();
+  private readonly pendingDispatch = new Map<number, PendingDispatchEntry>();
+  private readonly dispatchedMeta = new Map<number, DispatchedSourceMeta>();
+  private readonly hostNextAllowedAt = new Map<string, number>();
   private readonly lastSseBroadcastAt = new Map<number, number>();
   private readonly lastDbPersistAt = new Map<number, number>();
 
@@ -317,6 +360,22 @@ export class DownloadManager {
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
     this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.resolveFreshStreamUrl = options.resolveFreshStreamUrl;
+    this.resolveRedirects =
+      options.resolveRedirects ??
+      (options.redirectFetchFn !== undefined || options.adapter instanceof Aria2Adapter);
+    this.redirectFetchFn = options.redirectFetchFn;
+    this.hostDispatchIntervalMs =
+      options.hostDispatchIntervalMs !== undefined
+        ? Math.max(0, options.hostDispatchIntervalMs)
+        : this.resolveRedirects
+          ? 1_500
+          : 0;
+    this.maxRateLimitRetries = Math.max(0, Math.floor(options.maxRateLimitRetries ?? 5));
+    this.rateLimitBaseBackoffMs = Math.max(50, options.rateLimitBaseBackoffMs ?? 5_000);
+    this.rateLimitMaxBackoffMs = Math.max(
+      this.rateLimitBaseBackoffMs,
+      options.rateLimitMaxBackoffMs ?? 120_000,
+    );
     this.fsOps = options.fsOps;
     this.now = options.now ?? (() => Date.now());
   }
@@ -407,6 +466,7 @@ export class DownloadManager {
       }
 
       this.engineSettingsSynced = true;
+      await this.drainPendingDispatches();
     } catch (err) {
       this.engineSettingsSynced = false;
       const safeError = sanitizeErrorMessage(err, this.collectSecrets());
@@ -959,6 +1019,267 @@ export class DownloadManager {
     };
   }
 
+  private computeRateLimitBackoffMs(attempt: number, retryAfterMs: number | null): number {
+    const expDelay = Math.min(
+      this.rateLimitMaxBackoffMs,
+      this.rateLimitBaseBackoffMs * Math.pow(2, Math.max(0, attempt - 1)),
+    );
+    if (retryAfterMs !== null && retryAfterMs > expDelay) {
+      return Math.min(this.rateLimitMaxBackoffMs, retryAfterMs);
+    }
+    return expDelay;
+  }
+
+  private recordHostCooldown(host: string | null | undefined, delayMs: number): void {
+    if (!host || delayMs <= 0) return;
+    const key = host.toLowerCase();
+    const until = this.now() + delayMs;
+    const existing = this.hostNextAllowedAt.get(key) ?? 0;
+    if (until > existing) {
+      this.hostNextAllowedAt.set(key, until);
+    }
+  }
+
+  private reserveHostDispatchSlot(host: string | null, nowMs: number): void {
+    if (!host || this.hostDispatchIntervalMs <= 0) return;
+    const until = nowMs + this.hostDispatchIntervalMs;
+    const existing = this.hostNextAllowedAt.get(host) ?? 0;
+    if (until > existing) {
+      this.hostNextAllowedAt.set(host, until);
+    }
+  }
+
+  private isHostReady(host: string | null, nowMs: number): boolean {
+    if (!host) return true;
+    return (this.hostNextAllowedAt.get(host) ?? 0) <= nowMs;
+  }
+
+  private countActiveDispatchedSlots(): number {
+    const rows = this.db
+      .query<{ id: number }, []>(
+        "SELECT id FROM downloads WHERE status IN ('queued', 'downloading') AND aria2_gid IS NOT NULL",
+      )
+      .all();
+    const occupied = new Set<number>(rows.map((r) => r.id));
+    for (const id of this.dispatchingIds) {
+      occupied.add(id);
+    }
+    return occupied.size;
+  }
+
+  private async dispatchPendingEntry(
+    downloadId: number,
+    options: { propagateFatalError: boolean },
+  ): Promise<DownloadDTO | null> {
+    if (this.dispatchingIds.has(downloadId)) {
+      return this.getDownload(downloadId);
+    }
+    const entry = this.pendingDispatch.get(downloadId);
+    if (!entry) {
+      return this.getDownload(downloadId);
+    }
+
+    const row = this.db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(downloadId);
+    if (!row || row.status !== 'queued' || row.aria2_gid !== null) {
+      if (!row || row.status !== 'paused') {
+        this.pendingDispatch.delete(downloadId);
+      }
+      return row ? toDownloadDTO(row) : null;
+    }
+
+    this.dispatchingIds.add(downloadId);
+    const sourceHost = extractHostname(entry.url);
+
+    try {
+      mkdirSync(row.staging_dir, { recursive: true });
+      if (!this.engineSettingsSynced) {
+        await this.syncEngineSettings();
+      }
+      const rawSettings = getRawSettings(this.db);
+      const startNow = this.now();
+      this.reserveHostDispatchSlot(sourceHost, startNow);
+
+      let targetUrl = entry.url;
+      let targetHeaders = entry.headers;
+
+      if (this.resolveRedirects) {
+        try {
+          const resolved = await resolveDownloadUrl(entry.url, {
+            headers: entry.headers,
+            fetchFn: this.redirectFetchFn,
+            now: this.now,
+            secrets: this.collectSecrets([
+              entry.url,
+              ...Object.values(entry.headers ?? {}),
+            ]),
+          });
+          targetUrl = resolved.url;
+          targetHeaders = resolved.headers;
+        } catch (err) {
+          if (err instanceof DownloadRateLimitError) {
+            if (entry.retryCount < this.maxRateLimitRetries) {
+              const nextRetryCount = entry.retryCount + 1;
+              const backoffMs = this.computeRateLimitBackoffMs(
+                nextRetryCount,
+                err.retryAfterMs,
+              );
+              this.recordHostCooldown(err.host, backoffMs);
+              if (sourceHost && sourceHost !== err.host) {
+                this.recordHostCooldown(sourceHost, backoffMs);
+              }
+              this.pendingDispatch.set(downloadId, {
+                ...entry,
+                retryCount: nextRetryCount,
+                notBeforeMs: this.now() + backoffMs,
+              });
+              console.warn(
+                `[downloader] Download #${downloadId} rate-limited (HTTP 429) on ${err.host}; backing off ${Math.ceil(backoffMs / 1000)}s (attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
+              );
+              const current = this.db
+                .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+                .get(downloadId);
+              return current ? toDownloadDTO(current) : null;
+            }
+
+            this.pendingDispatch.delete(downloadId);
+            this.cleanupStagingDir(row.staging_dir);
+            this.markDownloadFailed(row, RATE_LIMIT_FAILED_MESSAGE);
+            if (options.propagateFatalError) {
+              throw new DownloadError('DOWNLOAD_DISPATCH_FAILED', RATE_LIMIT_FAILED_MESSAGE, 502);
+            }
+            return this.getDownload(downloadId);
+          }
+          throw err;
+        }
+      }
+
+      // Re-check row state after async redirect resolution (may have been cancelled or paused)
+      const latestBeforeAdd = this.db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(downloadId);
+      if (!latestBeforeAdd || latestBeforeAdd.status !== 'queued') {
+        if (!latestBeforeAdd || latestBeforeAdd.status !== 'paused') {
+          this.pendingDispatch.delete(downloadId);
+          this.cleanupStagingDir(row.staging_dir);
+        }
+        return latestBeforeAdd ? toDownloadDTO(latestBeforeAdd) : null;
+      }
+
+      const effectiveSplit =
+        entry.splitOverride !== undefined
+          ? Math.max(1, Math.min(rawSettings.downloadSplit, entry.splitOverride))
+          : rawSettings.downloadSplit;
+
+      const gid = await this.adapter.addUri({
+        url: targetUrl,
+        dir: row.staging_dir,
+        out: path.basename(row.destination_path),
+        headers: targetHeaders,
+        split: effectiveSplit,
+        maxConnectionPerServer: effectiveSplit,
+        maxDownloadLimit:
+          rawSettings.downloadPerFileSpeedLimit !== '0'
+            ? rawSettings.downloadPerFileSpeedLimit
+            : undefined,
+      });
+
+      const now = this.now();
+      const txOutcome = withImmediateTx(this.db, () => {
+        const updateRes = this.db
+          .query(
+            "UPDATE downloads SET aria2_gid = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+          )
+          .run(gid, now, downloadId);
+        const current = this.db
+          .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+          .get(downloadId);
+        return { attached: updateRes.changes > 0, current };
+      });
+
+      if (!txOutcome.attached) {
+        // Download was cancelled or paused while addUri was in-flight
+        void this.adapter.forceRemove(gid).catch(() => {});
+        if (!txOutcome.current || txOutcome.current.status !== 'paused') {
+          this.pendingDispatch.delete(downloadId);
+          this.cleanupStagingDir(row.staging_dir);
+        }
+        return txOutcome.current ? toDownloadDTO(txOutcome.current) : null;
+      }
+
+      this.pendingDispatch.delete(downloadId);
+      this.dispatchedMeta.set(downloadId, {
+        url: entry.url,
+        headers: entry.headers,
+        resolvedUrl: targetUrl,
+        splitUsed: effectiveSplit,
+        retryCount: entry.retryCount,
+      });
+
+      return toDownloadDTO(txOutcome.current!);
+    } catch (err) {
+      if (err instanceof DownloadError) {
+        throw err;
+      }
+      this.pendingDispatch.delete(downloadId);
+      this.dispatchedMeta.delete(downloadId);
+      this.cleanupStagingDir(row.staging_dir);
+      const safeError = sanitizeErrorMessage(
+        err,
+        this.collectSecrets([entry.url, ...Object.values(entry.headers ?? {})]),
+      );
+      this.markDownloadFailed(row, safeError);
+      if (options.propagateFatalError) {
+        throw new DownloadError('DOWNLOAD_DISPATCH_FAILED', safeError, 502);
+      }
+      return this.getDownload(downloadId);
+    } finally {
+      this.dispatchingIds.delete(downloadId);
+    }
+  }
+
+  /**
+   * Dispatches queued downloads held in memory up to `maxConcurrentDownloads`,
+   * enforcing per-host pacing and 429 cooldown windows.
+   */
+  async drainPendingDispatches(): Promise<void> {
+    if (this.drainingPending || this.pendingDispatch.size === 0) return;
+    this.drainingPending = true;
+
+    try {
+      const rawSettings = getRawSettings(this.db);
+      const maxConcurrent = rawSettings.maxConcurrentDownloads;
+      let activeSlots = this.countActiveDispatchedSlots();
+      if (activeSlots >= maxConcurrent) return;
+
+      const queuedRows = this.db
+        .query<{ id: number }, []>(
+          "SELECT id FROM downloads WHERE status = 'queued' AND aria2_gid IS NULL ORDER BY created_at ASC, id ASC",
+        )
+        .all();
+
+      for (const { id } of queuedRows) {
+        if (activeSlots >= maxConcurrent) break;
+        if (this.dispatchingIds.has(id)) continue;
+
+        const entry = this.pendingDispatch.get(id);
+        if (!entry) continue;
+
+        const now = this.now();
+        if (entry.notBeforeMs > now) continue;
+
+        const sourceHost = extractHostname(entry.url);
+        if (!this.isHostReady(sourceHost, now)) continue;
+
+        await this.dispatchPendingEntry(id, { propagateFatalError: false });
+        activeSlots = this.countActiveDispatchedSlots();
+      }
+    } finally {
+      this.drainingPending = false;
+    }
+  }
+
   async dispatchPreparedDownload(
     downloadId: number,
     payload: { url: string; headers?: Record<string, string> },
@@ -970,53 +1291,42 @@ export class DownloadManager {
       throw new DownloadError('NOT_FOUND', 'Download not found', 404);
     }
 
-    mkdirSync(row.staging_dir, { recursive: true });
-    if (!this.engineSettingsSynced) {
-      await this.syncEngineSettings();
-    }
+    this.dispatchedMeta.delete(downloadId);
+    this.pendingDispatch.set(downloadId, {
+      url: payload.url,
+      headers: payload.headers,
+      notBeforeMs: 0,
+      retryCount: 0,
+    });
+
+    this.eventBus.emit('download.queued', {
+      downloadId: row.id,
+      requestId: row.request_id,
+      requestItemId: row.request_item_id,
+      title: row.title,
+    });
+
     const rawSettings = getRawSettings(this.db);
+    const now = this.now();
+    const sourceHost = extractHostname(payload.url);
+    const activeSlots = this.countActiveDispatchedSlots();
 
-    try {
-      const gid = await this.adapter.addUri({
-        url: payload.url,
-        dir: row.staging_dir,
-        out: path.basename(row.destination_path),
-        headers: payload.headers,
-        split: rawSettings.downloadSplit,
-        maxConnectionPerServer: rawSettings.downloadSplit,
-        maxDownloadLimit:
-          rawSettings.downloadPerFileSpeedLimit !== '0'
-            ? rawSettings.downloadPerFileSpeedLimit
-            : undefined,
+    if (
+      activeSlots < rawSettings.maxConcurrentDownloads &&
+      this.isHostReady(sourceHost, now)
+    ) {
+      const dispatched = await this.dispatchPendingEntry(downloadId, {
+        propagateFatalError: true,
       });
-
-      const now = this.now();
-      const updated = withImmediateTx(this.db, () => {
-        this.db
-          .query('UPDATE downloads SET aria2_gid = ?, updated_at = ? WHERE id = ?')
-          .run(gid, now, downloadId);
-        return this.db
-          .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
-          .get(downloadId)!;
-      });
-
-      this.eventBus.emit('download.queued', {
-        downloadId: updated.id,
-        requestId: updated.request_id,
-        requestItemId: updated.request_item_id,
-        title: updated.title,
-      });
-
-      return toDownloadDTO(updated);
-    } catch (err) {
-      this.cleanupStagingDir(row.staging_dir);
-      const safeError = sanitizeErrorMessage(
-        err,
-        this.collectSecrets([payload.url, ...Object.values(payload.headers ?? {})]),
-      );
-      this.markDownloadFailed(row, safeError);
-      throw new DownloadError('DOWNLOAD_DISPATCH_FAILED', safeError, 502);
+      if (dispatched) {
+        return dispatched;
+      }
     }
+
+    const latest = this.db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(downloadId);
+    return toDownloadDTO(latest ?? row);
   }
 
   async enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadDTO> {
@@ -1266,6 +1576,19 @@ export class DownloadManager {
     }
 
     if (!row.aria2_gid) {
+      if (this.pendingDispatch.has(downloadId)) {
+        const now = this.now();
+        withImmediateTx(this.db, () => {
+          this.db
+            .query("UPDATE downloads SET status = 'queued', updated_at = ? WHERE id = ?")
+            .run(now, downloadId);
+        });
+        await this.drainPendingDispatches();
+        const latest = this.db
+          .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+          .get(downloadId)!;
+        return toDownloadDTO(latest);
+      }
       throw new DownloadError(
         'NO_ACTIVE_GID',
         'Download has no active engine handle; use retry with a fresh URL',
@@ -1306,6 +1629,10 @@ export class DownloadManager {
       );
     }
 
+    this.pendingDispatch.delete(downloadId);
+    this.dispatchedMeta.delete(downloadId);
+
+    const hadEngineGid = Boolean(row.aria2_gid);
     if (row.aria2_gid) {
       try {
         await this.adapter.forceRemove(row.aria2_gid);
@@ -1421,6 +1748,10 @@ export class DownloadManager {
     });
 
     this.emitRequestRollups(outcome.requestRollups);
+
+    if (hadEngineGid) {
+      await this.drainPendingDispatches();
+    }
 
     return toDownloadDTO(outcome.updated);
   }
@@ -1664,16 +1995,67 @@ export class DownloadManager {
       }
 
       if (taskStatus.status === 'error') {
+        const rateLimited = isAria2RateLimitError(taskStatus);
+        const meta = this.dispatchedMeta.get(row.id);
+
+        if (rateLimited && meta && meta.retryCount < this.maxRateLimitRetries) {
+          if (row.aria2_gid) {
+            void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
+          }
+          this.cleanupStagingDir(row.staging_dir);
+          this.dispatchedMeta.delete(row.id);
+
+          const nextRetryCount = meta.retryCount + 1;
+          const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, null);
+          const nextSplit = Math.max(1, Math.floor(meta.splitUsed / 2));
+          const sourceHost = extractHostname(meta.url);
+          const resolvedHost = extractHostname(meta.resolvedUrl);
+          this.recordHostCooldown(sourceHost, backoffMs);
+          if (resolvedHost && resolvedHost !== sourceHost) {
+            this.recordHostCooldown(resolvedHost, backoffMs);
+          }
+
+          withImmediateTx(this.db, () => {
+            this.db
+              .query(
+                `UPDATE downloads
+                 SET status = 'queued', aria2_gid = NULL, downloaded_bytes = 0,
+                     speed_bytes = 0, eta_seconds = NULL, error_message = NULL, updated_at = ?
+                 WHERE id = ? AND status IN ('queued', 'downloading')`,
+              )
+              .run(now, row.id);
+          });
+
+          this.pendingDispatch.set(row.id, {
+            url: meta.url,
+            headers: meta.headers,
+            notBeforeMs: now + backoffMs,
+            retryCount: nextRetryCount,
+            splitOverride: nextSplit,
+          });
+
+          console.warn(
+            `[downloader] Download #${row.id} hit HTTP 429 in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
+          );
+          continue;
+        }
+
+        this.dispatchedMeta.delete(row.id);
+        this.pendingDispatch.delete(row.id);
         this.cleanupStagingDir(row.staging_dir);
-        const errMsg = sanitizeErrorMessage(
-          taskStatus.errorMessage || `Download engine error code ${taskStatus.errorCode ?? 'unknown'}`,
-          this.collectSecrets(),
-        );
+        const errMsg = rateLimited
+          ? RATE_LIMIT_FAILED_MESSAGE
+          : sanitizeErrorMessage(
+              taskStatus.errorMessage || `Download engine error code ${taskStatus.errorCode ?? 'unknown'}`,
+              this.collectSecrets(),
+            );
         this.markDownloadFailed(row, errMsg);
         continue;
       }
 
       if (taskStatus.status === 'removed') {
+        this.dispatchedMeta.delete(row.id);
+        this.pendingDispatch.delete(row.id);
         this.cleanupStagingDir(row.staging_dir);
         cleanupStagedSubtitles(
           this.getMediaRootsForRow(row.destination_root),
@@ -1782,6 +2164,8 @@ export class DownloadManager {
         });
       }
     }
+
+    await this.drainPendingDispatches();
   }
 
   /**
@@ -2051,6 +2435,8 @@ export class DownloadManager {
         return { requestRollups, resolvedEvents };
       });
 
+      this.dispatchedMeta.delete(row.id);
+      this.pendingDispatch.delete(row.id);
       this.lastSseBroadcastAt.delete(row.id);
       this.lastDbPersistAt.delete(row.id);
 
@@ -2167,6 +2553,8 @@ export class DownloadManager {
       return { requestRollups, resolvedEvents };
     });
 
+    this.dispatchedMeta.delete(row.id);
+    this.pendingDispatch.delete(row.id);
     this.lastSseBroadcastAt.delete(row.id);
     this.lastDbPersistAt.delete(row.id);
 

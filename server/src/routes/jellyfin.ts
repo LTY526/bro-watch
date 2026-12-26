@@ -11,6 +11,7 @@ import {
   checkJellyfinAvailability,
   listJellyfinLibraries,
   testJellyfinConnection,
+  triggerJellyfinLibraryRefresh,
   type JellyfinAvailabilityCache,
 } from '../services/jellyfin';
 
@@ -69,7 +70,7 @@ export function createJellyfinTestRouter(
 export function createJellyfinAdminRouter(
   deps: JellyfinRoutesDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, fetchFn, timeoutMs } = deps;
+  const { db, fetchFn, timeoutMs, availabilityCache } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -117,6 +118,42 @@ export function createJellyfinAdminRouter(
         return c.json({ error: err.message, code: err.code }, err.status);
       }
       return c.json({ error: 'Failed to load Jellyfin libraries' }, 502);
+    }
+  });
+
+  router.post('/refresh', async (c) => {
+    let body: unknown = {};
+    const contentLength = c.req.header('content-length');
+    const contentType = c.req.header('content-type') ?? '';
+
+    if (contentType.includes('application/json') || (contentLength && Number(contentLength) > 0)) {
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'Invalid JSON body' }, 400);
+      }
+    }
+
+    const parsed = testJellyfinSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid Jellyfin refresh payload' },
+        400,
+      );
+    }
+
+    try {
+      const result = await triggerJellyfinLibraryRefresh(db, parsed.data, {
+        fetchFn,
+        timeoutMs,
+        cache: availabilityCache,
+      });
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof JellyfinServiceError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      return c.json({ error: 'Failed to trigger Jellyfin library refresh' }, 502);
     }
   });
 

@@ -1025,4 +1025,72 @@ describe('Per-Season Corroborated Batch Matcher & Retry Helper', () => {
     expect(movieRetry.confidence).toBe('medium');
     expect(movieRetry.matchedStream?.cacheStatus).toBe('uncached');
   });
+
+  test('matchSeasonBatch backs off and retries cleanly when upstream returns HTTP 429', async () => {
+    const attemptsByEp = new Map<string, number>();
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = /tt1234567:2:(\d+)\.json/.exec(url);
+      const ep = match?.[1] ?? '0';
+      const count = (attemptsByEp.get(ep) ?? 0) + 1;
+      attemptsByEp.set(ep, count);
+
+      if (ep === '1' && count === 1) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'Retry-After': '0' },
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          streams: [
+            {
+              name: '[TB+] Torrentio 1080p',
+              title: `Show.S02E0${ep}.1080p.WEB-DL.x265-GROUP.mkv\n💾 1.2 GB`,
+              url: `https://torrentio.strem.fun/resolve/torbox/key/hash/ep${ep}.mkv`,
+              behaviorHints: {
+                filename: `Show.S02E0${ep}.1080p.WEB-DL.x265-GROUP.mkv`,
+                videoSize: 1_200_000_000,
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const service = new AioStreamsService({
+      fetchFn: mockFetch,
+      batchConcurrency: 2,
+      maxRateLimitRetries: 2,
+      rateLimitBaseBackoffMs: 20,
+      rateLimitMaxBackoffMs: 100,
+    });
+
+    const results = await service.matchSeasonBatch(
+      'https://aiostreams.example/manifest.json',
+      {
+        imdbId: 'tt1234567',
+        season: 2,
+        anchorEpisode: 1,
+        targetEpisodes: [1, 2],
+        anchorFingerprint: {
+          releaseGroup: 'GROUP',
+          resolution: '1080p',
+          codec: 'HEVC',
+          hdr: [],
+          audio: [],
+          sizeBytes: 1_200_000_000,
+          bingeGroup: null,
+          filename: 'Show.S02E01.1080p.WEB-DL.x265-GROUP.mkv',
+        },
+      },
+    );
+
+    expect(results).toHaveLength(2);
+    expect(results[0]!.matchedStream?.url).toContain('ep1.mkv');
+    expect(results[1]!.matchedStream?.url).toContain('ep2.mkv');
+    expect(attemptsByEp.get('1')).toBe(2);
+  });
 });

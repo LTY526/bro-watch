@@ -87,14 +87,22 @@ interface InspectableSettings {
   onDownloadSplitInput: (value: number) => void;
   saveStorageSettings: () => Promise<void>;
   saveDownloaderSettings: () => Promise<void>;
+  jellyfinUrl: { (): string; set: (v: string) => void };
+  jellyfinApiKeyInput: { (): string; set: (v: string) => void };
+  refreshingJellyfin: () => boolean;
+  refreshJellyfinLibrary: () => Promise<void>;
 }
 
 function createSettingsHarness(options: {
   initialSettings?: PublicSettings;
   rootsResponses: MediaRootsResponse[];
+  postHandler?: (path: string, body: unknown) => Promise<unknown>;
 }) {
   const getCalls: string[] = [];
   const putPayloads: unknown[] = [];
+  const postCalls: Array<{ path: string; body: unknown }> = [];
+  const toastSuccesses: string[] = [];
+  const toastErrors: string[] = [];
   let rootsIndex = 0;
   let currentSettings = options.initialSettings ?? makePublicSettings();
 
@@ -130,11 +138,24 @@ function createSettingsHarness(options: {
       }
       throw new Error(`Unexpected PUT ${path}`);
     },
+    async post<T>(path: string, body?: unknown): Promise<T> {
+      postCalls.push({ path, body });
+      if (options.postHandler) {
+        return (await options.postHandler(path, body)) as T;
+      }
+      return { ok: true } as T;
+    },
   };
 
   const mockToast: Partial<ToastService> = {
-    success: () => 1,
-    error: () => 1,
+    success: (msg: string) => {
+      toastSuccesses.push(msg);
+      return 1;
+    },
+    error: (msg: string) => {
+      toastErrors.push(msg);
+      return 1;
+    },
     warning: () => 1,
     info: () => 1,
   };
@@ -156,7 +177,7 @@ function createSettingsHarness(options: {
   const instance = runInInjectionContext(injector, () => new SettingsComponent());
   const component = instance as unknown as InspectableSettings;
 
-  return { component, getCalls, putPayloads };
+  return { component, getCalls, putPayloads, postCalls, toastSuccesses, toastErrors };
 }
 
 describe('SettingsComponent Library Root picker and Downloader concurrency (T03)', () => {
@@ -278,5 +299,37 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
         jellyfinPath: '',
       },
     ]);
+  });
+
+  it('triggers on-demand Jellyfin library refresh via POST /api/jellyfin/refresh and shows success/error toasts', async () => {
+    let shouldFail = false;
+    const { component, postCalls, toastSuccesses, toastErrors } = createSettingsHarness({
+      initialSettings: makePublicSettings({
+        jellyfinEnabled: true,
+        jellyfinUrl: 'http://jellyfin.local:8096',
+        hasJellyfinApiKey: true,
+      }),
+      rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
+      postHandler: async (path) => {
+        if (path === '/api/jellyfin/refresh' && shouldFail) {
+          throw new Error('Refresh failed');
+        }
+        return { ok: true };
+      },
+    });
+
+    await component.loadAll();
+    await component.refreshJellyfinLibrary();
+
+    expect(component.refreshingJellyfin()).toBe(false);
+    expect(postCalls).toEqual([
+      { path: '/api/jellyfin/refresh', body: { jellyfinUrl: 'http://jellyfin.local:8096' } },
+    ]);
+    expect(toastSuccesses).toContain('Jellyfin library refresh triggered');
+
+    shouldFail = true;
+    await component.refreshJellyfinLibrary();
+    expect(component.refreshingJellyfin()).toBe(false);
+    expect(toastErrors).toContain('Failed to trigger Jellyfin library refresh');
   });
 });

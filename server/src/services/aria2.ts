@@ -236,6 +236,8 @@ export class Aria2Adapter implements DownloaderAdapter {
       'auto-file-renaming': 'false',
       continue: 'false',
       'file-allocation': 'none',
+      'max-tries': '5',
+      'retry-wait': '5',
     };
 
     if (input.out) {

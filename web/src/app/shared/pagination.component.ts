@@ -28,6 +28,10 @@ export {
     }),
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    '[class.block]': 'total() > 0',
+    '[class.hidden]': 'total() <= 0',
+  },
   template: `
     @if (total() > 0) {
       <div
