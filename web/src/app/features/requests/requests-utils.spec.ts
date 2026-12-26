@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'bun:test';
 import type { RequestDTO, RequestItemDTO } from '../../core/models';
 import {
+  DEFAULT_REQUEST_SORT_BY,
+  DEFAULT_REQUEST_SORT_DIR,
   buildEpisodeTimestamp,
   buildRequestTimeline,
   buildRequestsListParams,
   canHideRequest,
+  canSelectRequestForBulkAction,
+  formatBulkHideSummary,
+  formatBulkUnhideSummary,
   formatBytes,
   formatDedupeRequestSummary,
   formatEpisodeCode,
@@ -13,13 +18,21 @@ import {
   formatMediaTypeLabel,
   formatRequestSummaryCounts,
   formatRequestTimestamp,
+  formatSortDirLabel,
   formatStatusLabel,
+  getAvailableSortOptions,
+  getEligibleBulkRequestIds,
   getMovieInlineDetails,
   getRequestTabCount,
   getRequestTabStatusQuery,
+  isDirectDownloadRequest,
+  isRequestSortBy,
   matchesRequestTab,
+  normalizeSortByForContext,
+  pruneSelectedRequestIds,
   shouldReturnToActiveAfterHiddenLoad,
   shouldShowExpandToggle,
+  toggleRequestSortDir,
   type TimestampFormatOptions,
 } from './requests.utils';
 
@@ -538,6 +551,8 @@ describe('requests.utils', () => {
       pageSize: 20,
       visibility: 'active',
       status: 'pending',
+      sortBy: 'createdAt',
+      sortDir: 'desc',
     });
 
     expect(
@@ -551,10 +566,189 @@ describe('requests.utils', () => {
       page: 1,
       pageSize: 20,
       visibility: 'hidden',
+      sortBy: 'createdAt',
+      sortDir: 'desc',
     });
 
     expect(shouldReturnToActiveAfterHiddenLoad('hidden', 0, 0)).toBe(true);
     expect(shouldReturnToActiveAfterHiddenLoad('hidden', 1, 0)).toBe(false);
     expect(shouldReturnToActiveAfterHiddenLoad('active', 0, 0)).toBe(false);
+  });
+
+  it('includes default createdAt desc sortBy/sortDir in buildRequestsListParams for both active and hidden views', () => {
+    expect(DEFAULT_REQUEST_SORT_BY).toBe('createdAt');
+    expect(DEFAULT_REQUEST_SORT_DIR).toBe('desc');
+
+    expect(
+      buildRequestsListParams({
+        visibility: 'active',
+        activeTab: 'all',
+        page: 1,
+        pageSize: 20,
+      }),
+    ).toEqual({
+      page: 1,
+      pageSize: 20,
+      visibility: 'active',
+      sortBy: 'createdAt',
+      sortDir: 'desc',
+    });
+
+    expect(
+      buildRequestsListParams({
+        visibility: 'hidden',
+        activeTab: 'all',
+        page: 1,
+        pageSize: 20,
+      }),
+    ).toEqual({
+      page: 1,
+      pageSize: 20,
+      visibility: 'hidden',
+      sortBy: 'createdAt',
+      sortDir: 'desc',
+    });
+  });
+
+  it('filters sort options by role and visibility and normalizes disallowed sort keys', () => {
+    expect(
+      getAvailableSortOptions({ isAdmin: false, visibility: 'active' }).map((o) => o.key),
+    ).toEqual(['createdAt', 'fulfilledAt', 'updatedAt', 'title', 'status']);
+
+    expect(
+      getAvailableSortOptions({ isAdmin: true, visibility: 'active' }).map((o) => o.key),
+    ).toEqual(['createdAt', 'fulfilledAt', 'updatedAt', 'title', 'status', 'username']);
+
+    expect(
+      getAvailableSortOptions({ isAdmin: false, visibility: 'hidden' }).map((o) => o.key),
+    ).toEqual(['createdAt', 'fulfilledAt', 'updatedAt', 'title', 'status', 'hiddenAt']);
+
+    expect(
+      getAvailableSortOptions({ isAdmin: true, visibility: 'hidden' }).map((o) => o.key),
+    ).toEqual(['createdAt', 'fulfilledAt', 'updatedAt', 'title', 'status', 'username', 'hiddenAt']);
+
+    expect(normalizeSortByForContext('hiddenAt', { isAdmin: true, visibility: 'active' })).toBe(
+      'createdAt',
+    );
+    expect(normalizeSortByForContext('hiddenAt', { isAdmin: false, visibility: 'hidden' })).toBe(
+      'hiddenAt',
+    );
+    expect(normalizeSortByForContext('username', { isAdmin: false, visibility: 'active' })).toBe(
+      'createdAt',
+    );
+    expect(normalizeSortByForContext('username', { isAdmin: true, visibility: 'active' })).toBe(
+      'username',
+    );
+
+    expect(
+      buildRequestsListParams({
+        visibility: 'active',
+        activeTab: 'completed',
+        page: 1,
+        pageSize: 20,
+        sortBy: 'hiddenAt',
+        sortDir: 'asc',
+        isAdmin: false,
+      }),
+    ).toEqual({
+      page: 1,
+      pageSize: 20,
+      visibility: 'active',
+      status: 'available',
+      sortBy: 'createdAt',
+      sortDir: 'asc',
+    });
+
+    expect(
+      buildRequestsListParams({
+        visibility: 'hidden',
+        activeTab: 'all',
+        page: 1,
+        pageSize: 20,
+        sortBy: 'hiddenAt',
+        sortDir: 'asc',
+        isAdmin: false,
+      }),
+    ).toEqual({
+      page: 1,
+      pageSize: 20,
+      visibility: 'hidden',
+      sortBy: 'hiddenAt',
+      sortDir: 'asc',
+    });
+
+    expect(isRequestSortBy('fulfilledAt')).toBe(true);
+    expect(isRequestSortBy('invalidKey')).toBe(false);
+    expect(toggleRequestSortDir('desc')).toBe('asc');
+    expect(toggleRequestSortDir('asc')).toBe('desc');
+    expect(formatSortDirLabel('desc')).toBe('Desc');
+    expect(formatSortDirLabel('asc')).toBe('Asc');
+  });
+
+  it('evaluates direct-download origin, bulk selection eligibility, selection pruning, and bulk summary toasts', () => {
+    const directReq = makeRequest({
+      id: 1,
+      origin: 'direct',
+      status: 'available',
+      counts: { total: 1, available: 1, downloading: 0, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+    });
+    const pendingReq = makeRequest({
+      id: 2,
+      origin: 'request',
+      status: 'pending',
+    });
+    const hiddenReq = makeRequest({
+      id: 3,
+      status: 'declined',
+      hidden: true,
+      counts: { total: 1, available: 0, downloading: 0, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+    });
+    const defaultOriginReq = makeRequest({
+      id: 4,
+      status: 'failed',
+      counts: { total: 1, available: 0, downloading: 0, pending: 0, failed: 1, declined: 0, cancelled: 0 },
+    });
+
+    expect(isDirectDownloadRequest(directReq)).toBe(true);
+    expect(isDirectDownloadRequest(pendingReq)).toBe(false);
+    expect(isDirectDownloadRequest(defaultOriginReq)).toBe(false);
+
+    expect(canSelectRequestForBulkAction(directReq, 'active')).toBe(true);
+    expect(canSelectRequestForBulkAction(pendingReq, 'active')).toBe(false);
+    expect(canSelectRequestForBulkAction(hiddenReq, 'active')).toBe(false);
+    expect(canSelectRequestForBulkAction(hiddenReq, 'hidden')).toBe(true);
+
+    expect(
+      getEligibleBulkRequestIds([directReq, pendingReq, hiddenReq, defaultOriginReq], 'active'),
+    ).toEqual([1, 4]);
+    expect(getEligibleBulkRequestIds([hiddenReq, directReq], 'hidden')).toEqual([3, 1]);
+
+    const pruned = pruneSelectedRequestIds(
+      new Set([1, 2, 4, 999]),
+      [directReq, pendingReq, defaultOriginReq],
+      'active',
+    );
+    expect([...pruned]).toEqual([1, 4]);
+
+    expect(formatBulkHideSummary({ hiddenIds: [1, 4], skippedIds: [] })).toEqual({
+      message: 'Hid 2 requests',
+      variant: 'success',
+    });
+    expect(formatBulkHideSummary({ hiddenIds: [1], skippedIds: [2] })).toEqual({
+      message: 'Hid 1 request (1 skipped because it is active or unavailable)',
+      variant: 'warning',
+    });
+    expect(formatBulkHideSummary({ hiddenIds: [], skippedIds: [2, 3] })).toEqual({
+      message: 'No requests hidden (2 skipped because they are active or unavailable)',
+      variant: 'warning',
+    });
+    expect(formatBulkUnhideSummary({ unhiddenIds: [1, 4] })).toEqual({
+      message: 'Restored 2 requests',
+      variant: 'success',
+    });
+    expect(formatBulkUnhideSummary({ unhiddenIds: [] })).toEqual({
+      message: 'No hidden requests were restored',
+      variant: 'default',
+    });
   });
 });

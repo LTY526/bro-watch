@@ -10,6 +10,8 @@ import {
   buildFulfillRequestPayload,
   createBatchReviewRows,
   filterAndSortStreams,
+  formatBatchDirectDownloadToast,
+  formatSingleDirectDownloadToast,
   formatStreamAudioSummary,
   formatStreamMetadataSummary,
   getSourcePickerPrefsStorageKey,
@@ -549,5 +551,191 @@ describe('source-picker.utils', () => {
         releaseName: 'Show.S01E01.FLUX',
       },
     ]);
+  });
+
+  it('forwards posterUrl in buildDirectDownloadPayloads when provided and omits blank/null values', () => {
+    const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
+    const rows = createBatchReviewRows(
+      1,
+      [{ season: 1, episode: 1, episodeTitle: 'Pilot' }],
+      1,
+      anchorStream,
+      [anchorStream],
+      [],
+      false,
+    );
+
+    const payloads = buildDirectDownloadPayloads(rows, {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'Show',
+      year: '2025',
+      posterUrl: '  https://images.example.com/show-poster.jpg  ',
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    expect(payloads.length).toBe(1);
+    expect(payloads[0].posterUrl).toBe('https://images.example.com/show-poster.jpg');
+
+    const withoutPoster = buildDirectDownloadPayloads(rows, {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'Show',
+      year: '2025',
+      posterUrl: '   ',
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+    });
+    expect('posterUrl' in withoutPoster[0]).toBe(false);
+  });
+
+  it('distinguishes origin=direct tracking from pending user-request linkage in single and batch direct-download toasts', () => {
+    const baseDl = {
+      id: 1,
+      requestId: 50,
+      requestItemId: 500,
+      mediaType: 'movie' as const,
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      seasonKey: -1,
+      episodeKey: -1,
+      status: 'queued' as const,
+      aria2Gid: null,
+      sourceUrlRedacted: null,
+      sourceFingerprint: null,
+      destinationRoot: '/media/movies',
+      destinationPath: '/media/movies/Inception (2010)/Inception (2010).mkv',
+      stagingDir: '/media/movies/.incomplete/1',
+      collisionPolicy: 'error' as const,
+      jellyfinNaming: true,
+      expectedBytes: null,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      speedBytes: 0,
+      etaSeconds: null,
+      errorMessage: null,
+      createdBy: 1,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      completedAt: null,
+    };
+
+    const baseReq = {
+      id: 50,
+      userId: 1,
+      mediaType: 'movie' as const,
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      year: '2010',
+      posterUrl: 'https://images.example.com/inception.jpg',
+      note: null,
+      status: 'downloading' as const,
+      fulfillmentMode: 'download' as const,
+      fulfillmentNote: null,
+      declineReason: null,
+      version: 1,
+      counts: {
+        total: 1,
+        available: 0,
+        downloading: 1,
+        pending: 0,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
+      progress: 0,
+      items: [],
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+
+    // Single direct download with origin='direct' must NOT say "Linked to pending request"
+    expect(
+      formatSingleDirectDownloadToast('Inception', {
+        download: baseDl,
+        request: { ...baseReq, origin: 'direct' },
+      }),
+    ).toEqual({
+      message: 'Queued Inception for download',
+      detail: 'Tracked in Requests',
+    });
+
+    // Single direct download auto-linked to user's pending request
+    expect(
+      formatSingleDirectDownloadToast('Inception', {
+        download: baseDl,
+        request: { ...baseReq, origin: 'request' },
+      }),
+    ).toEqual({
+      message: 'Queued Inception for download',
+      detail: 'Linked to pending request',
+    });
+
+    // Older server omitting request object still reports linkage when requestId != null
+    expect(
+      formatSingleDirectDownloadToast('Inception', {
+        download: baseDl,
+      }),
+    ).toEqual({
+      message: 'Queued Inception for download',
+      detail: 'Linked to pending request',
+    });
+
+    // Unlinked download
+    expect(
+      formatSingleDirectDownloadToast('Inception', {
+        download: { ...baseDl, requestId: null },
+      }),
+    ).toEqual({
+      message: 'Queued Inception for download',
+    });
+
+    // Batch pure direct download
+    expect(
+      formatBatchDirectDownloadToast(2, {
+        downloads: [
+          { ...baseDl, id: 1, requestId: 50 },
+          { ...baseDl, id: 2, requestId: 50 },
+        ],
+        requests: [{ ...baseReq, id: 50, origin: 'direct' }],
+      }),
+    ).toEqual({
+      message: 'Queued 2 episode downloads',
+      detail: 'Tracked in Requests',
+    });
+
+    // Batch mixed: 1 auto-linked user request + 1 direct-tracked
+    expect(
+      formatBatchDirectDownloadToast(2, {
+        downloads: [
+          { ...baseDl, id: 1, requestId: 40 },
+          { ...baseDl, id: 2, requestId: 50 },
+        ],
+        requests: [
+          { ...baseReq, id: 40, origin: 'request' },
+          { ...baseReq, id: 50, origin: 'direct' },
+        ],
+      }),
+    ).toEqual({
+      message: 'Queued 2 episode downloads',
+      detail: 'Linked 1 to pending request · 1 tracked directly',
+    });
+
+    // Batch all user-request linked
+    expect(
+      formatBatchDirectDownloadToast(2, {
+        downloads: [
+          { ...baseDl, id: 1, requestId: 40 },
+          { ...baseDl, id: 2, requestId: 40 },
+        ],
+        requests: [{ ...baseReq, id: 40, origin: 'request' }],
+      }),
+    ).toEqual({
+      message: 'Queued 2 episode downloads',
+      detail: 'Linked 2 to pending requests',
+    });
   });
 });

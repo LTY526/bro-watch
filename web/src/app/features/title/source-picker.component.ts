@@ -79,6 +79,8 @@ import {
   createBatchReviewRows,
   extractFileExtension,
   filterAndSortStreams,
+  formatBatchDirectDownloadToast,
+  formatSingleDirectDownloadToast,
   formatStreamAudioSummary,
   formatStreamMetadataSummary,
   formatUnsupportedReason,
@@ -2272,11 +2274,16 @@ export class SourcePickerComponent {
         this.toast.success(`Queued download for ${ctx.title}`);
         this.notifySubtitleWarnings(res.subtitleWarnings);
       } else {
+        const posterUrl =
+          typeof ctx.posterUrl === 'string' && ctx.posterUrl.trim().length > 0
+            ? ctx.posterUrl.trim()
+            : null;
         const res = await this.api.post<DownloadResponse>('/api/downloads', {
           mediaType: ctx.mediaType,
           imdbId: ctx.imdbId,
           title: ctx.title,
           year: ctx.year,
+          ...(posterUrl ? { posterUrl } : {}),
           season: ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : null,
           episode: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episode ?? 1) : null,
           episodeTitle: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episodeTitle ?? null) : null,
@@ -2293,12 +2300,14 @@ export class SourcePickerComponent {
           ...(attachedSingleSubtitles.length > 0 ? { subtitles: attachedSingleSubtitles } : {}),
         });
         this.store.upsertDownload(res.download);
-        if (res.download.requestId != null) {
+        if (res.request) {
+          this.store.upsertRequest(res.request);
           void this.store.refreshRequests();
-          this.toast.success(`Queued ${ctx.title} for download`, 'Linked to pending request');
-        } else {
-          this.toast.success(`Queued ${ctx.title} for download`);
+        } else if (res.download.requestId != null) {
+          void this.store.refreshRequests();
         }
+        const toastSummary = formatSingleDirectDownloadToast(ctx.title, res);
+        this.toast.success(toastSummary.message, toastSummary.detail);
         this.notifySubtitleWarnings(res.subtitleWarnings);
       }
 
@@ -2358,6 +2367,7 @@ export class SourcePickerComponent {
           imdbId: ctx.imdbId,
           title: ctx.title,
           year: ctx.year,
+          posterUrl: ctx.posterUrl,
           destinationDir: this.destinationDir(),
           useJellyfinNaming: this.useJellyfinNaming(),
           smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
@@ -2372,16 +2382,18 @@ export class SourcePickerComponent {
 
         const batchRes = await this.api.post<BatchDownloadResponse>('/api/downloads', { items });
         void this.store.refreshDownloads();
-        const linkedCount = (batchRes.downloads ?? []).filter((d) => d.requestId != null).length;
-        if (linkedCount > 0) {
-          void this.store.refreshRequests();
-          this.toast.success(
-            `Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`,
-            `Linked ${linkedCount} to pending request${linkedCount === 1 ? '' : 's'}`,
-          );
-        } else {
-          this.toast.success(`Queued ${items.length} episode download${items.length === 1 ? '' : 's'}`);
+        const returnedRequests = batchRes.requests ?? [];
+        for (const req of returnedRequests) {
+          this.store.upsertRequest(req);
         }
+        const hasLinkedOrTracked =
+          returnedRequests.length > 0 ||
+          (batchRes.downloads ?? []).some((d) => d.requestId != null);
+        if (hasLinkedOrTracked) {
+          void this.store.refreshRequests();
+        }
+        const toastSummary = formatBatchDirectDownloadToast(items.length, batchRes);
+        this.toast.success(toastSummary.message, toastSummary.detail);
         this.notifySubtitleWarnings(batchRes.subtitleWarnings);
       }
 

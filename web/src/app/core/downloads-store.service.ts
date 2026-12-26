@@ -5,6 +5,8 @@ import { extractCreditSummary } from './credits.utils';
 import type {
   AuthUser,
   AuthUserResponse,
+  BulkHideResponse,
+  BulkUnhideResponse,
   CreditSummaryDTO,
   DeclineRequestPayload,
   DownloadDTO,
@@ -101,6 +103,7 @@ interface EmailConfigUpdatedEventPayload {
 interface RequestVisibilityUpdatedEventPayload {
   userId?: number;
   requestId?: number;
+  requestIds?: unknown;
   hidden?: boolean;
   hiddenCount?: number;
 }
@@ -546,6 +549,30 @@ export class DownloadsStoreService {
     return res;
   }
 
+  async bulkHideRequests(requestIds: readonly number[]): Promise<BulkHideResponse> {
+    const res = await this.api.post<BulkHideResponse>('/api/requests/bulk-hide', {
+      requestIds: [...requestIds],
+    });
+    if (res.hiddenIds.length > 0) {
+      this.removeRequestsFromActiveCache(res.hiddenIds);
+    }
+    this.setHiddenRequestCount(res.hiddenCount);
+    this.requestsRevision.update((v) => v + 1);
+    return res;
+  }
+
+  async bulkUnhideRequests(requestIds: readonly number[]): Promise<BulkUnhideResponse> {
+    const res = await this.api.post<BulkUnhideResponse>('/api/requests/bulk-unhide', {
+      requestIds: [...requestIds],
+    });
+    this.setHiddenRequestCount(res.hiddenCount);
+    this.requestsRevision.update((v) => v + 1);
+    if (res.unhiddenIds.length > 0) {
+      void this.refreshRequests();
+    }
+    return res;
+  }
+
   setPendingRequestCount(count: number): void {
     this.pendingRequestCount.set(Math.max(0, Math.floor(Number.isFinite(count) ? count : 0)));
   }
@@ -580,11 +607,31 @@ export class DownloadsStoreService {
   }
 
   private removeRequestFromActiveCache(requestId: number): void {
-    const prev = this.requests().find((item) => item.id === requestId);
-    if (!prev) return;
-    this.requests.update((list) => list.filter((item) => item.id !== requestId));
-    if (prev.status === 'pending') {
-      this.pendingRequestCount.update((c) => Math.max(0, c - 1));
+    this.removeRequestsFromActiveCache([requestId]);
+  }
+
+  private removeRequestsFromActiveCache(requestIds: Iterable<number>): void {
+    const idSet = new Set<number>(requestIds);
+    if (idSet.size === 0) return;
+
+    let removedPending = 0;
+    let changed = false;
+    const next: RequestDTO[] = [];
+    for (const item of this.requests()) {
+      if (idSet.has(item.id)) {
+        changed = true;
+        if (item.status === 'pending') {
+          removedPending += 1;
+        }
+      } else {
+        next.push(item);
+      }
+    }
+
+    if (!changed) return;
+    this.requests.set(next);
+    if (removedPending > 0) {
+      this.pendingRequestCount.update((c) => Math.max(0, c - removedPending));
     }
   }
 
@@ -830,8 +877,25 @@ export class DownloadsStoreService {
     if (typeof payload.hiddenCount === 'number' && Number.isFinite(payload.hiddenCount)) {
       this.setHiddenRequestCount(payload.hiddenCount);
     }
-    if (payload.hidden === true && typeof payload.requestId === 'number') {
-      this.removeRequestFromActiveCache(payload.requestId);
+    if (payload.hidden === true) {
+      const affectedIds = new Set<number>();
+      if (Array.isArray(payload.requestIds)) {
+        for (const rawId of payload.requestIds) {
+          if (typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0) {
+            affectedIds.add(rawId);
+          }
+        }
+      }
+      if (
+        typeof payload.requestId === 'number' &&
+        Number.isSafeInteger(payload.requestId) &&
+        payload.requestId > 0
+      ) {
+        affectedIds.add(payload.requestId);
+      }
+      if (affectedIds.size > 0) {
+        this.removeRequestsFromActiveCache(affectedIds);
+      }
     }
     this.scheduleRequestsRefresh();
   }

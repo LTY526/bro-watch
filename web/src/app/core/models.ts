@@ -711,11 +711,13 @@ export interface DownloadsListResponse {
 
 export interface DownloadResponse {
   download: DownloadDTO;
+  request?: RequestDTO;
   subtitleWarnings?: SubtitleWarningDTO[];
 }
 
 export interface BatchDownloadResponse {
   downloads: DownloadDTO[];
+  requests?: RequestDTO[];
   subtitleWarnings?: SubtitleWarningDTO[];
 }
 
@@ -737,6 +739,7 @@ export interface EnqueueDownloadPayload {
   imdbId: string;
   title: string;
   year?: string | number | null;
+  posterUrl?: string | null;
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
@@ -784,6 +787,19 @@ export type RequestItemStatus =
   | 'failed'
   | 'declined'
   | 'cancelled';
+
+export type RequestOrigin = 'request' | 'direct';
+
+export type RequestSortBy =
+  | 'createdAt'
+  | 'fulfilledAt'
+  | 'updatedAt'
+  | 'title'
+  | 'status'
+  | 'username'
+  | 'hiddenAt';
+
+export type RequestSortDir = 'asc' | 'desc';
 
 export type FulfillmentMethod = 'download' | 'external';
 export type FulfillmentMode = 'download' | 'external' | 'mixed';
@@ -917,6 +933,8 @@ export interface RequestDTO {
   posterUrl: string | null;
   note: string | null;
   status: RequestStatus;
+  origin?: RequestOrigin;
+  fulfilledAt?: number | null;
   fulfillmentMode: FulfillmentMode | null;
   fulfillmentNote: string | null;
   declineReason: string | null;
@@ -942,6 +960,21 @@ export interface RequestsListResponse {
 export interface RequestVisibilityResponse {
   requestId: number;
   hidden: boolean;
+  hiddenCount: number;
+}
+
+export interface BulkRequestVisibilityPayload {
+  requestIds: number[];
+}
+
+export interface BulkHideResponse {
+  hiddenIds: number[];
+  skippedIds: number[];
+  hiddenCount: number;
+}
+
+export interface BulkUnhideResponse {
+  unhiddenIds: number[];
   hiddenCount: number;
 }
 

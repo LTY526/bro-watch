@@ -13,6 +13,8 @@ import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertTriangle,
+  lucideArrowDownWideNarrow,
+  lucideArrowUpNarrowWide,
   lucideCheck,
   lucideChevronDown,
   lucideChevronUp,
@@ -21,6 +23,7 @@ import {
   lucideExternalLink,
   lucideEyeOff,
   lucideInbox,
+  lucideListChecks,
   lucideRefreshCw,
   lucideRotateCcw,
   lucideX,
@@ -42,6 +45,8 @@ import type {
   RequestDTO,
   RequestItemDTO,
   RequestResponse,
+  RequestSortBy,
+  RequestSortDir,
   RequestStatusCounts,
   RequestsListResponse,
 } from '../../core/models';
@@ -53,6 +58,8 @@ import { ToastService } from '../../core/toast.service';
 import { PaginationComponent } from '../../shared/pagination.component';
 import { SourcePickerComponent, type SourcePickerContext } from '../title/source-picker.component';
 import {
+  DEFAULT_REQUEST_SORT_BY,
+  DEFAULT_REQUEST_SORT_DIR,
   type MovieInlineDetails,
   type RequestFilterTab,
   type RequestTimelineEvent,
@@ -61,14 +68,25 @@ import {
   buildRequestTimeline,
   buildRequestsListParams,
   canHideRequest,
+  canSelectRequestForBulkAction,
+  formatBulkHideSummary,
+  formatBulkUnhideSummary,
   formatEpisodeCode,
   formatMediaTypeLabel,
   formatRequestSummaryCounts,
+  formatSortDirLabel,
   formatStatusLabel,
+  getAvailableSortOptions,
+  getEligibleBulkRequestIds,
   getMovieInlineDetails,
   getRequestTabCount,
+  isDirectDownloadRequest,
+  isRequestSortBy,
+  normalizeSortByForContext,
+  pruneSelectedRequestIds,
   shouldReturnToActiveAfterHiddenLoad,
   shouldShowExpandToggle,
+  toggleRequestSortDir,
 } from './requests.utils';
 
 @Component({
@@ -96,7 +114,10 @@ import {
       lucideRefreshCw,
       lucideDownload,
       lucideAlertTriangle,
+      lucideArrowDownWideNarrow,
+      lucideArrowUpNarrowWide,
       lucideCheck,
+      lucideListChecks,
       lucideRotateCcw,
       lucideChevronDown,
       lucideChevronUp,
@@ -186,6 +207,123 @@ import {
         </div>
       }
 
+      <!-- Sort & Multi-Select Toolbar (Active & Hidden views) -->
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-2 text-xs text-muted-foreground">
+            <span class="shrink-0 font-medium">Sort</span>
+            <select
+              aria-label="Sort requests by"
+              class="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+              [value]="sortBy()"
+              [disabled]="loading()"
+              (change)="onSortByChange($any($event.target).value)"
+            >
+              @for (opt of availableSortOptions(); track opt.key) {
+                <option [value]="opt.key">{{ opt.label }}</option>
+              }
+            </select>
+          </label>
+          <button
+            hlmBtn
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-8 gap-1.5 px-2.5 text-xs"
+            [disabled]="loading()"
+            [attr.aria-label]="'Sort direction: ' + (sortDir() === 'desc' ? 'Descending' : 'Ascending') + '. Click to toggle.'"
+            [title]="sortDir() === 'desc' ? 'Descending (click for ascending)' : 'Ascending (click for descending)'"
+            (click)="toggleSortDir()"
+          >
+            <ng-icon
+              [name]="sortDir() === 'desc' ? 'lucideArrowDownWideNarrow' : 'lucideArrowUpNarrowWide'"
+              size="14"
+            />
+            <span>{{ sortDirLabel() }}</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2">
+          <button
+            hlmBtn
+            type="button"
+            [variant]="selectMode() ? 'secondary' : 'outline'"
+            size="sm"
+            class="h-8 gap-1.5"
+            [disabled]="bulkBusy() || (!selectMode() && displayedRequests().length === 0)"
+            (click)="toggleSelectMode()"
+          >
+            <ng-icon [name]="selectMode() ? 'lucideCheck' : 'lucideListChecks'" size="14" />
+            {{ selectMode() ? 'Done' : 'Select' }}
+          </button>
+        </div>
+      </div>
+
+      @if (selectMode()) {
+        <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border bg-muted/40 px-3.5 py-2.5">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="font-semibold text-foreground">
+              {{ selectedCount() }} selected
+            </span>
+            @if (visibilityMode() === 'active' && eligibleBulkIds().length < displayedRequests().length) {
+              <span class="text-muted-foreground">
+                ({{ eligibleBulkIds().length }} hideable on page)
+              </span>
+            }
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              hlmBtn
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-8 text-xs"
+              [disabled]="bulkBusy() || eligibleBulkIds().length === 0 || allEligibleSelected()"
+              (click)="selectAllEligibleOnPage()"
+            >
+              Select All ({{ eligibleBulkIds().length }})
+            </button>
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="sm"
+              class="h-8 text-xs"
+              [disabled]="bulkBusy() || selectedCount() === 0"
+              (click)="clearSelection()"
+            >
+              Clear
+            </button>
+            @if (visibilityMode() === 'hidden') {
+              <button
+                hlmBtn
+                type="button"
+                size="sm"
+                class="h-8 gap-1.5 text-xs"
+                [disabled]="bulkBusy() || selectedCount() === 0"
+                (click)="submitBulkUnhide()"
+              >
+                <ng-icon name="lucideRotateCcw" size="13" />
+                {{ bulkBusy() ? 'Restoring...' : 'Restore (' + selectedCount() + ')' }}
+              </button>
+            } @else {
+              <button
+                hlmBtn
+                type="button"
+                size="sm"
+                class="h-8 gap-1.5 text-xs"
+                [disabled]="bulkBusy() || selectedCount() === 0"
+                (click)="submitBulkHide()"
+              >
+                <ng-icon name="lucideEyeOff" size="13" />
+                {{ bulkBusy() ? 'Hiding...' : 'Hide (' + selectedCount() + ')' }}
+              </button>
+            }
+          </div>
+        </div>
+      }
+
       @if (loadError()) {
         <div hlmAlert variant="destructive">
           <div hlmAlertDescription>{{ loadError() }}</div>
@@ -215,6 +353,8 @@ import {
           @let expandable = canExpand(req);
           @let isOpen = expandable && expandedIds().has(req.id);
           @let isFocused = focusedRequestId() === req.id;
+          @let selectable = canSelectForBulk(req);
+          @let isSelected = selectMode() && selectedIds().has(req.id);
           @let timeline = requestTimeline(req);
           @let movieDetails = movieInlineDetails(req);
           <section
@@ -222,8 +362,9 @@ import {
             [attr.data-request-id]="req.id"
             class="gap-0 overflow-hidden py-0 transition-shadow"
             [class.ring-2]="isFocused"
-            [class.ring-ring]="isFocused"
-            [class.border-ring]="isFocused"
+            [class.ring-1]="isSelected && !isFocused"
+            [class.ring-ring]="isFocused || isSelected"
+            [class.border-ring]="isFocused || isSelected"
           >
             @if (isFocused) {
               <div class="accent-tint-bg flex items-center justify-between gap-2 border-b border-border px-4 py-1.5 text-[11px] font-medium accent-text">
@@ -239,6 +380,19 @@ import {
             }
             <div class="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between">
               <div class="flex min-w-0 flex-1 items-start gap-3.5">
+                @if (selectMode()) {
+                  <div
+                    class="flex pt-1"
+                    [title]="selectable ? (isSelected ? 'Deselect request' : 'Select request') : 'Active or pending requests cannot be hidden'"
+                  >
+                    <hlm-checkbox
+                      [checked]="isSelected"
+                      [disabled]="!selectable || bulkBusy()"
+                      [aria-label]="'Select ' + req.title"
+                      (checkedChange)="toggleRequestSelection(req, $event)"
+                    />
+                  </div>
+                }
                 <a
                   [routerLink]="['/title', req.mediaType, req.imdbId]"
                   class="h-16 w-11 shrink-0 overflow-hidden rounded-lg border border-border bg-muted shadow-xs"
@@ -297,6 +451,17 @@ import {
                       @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
                     </span>
 
+                    @if (isDirectDownload(req)) {
+                      <span
+                        hlmBadge
+                        variant="outline"
+                        class="border-border bg-muted/60 font-mono text-[10px] text-muted-foreground"
+                        title="Queued via admin direct download"
+                      >
+                        Direct
+                      </span>
+                    }
+
                     @if (req.hidden) {
                       <span
                         hlmBadge
@@ -324,7 +489,8 @@ import {
                     <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
                       @if (auth.isAdmin() && req.username) {
                         <span>
-                          Requested by <strong class="text-foreground">{{ req.username }}</strong>
+                          {{ isDirectDownload(req) ? 'Direct download by' : 'Requested by' }}
+                          <strong class="text-foreground">{{ req.username }}</strong>
                         </span>
                       }
                       @if (req.mediaType === 'series') {
@@ -911,6 +1077,11 @@ export class RequestsComponent implements OnInit, OnDestroy {
   protected readonly visibilityMode = signal<RequestVisibilityMode>('active');
   protected readonly hiddenCount = this.store.hiddenRequestCount;
   protected readonly activeTab = signal<RequestFilterTab>('all');
+  protected readonly sortBy = signal<RequestSortBy>(DEFAULT_REQUEST_SORT_BY);
+  protected readonly sortDir = signal<RequestSortDir>(DEFAULT_REQUEST_SORT_DIR);
+  protected readonly selectMode = signal<boolean>(false);
+  protected readonly selectedIds = signal<Set<number>>(new Set());
+  protected readonly bulkBusy = signal<boolean>(false);
   protected readonly page = signal<number>(1);
   protected readonly total = signal<number>(0);
   protected readonly totalPages = signal<number>(1);
@@ -934,6 +1105,27 @@ export class RequestsComponent implements OnInit, OnDestroy {
   protected readonly displayedRequests = computed(() =>
     mergeFocusedRequestIntoList(this.requests(), this.focusedExternalRequest()),
   );
+
+  protected readonly availableSortOptions = computed(() =>
+    getAvailableSortOptions({
+      isAdmin: this.auth.isAdmin(),
+      visibility: this.visibilityMode(),
+    }),
+  );
+
+  protected readonly sortDirLabel = computed(() => formatSortDirLabel(this.sortDir()));
+
+  protected readonly eligibleBulkIds = computed(() =>
+    getEligibleBulkRequestIds(this.displayedRequests(), this.visibilityMode()),
+  );
+
+  protected readonly selectedCount = computed(() => this.selectedIds().size);
+
+  protected readonly allEligibleSelected = computed(() => {
+    const eligible = this.eligibleBulkIds();
+    const selected = this.selectedIds();
+    return eligible.length > 0 && eligible.every((id) => selected.has(id));
+  });
 
   protected readonly fulfillPickerContext = signal<SourcePickerContext | null>(null);
   protected readonly externalModalReq = signal<RequestDTO | null>(null);
@@ -1010,10 +1202,22 @@ export class RequestsComponent implements OnInit, OnDestroy {
     return getRequestTabCount(this.statusCounts(), tab);
   }
 
+  private switchVisibilityMode(next: RequestVisibilityMode): void {
+    const normalizedSort = normalizeSortByForContext(this.sortBy(), {
+      isAdmin: this.auth.isAdmin(),
+      visibility: next,
+    });
+    this.visibilityMode.set(next);
+    if (normalizedSort !== this.sortBy()) {
+      this.sortBy.set(normalizedSort);
+    }
+    this.clearSelection();
+  }
+
   protected selectTab(tab: RequestFilterTab): void {
     if (this.visibilityMode() === 'active' && this.activeTab() === tab) return;
     this.clearFocusedRequest();
-    this.visibilityMode.set('active');
+    this.switchVisibilityMode('active');
     this.activeTab.set(tab);
     this.page.set(1);
     void this.loadPage(1);
@@ -1022,13 +1226,70 @@ export class RequestsComponent implements OnInit, OnDestroy {
   protected toggleVisibilityMode(): void {
     this.clearFocusedRequest();
     const next: RequestVisibilityMode = this.visibilityMode() === 'hidden' ? 'active' : 'hidden';
-    this.visibilityMode.set(next);
+    this.switchVisibilityMode(next);
     this.page.set(1);
     void this.loadPage(1, { scrollTop: true });
   }
 
+  protected onSortByChange(rawValue: string): void {
+    if (!isRequestSortBy(rawValue)) return;
+    const next = normalizeSortByForContext(rawValue, {
+      isAdmin: this.auth.isAdmin(),
+      visibility: this.visibilityMode(),
+    });
+    if (next === this.sortBy()) return;
+    this.clearFocusedRequest();
+    this.clearSelection();
+    this.sortBy.set(next);
+    this.page.set(1);
+    void this.loadPage(1);
+  }
+
+  protected toggleSortDir(): void {
+    this.clearFocusedRequest();
+    this.clearSelection();
+    this.sortDir.update((prev) => toggleRequestSortDir(prev));
+    this.page.set(1);
+    void this.loadPage(1);
+  }
+
+  protected toggleSelectMode(): void {
+    if (this.bulkBusy()) return;
+    this.selectMode.update((prev) => !prev);
+    this.clearSelection();
+  }
+
+  protected clearSelection(): void {
+    if (this.selectedIds().size > 0) {
+      this.selectedIds.set(new Set());
+    }
+  }
+
+  protected selectAllEligibleOnPage(): void {
+    this.selectedIds.set(new Set(this.eligibleBulkIds()));
+  }
+
+  protected canSelectForBulk(req: RequestDTO): boolean {
+    return canSelectRequestForBulkAction(req, this.visibilityMode());
+  }
+
+  protected isDirectDownload(req: RequestDTO): boolean {
+    return isDirectDownloadRequest(req);
+  }
+
+  protected toggleRequestSelection(req: RequestDTO, checked: boolean): void {
+    if (!this.canSelectForBulk(req)) return;
+    this.selectedIds.update((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(req.id);
+      else next.delete(req.id);
+      return next;
+    });
+  }
+
   protected onPageChange(nextPage: number): void {
     this.clearFocusedRequest();
+    this.clearSelection();
     this.page.set(nextPage);
     void this.loadPage(nextPage, { scrollTop: true });
   }
@@ -1054,7 +1315,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
     this.focusedRequestId.set(requestId);
     this.focusedRequestMissing.set(null);
     this.focusedExternalRequest.set(null);
-    this.visibilityMode.set('active');
+    this.switchVisibilityMode('active');
     this.activeTab.set('all');
     this.page.set(1);
 
@@ -1135,11 +1396,22 @@ export class RequestsComponent implements OnInit, OnDestroy {
     }
 
     try {
+      const effectiveSortBy = normalizeSortByForContext(this.sortBy(), {
+        isAdmin: this.auth.isAdmin(),
+        visibility: currentVisibility,
+      });
+      if (effectiveSortBy !== this.sortBy()) {
+        this.sortBy.set(effectiveSortBy);
+      }
+
       const params = buildRequestsListParams({
         visibility: currentVisibility,
         activeTab: this.activeTab(),
         page: targetPage,
         pageSize: this.pageSize,
+        sortBy: effectiveSortBy,
+        sortDir: this.sortDir(),
+        isAdmin: this.auth.isAdmin(),
       });
 
       const res = await this.api.get<RequestsListResponse>('/api/requests', params);
@@ -1160,7 +1432,8 @@ export class RequestsComponent implements OnInit, OnDestroy {
           res.requests.length,
         )
       ) {
-        this.visibilityMode.set('active');
+        this.switchVisibilityMode('active');
+        this.selectMode.set(false);
         this.page.set(1);
         await this.loadPage(1, { silent, allowClamp: false });
         return;
@@ -1183,6 +1456,15 @@ export class RequestsComponent implements OnInit, OnDestroy {
       }
 
       this.requests.set(res.requests);
+      if (this.selectMode()) {
+        this.selectedIds.update((prev) =>
+          pruneSelectedRequestIds(
+            prev,
+            mergeFocusedRequestIntoList(res.requests, this.focusedExternalRequest()),
+            currentVisibility,
+          ),
+        );
+      }
       this.page.set(pagination.page);
       this.total.set(pagination.total);
       this.totalPages.set(pagination.totalPages);
@@ -1470,7 +1752,8 @@ export class RequestsComponent implements OnInit, OnDestroy {
       this.toast.success(`Restored "${req.title}"`);
       if (this.destroyed) return;
       if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
-        this.visibilityMode.set('active');
+        this.switchVisibilityMode('active');
+        this.selectMode.set(false);
         this.page.set(1);
         void this.loadPage(1, { silent: true });
       } else {
@@ -1494,7 +1777,8 @@ export class RequestsComponent implements OnInit, OnDestroy {
       this.toast.success(`Restored "${req.title}"`);
       if (this.destroyed) return;
       if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
-        this.visibilityMode.set('active');
+        this.switchVisibilityMode('active');
+        this.selectMode.set(false);
         this.page.set(1);
         void this.loadPage(1, { silent: true });
       } else {
@@ -1504,6 +1788,125 @@ export class RequestsComponent implements OnInit, OnDestroy {
       this.toast.error(err instanceof ApiError ? err.message : 'Unable to restore request.');
     } finally {
       this.busyRequestId.set(null);
+    }
+  }
+
+  protected async submitBulkHide(): Promise<void> {
+    if (this.bulkBusy()) return;
+    const ids = [...this.selectedIds()];
+    if (ids.length === 0) return;
+
+    this.bulkBusy.set(true);
+    try {
+      const res = await this.store.bulkHideRequests(ids);
+      const hiddenSet = new Set(res.hiddenIds);
+      if (hiddenSet.size > 0) {
+        const focused = this.focusedExternalRequest();
+        if (focused && hiddenSet.has(focused.id)) {
+          this.focusedExternalRequest.set({ ...focused, hidden: true });
+        }
+        this.requests.update((list) => list.filter((item) => !hiddenSet.has(item.id)));
+      }
+      this.clearSelection();
+      if (hiddenSet.size > 0) {
+        this.selectMode.set(false);
+      }
+
+      const summary = formatBulkHideSummary(res);
+      if (res.hiddenIds.length > 0) {
+        const hiddenIdsToUndo = [...res.hiddenIds];
+        this.toast.show(summary.message, summary.variant, {
+          durationMs: 6000,
+          action: {
+            label: 'Undo',
+            onAction: () => {
+              void this.undoBulkHide(hiddenIdsToUndo);
+            },
+          },
+        });
+      } else {
+        this.toast.show(summary.message, summary.variant);
+      }
+
+      if (!this.destroyed) {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Unable to hide selected requests.',
+      );
+    } finally {
+      this.bulkBusy.set(false);
+    }
+  }
+
+  protected async undoBulkHide(requestIds: readonly number[]): Promise<void> {
+    if (requestIds.length === 0) return;
+    try {
+      const res = await this.store.bulkUnhideRequests(requestIds);
+      const restoredSet = new Set(res.unhiddenIds);
+      const focused = this.focusedExternalRequest();
+      if (focused && restoredSet.has(focused.id)) {
+        this.focusedExternalRequest.set({ ...focused, hidden: false });
+      }
+      if (this.visibilityMode() === 'hidden' && restoredSet.size > 0) {
+        this.requests.update((list) => list.filter((item) => !restoredSet.has(item.id)));
+      }
+      const summary = formatBulkUnhideSummary(res);
+      this.toast.show(summary.message, summary.variant);
+      if (this.destroyed) return;
+      if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
+        this.switchVisibilityMode('active');
+        this.selectMode.set(false);
+        this.page.set(1);
+        void this.loadPage(1, { silent: true });
+      } else {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Unable to restore hidden requests.',
+      );
+    }
+  }
+
+  protected async submitBulkUnhide(): Promise<void> {
+    if (this.bulkBusy()) return;
+    const ids = [...this.selectedIds()];
+    if (ids.length === 0) return;
+
+    this.bulkBusy.set(true);
+    try {
+      const res = await this.store.bulkUnhideRequests(ids);
+      const restoredSet = new Set(res.unhiddenIds);
+      if (restoredSet.size > 0) {
+        const focused = this.focusedExternalRequest();
+        if (focused && restoredSet.has(focused.id)) {
+          this.focusedExternalRequest.set({ ...focused, hidden: false });
+        }
+        if (this.visibilityMode() === 'hidden') {
+          this.requests.update((list) => list.filter((item) => !restoredSet.has(item.id)));
+        }
+      }
+      this.clearSelection();
+      this.selectMode.set(false);
+
+      const summary = formatBulkUnhideSummary(res);
+      this.toast.show(summary.message, summary.variant);
+      if (this.destroyed) return;
+      if (this.visibilityMode() === 'hidden' && res.hiddenCount === 0) {
+        this.switchVisibilityMode('active');
+        this.page.set(1);
+        void this.loadPage(1, { silent: true });
+      } else {
+        void this.loadPage(this.page(), { silent: true });
+      }
+    } catch (err) {
+      this.toast.error(
+        err instanceof ApiError ? err.message : 'Unable to restore selected requests.',
+      );
+    } finally {
+      this.bulkBusy.set(false);
     }
   }
 

@@ -1,15 +1,90 @@
 import type {
+  BulkHideResponse,
+  BulkUnhideResponse,
   CatalogMediaType,
   CreateRequestResponse,
   RequestCounts,
   RequestDTO,
   RequestItemDTO,
   RequestItemStatus,
+  RequestSortBy,
+  RequestSortDir,
   RequestStatus,
   RequestStatusCounts,
 } from '../../core/models';
 
 export type RequestVisibilityMode = 'active' | 'hidden';
+
+export const DEFAULT_REQUEST_SORT_BY: RequestSortBy = 'createdAt';
+export const DEFAULT_REQUEST_SORT_DIR: RequestSortDir = 'desc';
+
+export interface RequestSortOption {
+  key: RequestSortBy;
+  label: string;
+}
+
+export interface BulkToastSummary {
+  message: string;
+  variant: 'success' | 'warning' | 'default';
+}
+
+const VALID_REQUEST_SORT_BY_SET: ReadonlySet<string> = new Set<RequestSortBy>([
+  'createdAt',
+  'fulfilledAt',
+  'updatedAt',
+  'title',
+  'status',
+  'username',
+  'hiddenAt',
+]);
+
+export function isRequestSortBy(value: string): value is RequestSortBy {
+  return VALID_REQUEST_SORT_BY_SET.has(value);
+}
+
+export function getAvailableSortOptions(options: {
+  isAdmin: boolean;
+  visibility: RequestVisibilityMode;
+}): RequestSortOption[] {
+  const result: RequestSortOption[] = [
+    { key: 'createdAt', label: 'Created Date' },
+    { key: 'fulfilledAt', label: 'Fulfilled Date' },
+    { key: 'updatedAt', label: 'Updated Date' },
+    { key: 'title', label: 'Title' },
+    { key: 'status', label: 'Status' },
+  ];
+
+  if (options.isAdmin) {
+    result.push({ key: 'username', label: 'User' });
+  }
+
+  if (options.visibility === 'hidden') {
+    result.push({ key: 'hiddenAt', label: 'Hidden Date' });
+  }
+
+  return result;
+}
+
+export function normalizeSortByForContext(
+  sortBy: RequestSortBy,
+  options: { isAdmin?: boolean; visibility: RequestVisibilityMode },
+): RequestSortBy {
+  if (sortBy === 'hiddenAt' && options.visibility !== 'hidden') {
+    return DEFAULT_REQUEST_SORT_BY;
+  }
+  if (sortBy === 'username' && options.isAdmin === false) {
+    return DEFAULT_REQUEST_SORT_BY;
+  }
+  return sortBy;
+}
+
+export function toggleRequestSortDir(sortDir: RequestSortDir): RequestSortDir {
+  return sortDir === 'desc' ? 'asc' : 'desc';
+}
+
+export function formatSortDirLabel(sortDir: RequestSortDir): string {
+  return sortDir === 'desc' ? 'Desc' : 'Asc';
+}
 
 export type RequestFilterTab =
   | 'all'
@@ -243,16 +318,121 @@ export function canHideRequest(req: Pick<RequestDTO, 'counts'>): boolean {
   return req.counts.pending === 0 && req.counts.downloading === 0;
 }
 
+export function isDirectDownloadRequest(req: Pick<RequestDTO, 'origin'>): boolean {
+  return req.origin === 'direct';
+}
+
+export function canSelectRequestForBulkAction(
+  req: Pick<RequestDTO, 'counts' | 'hidden'>,
+  visibility: RequestVisibilityMode,
+): boolean {
+  if (visibility === 'hidden') {
+    return true;
+  }
+  return !req.hidden && canHideRequest(req);
+}
+
+export function getEligibleBulkRequestIds(
+  requests: readonly Pick<RequestDTO, 'id' | 'counts' | 'hidden'>[],
+  visibility: RequestVisibilityMode,
+): number[] {
+  const ids: number[] = [];
+  for (const req of requests) {
+    if (canSelectRequestForBulkAction(req, visibility)) {
+      ids.push(req.id);
+    }
+  }
+  return ids;
+}
+
+export function pruneSelectedRequestIds(
+  selectedIds: ReadonlySet<number>,
+  requests: readonly Pick<RequestDTO, 'id' | 'counts' | 'hidden'>[],
+  visibility: RequestVisibilityMode,
+): Set<number> {
+  if (selectedIds.size === 0) return new Set();
+  const eligible = new Set(getEligibleBulkRequestIds(requests, visibility));
+  const next = new Set<number>();
+  for (const id of selectedIds) {
+    if (eligible.has(id)) {
+      next.add(id);
+    }
+  }
+  return next;
+}
+
+export function formatBulkHideSummary(
+  res: Pick<BulkHideResponse, 'hiddenIds' | 'skippedIds'>,
+): BulkToastSummary {
+  const hiddenCount = res.hiddenIds.length;
+  const skippedCount = res.skippedIds.length;
+
+  if (hiddenCount > 0 && skippedCount > 0) {
+    const hidNoun = hiddenCount === 1 ? 'request' : 'requests';
+    const skipVerb = skippedCount === 1 ? 'it is' : 'they are';
+    return {
+      message: `Hid ${hiddenCount} ${hidNoun} (${skippedCount} skipped because ${skipVerb} active or unavailable)`,
+      variant: 'warning',
+    };
+  }
+  if (hiddenCount > 0) {
+    const hidNoun = hiddenCount === 1 ? 'request' : 'requests';
+    return {
+      message: `Hid ${hiddenCount} ${hidNoun}`,
+      variant: 'success',
+    };
+  }
+  if (skippedCount > 0) {
+    const skipVerb = skippedCount === 1 ? 'it is' : 'they are';
+    return {
+      message: `No requests hidden (${skippedCount} skipped because ${skipVerb} active or unavailable)`,
+      variant: 'warning',
+    };
+  }
+  return {
+    message: 'No requests were hidden',
+    variant: 'default',
+  };
+}
+
+export function formatBulkUnhideSummary(
+  res: Pick<BulkUnhideResponse, 'unhiddenIds'>,
+): BulkToastSummary {
+  const count = res.unhiddenIds.length;
+  if (count > 0) {
+    const noun = count === 1 ? 'request' : 'requests';
+    return {
+      message: `Restored ${count} ${noun}`,
+      variant: 'success',
+    };
+  }
+  return {
+    message: 'No hidden requests were restored',
+    variant: 'default',
+  };
+}
+
 export function buildRequestsListParams(options: {
   visibility: RequestVisibilityMode;
   activeTab: RequestFilterTab;
   page: number;
   pageSize: number;
+  sortBy?: RequestSortBy;
+  sortDir?: RequestSortDir;
+  isAdmin?: boolean;
 }): Record<string, string | number> {
+  const sortBy = normalizeSortByForContext(options.sortBy ?? DEFAULT_REQUEST_SORT_BY, {
+    visibility: options.visibility,
+    isAdmin: options.isAdmin,
+  });
+  const sortDir: RequestSortDir = options.sortDir ?? DEFAULT_REQUEST_SORT_DIR;
+
   const params: Record<string, string | number> = {
     page: options.page,
     pageSize: options.pageSize,
     visibility: options.visibility,
+    sortBy,
+    sortDir,
   };
   if (options.visibility === 'active') {
     const statusQuery = getRequestTabStatusQuery(options.activeTab);
@@ -338,7 +518,7 @@ export function formatFullTimestamp(
 }
 
 export function buildRequestTimeline(
-  req: Pick<RequestDTO, 'status' | 'createdAt' | 'updatedAt' | 'counts' | 'items'>,
+  req: Pick<RequestDTO, 'status' | 'createdAt' | 'updatedAt' | 'fulfilledAt' | 'counts' | 'items'>,
   options?: TimestampFormatOptions,
 ): RequestTimelineEvent[] {
   const events: RequestTimelineEvent[] = [];
@@ -351,7 +531,8 @@ export function buildRequestTimeline(
   let secondary: RequestTimelineEvent | null = null;
   switch (req.status) {
     case 'available': {
-      const fulfilledAt = findLatestResolvedAt(req.items, 'available') ?? req.updatedAt;
+      const fulfilledAt =
+        findLatestResolvedAt(req.items, 'available') ?? req.fulfilledAt ?? req.updatedAt;
       secondary = makeTimelineEvent('fulfilled', 'Fulfilled', fulfilledAt, 'success', options);
       break;
     }
@@ -359,7 +540,8 @@ export function buildRequestTimeline(
       const hasAvailable =
         req.counts.available > 0 || req.items.some((item) => item.status === 'available');
       if (hasAvailable) {
-        const fulfilledAt = findLatestResolvedAt(req.items, 'available') ?? req.updatedAt;
+        const fulfilledAt =
+          findLatestResolvedAt(req.items, 'available') ?? req.fulfilledAt ?? req.updatedAt;
         secondary = makeTimelineEvent('fulfilled', 'Fulfilled', fulfilledAt, 'success', options);
       } else {
         secondary = makeTimelineEvent('updated', 'Updated', req.updatedAt, 'muted', options);
