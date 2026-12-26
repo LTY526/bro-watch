@@ -12,8 +12,13 @@ import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
   lucideAlertTriangle,
+  lucideCheck,
+  lucideChevronRight,
   lucideCoins,
+  lucideCopy,
   lucideHistory,
+  lucideInfo,
+  lucideMail,
   lucidePencil,
   lucidePlus,
   lucideRefreshCw,
@@ -51,12 +56,14 @@ import type {
   UpdateUserCreditsResponse,
   UpdateUserPayload,
   UserDTO,
+  UserEmailDTO,
   UserResponse,
   UserRole,
   UsersListResponse,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import { CreditHistoryDialogComponent } from '../../layout/credit-history-dialog.component';
+import { formatEmailsForCopy, getUserEmails, summarizeUserEmails } from './users.utils';
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{2,64}$/;
 const MIN_PASSWORD_LENGTH = 8;
@@ -93,9 +100,17 @@ const MIN_PASSWORD_LENGTH = 8;
       lucideAlertCircle,
       lucideCoins,
       lucideHistory,
+      lucideMail,
+      lucideCopy,
+      lucideCheck,
+      lucideInfo,
+      lucideChevronRight,
       lucideX,
     }),
   ],
+  host: {
+    '(document:keydown.escape)': 'onEscape()',
+  },
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="space-y-5">
@@ -150,6 +165,7 @@ const MIN_PASSWORD_LENGTH = 8;
                 <tr hlmTr>
                   <th hlmTh class="px-4">User</th>
                   <th hlmTh class="px-4">Role</th>
+                  <th hlmTh class="px-4">Emails</th>
                   @if (creditsEnabled()) {
                     <th hlmTh class="px-4">Credits</th>
                   }
@@ -183,6 +199,31 @@ const MIN_PASSWORD_LENGTH = 8;
                       >
                         {{ u.role.toUpperCase() }}
                       </span>
+                    </td>
+                    <td hlmTd class="px-4">
+                      @let emailSummary = emailSummaryFor(u);
+                      @if (emailSummary.primaryEmail; as primary) {
+                        <button
+                          type="button"
+                          class="group -mx-2 inline-flex max-w-[240px] items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          [title]="'View registered emails for ' + u.username"
+                          (click)="openEmailsDialog(u)"
+                        >
+                          <ng-icon
+                            name="lucideMail"
+                            size="13"
+                            class="shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+                          />
+                          <span class="truncate font-mono text-foreground">{{ primary }}</span>
+                          @if (emailSummary.extraCount > 0) {
+                            <span hlmBadge variant="secondary" class="shrink-0 font-mono text-[10px]">
+                              +{{ emailSummary.extraCount }}
+                            </span>
+                          }
+                        </button>
+                      } @else {
+                        <span class="text-xs text-muted-foreground">None</span>
+                      }
                     </td>
                     @if (creditsEnabled()) {
                       <td hlmTd class="px-4">
@@ -323,6 +364,33 @@ const MIN_PASSWORD_LENGTH = 8;
                   {{ u.role.toUpperCase() }}
                 </span>
               </div>
+
+              @let mobileEmails = emailSummaryFor(u);
+              @if (mobileEmails.primaryEmail; as primary) {
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/35 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/65 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  (click)="openEmailsDialog(u)"
+                >
+                  <span class="flex min-w-0 items-center gap-2">
+                    <ng-icon name="lucideMail" size="13" class="shrink-0 text-muted-foreground" />
+                    <span class="truncate font-mono text-foreground">{{ primary }}</span>
+                  </span>
+                  <span class="flex shrink-0 items-center gap-1.5">
+                    @if (mobileEmails.extraCount > 0) {
+                      <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                        +{{ mobileEmails.extraCount }}
+                      </span>
+                    }
+                    <ng-icon name="lucideChevronRight" size="13" class="text-muted-foreground" />
+                  </span>
+                </button>
+              } @else {
+                <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <ng-icon name="lucideMail" size="12" class="shrink-0 opacity-70" />
+                  <span>No registered emails</span>
+                </div>
+              }
 
               <div class="flex flex-wrap items-center gap-2">
                 @if (creditsEnabled()) {
@@ -854,6 +922,154 @@ const MIN_PASSWORD_LENGTH = 8;
       [userLabel]="ledgerUser()?.username ?? null"
       (closed)="closeLedgerDialog()"
     />
+
+    <!-- Registered Emails Dialog -->
+    @if (emailsUser(); as target) {
+      @let targetEmails = emailsFor(target);
+      <div
+        class="fixed inset-0 z-50 flex items-end justify-center bg-black/60 backdrop-blur-xs sm:items-center sm:p-4"
+        (click)="closeEmailsDialog()"
+      >
+        <div
+          class="flex max-h-[min(92dvh,calc(100dvh-env(safe-area-inset-top,0px)-1rem))] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:max-h-[85vh] sm:rounded-2xl sm:pb-0"
+          role="dialog"
+          aria-modal="true"
+          [attr.aria-label]="'Registered emails for ' + target.username"
+          (click)="$event.stopPropagation()"
+        >
+          <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
+
+          <div class="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-foreground"
+              >
+                <ng-icon name="lucideMail" size="15" />
+              </span>
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <h2 class="truncate text-base font-semibold">Registered Emails</h2>
+                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                    {{ targetEmails.length }}
+                  </span>
+                </div>
+                <p class="truncate text-xs text-muted-foreground">
+                  Saved notification addresses for <span class="font-medium text-foreground">{{ target.username }}</span>
+                </p>
+              </div>
+            </div>
+            <button
+              hlmBtn
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Close dialog"
+              (click)="closeEmailsDialog()"
+            >
+              <ng-icon name="lucideX" size="16" />
+            </button>
+          </div>
+
+          <div class="flex-1 space-y-4 overflow-y-auto p-5">
+            @if (!emailEnabled()) {
+              <div
+                hlmAlert
+                class="border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+              >
+                <ng-icon name="lucideInfo" size="15" class="shrink-0" />
+                <p hlmAlertDescription class="text-xs leading-relaxed text-current">
+                  Outbound email notifications are currently disabled in Settings. Saved addresses remain visible here.
+                </p>
+              </div>
+            }
+
+            @if (targetEmails.length === 0) {
+              <div class="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-7 text-center">
+                <div class="text-sm font-medium text-foreground">No registered email addresses</div>
+                <p class="mt-1 text-xs text-muted-foreground">
+                  {{ target.username }} has not saved any notification emails yet.
+                </p>
+              </div>
+            } @else {
+              <div class="divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+                @for (item of targetEmails; track item.id) {
+                  <div class="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="break-all font-mono text-xs font-semibold text-foreground">
+                          {{ item.email }}
+                        </span>
+                        @if (item.label) {
+                          <span hlmBadge variant="outline" class="text-[10px]">
+                            {{ item.label }}
+                          </span>
+                        }
+                        @if (item.isDefault) {
+                          <span
+                            hlmBadge
+                            variant="secondary"
+                            class="accent-tint-bg accent-text font-mono text-[10px]"
+                          >
+                            DEFAULT
+                          </span>
+                        }
+                        @if (target.role === 'admin' && item.receiveAdminAlerts) {
+                          <span hlmBadge variant="outline" class="font-mono text-[10px]">
+                            ADMIN ALERTS
+                          </span>
+                        }
+                      </div>
+                      <div class="text-[11px] text-muted-foreground">
+                        Added {{ formatTimestamp(item.createdAt) }}
+                      </div>
+                    </div>
+
+                    <div class="flex shrink-0 items-center justify-end">
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        (click)="copyEmail(item.email)"
+                      >
+                        <ng-icon
+                          [name]="copiedEmailKey() === item.email ? 'lucideCheck' : 'lucideCopy'"
+                          size="13"
+                        />
+                        {{ copiedEmailKey() === item.email ? 'Copied' : 'Copy' }}
+                      </button>
+                    </div>
+                  </div>
+                }
+              </div>
+            }
+          </div>
+
+          <div class="flex items-center justify-between gap-2 border-t border-border px-5 py-3">
+            @if (targetEmails.length > 1) {
+              <button
+                hlmBtn
+                type="button"
+                variant="ghost"
+                size="sm"
+                (click)="copyAllEmails(target)"
+              >
+                <ng-icon
+                  [name]="copiedEmailKey() === '__all__' ? 'lucideCheck' : 'lucideCopy'"
+                  size="13"
+                />
+                {{ copiedEmailKey() === '__all__' ? 'Copied All' : 'Copy All' }}
+              </button>
+            } @else {
+              <span></span>
+            }
+            <button hlmBtn type="button" variant="outline" (click)="closeEmailsDialog()">
+              Close
+            </button>
+          </div>
+        </div>
+      </div>
+    }
   `,
 })
 export class UsersComponent implements OnInit {
@@ -864,6 +1080,7 @@ export class UsersComponent implements OnInit {
   private readonly toast = inject(ToastService);
 
   protected readonly creditsEnabled = this.downloadsStore.creditsEnabled;
+  protected readonly emailEnabled = this.auth.emailEnabled;
   protected readonly adjustPresets: readonly number[] = [-5, -1, 1, 5, 10];
 
   protected readonly users = signal<UserDTO[]>([]);
@@ -898,6 +1115,9 @@ export class UsersComponent implements OnInit {
   protected readonly savingOverride = signal<boolean>(false);
 
   protected readonly ledgerUser = signal<UserDTO | null>(null);
+  protected readonly emailsUser = signal<UserDTO | null>(null);
+  protected readonly copiedEmailKey = signal<string | null>(null);
+  private copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   protected readonly adminCount = computed(
     () => this.users().filter((u) => u.role === 'admin').length,
@@ -937,6 +1157,11 @@ export class UsersComponent implements OnInit {
     try {
       const res = await this.api.get<UsersListResponse>('/api/users');
       this.users.set(res.users);
+      const currentEmailsUser = this.emailsUser();
+      if (currentEmailsUser) {
+        const refreshed = res.users.find((u) => u.id === currentEmailsUser.id) ?? null;
+        this.emailsUser.set(refreshed);
+      }
     } catch (err) {
       this.loadError.set(err instanceof ApiError ? err.message : 'Unable to fetch users.');
     } finally {
@@ -1209,6 +1434,69 @@ export class UsersComponent implements OnInit {
 
   protected closeLedgerDialog(): void {
     this.ledgerUser.set(null);
+  }
+
+  protected emailSummaryFor(user: UserDTO) {
+    return summarizeUserEmails(user);
+  }
+
+  protected emailsFor(user: UserDTO): UserEmailDTO[] {
+    return getUserEmails(user);
+  }
+
+  protected openEmailsDialog(user: UserDTO): void {
+    this.copiedEmailKey.set(null);
+    this.emailsUser.set(user);
+  }
+
+  protected closeEmailsDialog(): void {
+    this.emailsUser.set(null);
+    this.copiedEmailKey.set(null);
+    if (this.copyResetTimer !== null) {
+      clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = null;
+    }
+  }
+
+  protected onEscape(): void {
+    if (this.emailsUser()) {
+      this.closeEmailsDialog();
+    }
+  }
+
+  protected async copyEmail(email: string): Promise<void> {
+    await this.copyText(email, email, `Copied ${email}`);
+  }
+
+  protected async copyAllEmails(user: UserDTO): Promise<void> {
+    const emails = getUserEmails(user);
+    if (emails.length === 0) return;
+    await this.copyText(
+      formatEmailsForCopy(emails),
+      '__all__',
+      `Copied ${emails.length} email addresses`,
+    );
+  }
+
+  private async copyText(text: string, key: string, toastMessage: string): Promise<void> {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        this.copiedEmailKey.set(key);
+        if (this.copyResetTimer !== null) {
+          clearTimeout(this.copyResetTimer);
+        }
+        this.copyResetTimer = setTimeout(() => {
+          this.copiedEmailKey.set(null);
+          this.copyResetTimer = null;
+        }, 1800);
+        this.toast.success(toastMessage);
+      } else {
+        this.toast.error('Clipboard is unavailable in this browser context.');
+      }
+    } catch {
+      this.toast.error('Failed to copy to clipboard.');
+    }
   }
 
   protected formatDelta(delta: number): string {
