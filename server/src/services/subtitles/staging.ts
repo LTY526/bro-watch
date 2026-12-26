@@ -288,7 +288,13 @@ export function writeSubtitleNextToVideoSync(
         if (code === 'EEXIST') {
           continue;
         }
-        if (code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EACCES') {
+        if (
+          code === 'EPERM' ||
+          code === 'ENOTSUP' ||
+          code === 'EOPNOTSUPP' ||
+          code === 'ENOSYS' ||
+          code === 'EACCES'
+        ) {
           if (safeLstat(candidatePath)) {
             continue;
           }
@@ -455,7 +461,13 @@ export function moveStagedSubtitleNextToVideoSync(
           throw copyErr;
         }
       }
-      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'ENOSYS' || code === 'EACCES') {
+      if (
+        code === 'EPERM' ||
+        code === 'ENOTSUP' ||
+        code === 'EOPNOTSUPP' ||
+        code === 'ENOSYS' ||
+        code === 'EACCES'
+      ) {
         if (safeLstat(candidatePath)) {
           continue;
         }

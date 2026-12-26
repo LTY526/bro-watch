@@ -26,6 +26,11 @@ import type {
   SubtitleSearchQuery,
 } from '../src/services/subtitles/provider';
 import { SubtitlesService } from '../src/services/subtitles/service';
+import {
+  moveStagedSubtitleNextToVideoSync,
+  writeSubtitleNextToVideoSync,
+  writeSubtitleToStagingSync,
+} from '../src/services/subtitles/staging';
 
 function makeCandidate(overrides: Partial<SubtitleCandidateDTO> = {}): SubtitleCandidateDTO {
   return {
@@ -480,5 +485,50 @@ describe('SubtitlesService: Naming, Targets, Serialized No-Clobber Writes & Batc
     } finally {
       db.close();
     }
+  });
+
+  test('subtitle write and staged move fall back to rename when FUSE/rclone linkSync throws EOPNOTSUPP', () => {
+    const movieDir = path.join(moviesRoot, 'Rclone Movie (2025)');
+    mkdirSync(movieDir, { recursive: true });
+    const videoPath = path.join(movieDir, 'Rclone Movie (2025).mkv');
+    writeFileSync(videoPath, 'video');
+
+    const eopnotsuppLink = () => {
+      throw Object.assign(new Error('Operation not supported'), { code: 'EOPNOTSUPP' });
+    };
+
+    const written = writeSubtitleNextToVideoSync({
+      videoPath,
+      language: 'en',
+      extension: '.srt',
+      bytes: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nDirect\n', 'utf8'),
+      mediaRoots: [moviesRoot, tvRoot],
+      fsOps: { linkSync: eopnotsuppLink },
+    });
+    expect(written.filename).toBe('Rclone Movie (2025).en.srt');
+    expect(readFileSync(written.finalPath, 'utf8')).toContain('Direct');
+
+    const stagedPath = writeSubtitleToStagingSync({
+      mountRoot: moviesRoot,
+      downloadId: 77,
+      provider: 'opensubtitles',
+      providerFileId: '9001',
+      language: 'en',
+      extension: '.srt',
+      bytes: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nStaged\n', 'utf8'),
+      mediaRoots: [moviesRoot, tvRoot],
+    });
+
+    const moved = moveStagedSubtitleNextToVideoSync({
+      stagedPath,
+      finalVideoPath: videoPath,
+      language: 'en',
+      extension: '.srt',
+      mediaRoots: [moviesRoot, tvRoot],
+      fsOps: { linkSync: eopnotsuppLink },
+    });
+    expect(moved.filename).toBe('Rclone Movie (2025).2.en.srt');
+    expect(readFileSync(moved.finalPath, 'utf8')).toContain('Staged');
+    expect(existsSync(stagedPath)).toBe(false);
   });
 });
