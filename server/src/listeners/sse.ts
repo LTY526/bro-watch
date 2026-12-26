@@ -5,7 +5,7 @@ import {
   getSessionUser,
   type AuthVariables,
 } from '../auth';
-import type { UserRole } from '../db';
+import type { RequestOrigin, UserRole } from '../db';
 import type { AppEventMap, AppEventName, DomainEventBus } from '../events/bus';
 
 export const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
@@ -329,8 +329,28 @@ export class SseBroker {
       if (client.channel === 'user_requests') {
         if (!isRequestEvent) continue;
         const targetUserId = (payload as { userId?: number }).userId;
-        if (client.role !== 'admin' && targetUserId !== client.userId) {
-          continue;
+        if (client.role !== 'admin') {
+          if (targetUserId !== client.userId) {
+            continue;
+          }
+          let origin = (payload as { origin?: RequestOrigin }).origin;
+          if (origin === undefined) {
+            const reqId = (payload as { requestId?: number }).requestId;
+            if (typeof reqId === 'number') {
+              try {
+                origin = this.db
+                  .query<{ origin: RequestOrigin }, [number]>(
+                    'SELECT origin FROM requests WHERE id = ?',
+                  )
+                  .get(reqId)?.origin;
+              } catch {
+                origin = undefined;
+              }
+            }
+          }
+          if (origin === 'direct') {
+            continue;
+          }
         }
         if (!userFrame) {
           userFrame = formatSseEvent(event, sanitizeUserRequestPayload(event, payload));

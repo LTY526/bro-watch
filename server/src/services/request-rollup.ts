@@ -4,6 +4,7 @@ import {
   type FulfillmentMode,
   type MediaType,
   type RequestItemRow,
+  type RequestOrigin,
   type RequestRow,
   type RequestStatus,
   type UserRole,
@@ -53,6 +54,7 @@ export type RequestCounts = {
 export interface RequestRollup {
   requestId: number;
   userId: number;
+  origin: RequestOrigin;
   status: RequestStatus;
   fulfillmentMode: FulfillmentMode | null;
   version: number;
@@ -91,7 +93,7 @@ export function countHiddenRequestsForUser(
       `SELECT COUNT(*) AS count
        FROM user_hidden_requests uhr
        INNER JOIN requests r ON r.id = uhr.request_id
-       WHERE uhr.user_id = ? AND r.user_id = ?`,
+       WHERE uhr.user_id = ? AND r.user_id = ? AND r.origin = 'request'`,
     )
     .get(userId, userId);
   return Number(row?.count ?? 0);
@@ -100,16 +102,32 @@ export function countHiddenRequestsForUser(
 export function emitAutoUnhideEvents(
   db: Database,
   eventBus: DomainEventBus,
-  rollups: readonly Pick<RequestRollup, 'requestId' | 'unhiddenUserIds'>[],
+  rollups: readonly Pick<RequestRollup, 'requestId' | 'unhiddenUserIds' | 'origin'>[],
 ): void {
   const emitted = new Set<string>();
+  const roleCache = new Map<number, UserRole | null>();
+  const getRole = (userId: number): UserRole | null => {
+    if (!roleCache.has(userId)) {
+      const row = db
+        .query<{ role: UserRole }, [number]>('SELECT role FROM users WHERE id = ?')
+        .get(userId);
+      roleCache.set(userId, row?.role ?? null);
+    }
+    return roleCache.get(userId) ?? null;
+  };
+
   for (const rollup of rollups) {
     if (rollup.unhiddenUserIds.length === 0) continue;
     for (const userId of rollup.unhiddenUserIds) {
+      const role = getRole(userId);
+      if (!role) continue;
+      if (rollup.origin === 'direct' && role !== 'admin') {
+        continue;
+      }
       const key = `${rollup.requestId}:${userId}`;
       if (emitted.has(key)) continue;
       emitted.add(key);
-      const hiddenCount = countHiddenRequestsForUser(db, userId);
+      const hiddenCount = countHiddenRequestsForUser(db, userId, role);
       eventBus.emit('request.visibility_updated', {
         userId,
         requestId: rollup.requestId,
@@ -397,6 +415,7 @@ export function recomputeRequestSummary(
     return {
       requestId,
       userId: reqRow.user_id,
+      origin: reqRow.origin,
       status: reqRow.status,
       fulfillmentMode: reqRow.fulfillment_mode,
       version: reqRow.version,
@@ -417,6 +436,7 @@ export function recomputeRequestSummary(
   return {
     requestId,
     userId: reqRow.user_id,
+    origin: reqRow.origin,
     status: calculated.status,
     fulfillmentMode: calculated.fulfillmentMode,
     version: nextVersion,

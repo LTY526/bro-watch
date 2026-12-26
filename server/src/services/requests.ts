@@ -943,6 +943,7 @@ export class RequestsService {
            FROM request_items ri
            INNER JOIN requests r ON r.id = ri.request_id
            WHERE r.user_id = ?
+             AND r.origin = 'request'
              AND LOWER(r.imdb_id) = LOWER(?)
              AND ri.status IN ('pending', 'queued', 'downloading', 'available')`,
         )
@@ -1184,7 +1185,7 @@ export class RequestsService {
     let rows: RequestWithUserRow[];
 
     if (visibility === 'hidden') {
-      const hiddenWhere = isAdmin ? '' : 'WHERE r.user_id = ?';
+      const hiddenWhere = isAdmin ? '' : "WHERE r.user_id = ? AND r.origin = 'request'";
       const hiddenParams: number[] = isAdmin ? [actor.id] : [actor.id, actor.id];
 
       const countRow = this.db
@@ -1217,6 +1218,7 @@ export class RequestsService {
 
       if (!isAdmin) {
         whereClauses.push('r.user_id = ?');
+        whereClauses.push("r.origin = 'request'");
         whereParams.push(actor.id);
       }
       if (statuses) {
@@ -1264,6 +1266,7 @@ export class RequestsService {
             `SELECT r.status, COUNT(*) AS count
              FROM requests r
              WHERE r.user_id = ?
+               AND r.origin = 'request'
                AND NOT EXISTS (
                  SELECT 1 FROM user_hidden_requests uhr
                  WHERE uhr.user_id = ? AND uhr.request_id = r.id
@@ -1345,7 +1348,7 @@ export class RequestsService {
     }
 
     const isAdmin = actor.role === 'admin';
-    if (!isAdmin && req.user_id !== actor.id) {
+    if (!isAdmin && (req.user_id !== actor.id || req.origin !== 'request')) {
       throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
     }
 
@@ -1370,8 +1373,8 @@ export class RequestsService {
     const now = this.now();
     const outcome = withImmediateTx(this.db, () => {
       const req = this.db
-        .query<Pick<RequestRow, 'id' | 'user_id' | 'status'>, [number]>(
-          'SELECT id, user_id, status FROM requests WHERE id = ?',
+        .query<Pick<RequestRow, 'id' | 'user_id' | 'status' | 'origin'>, [number]>(
+          'SELECT id, user_id, status, origin FROM requests WHERE id = ?',
         )
         .get(requestId);
 
@@ -1379,7 +1382,7 @@ export class RequestsService {
         throw new RequestError('NOT_FOUND', 'Request not found', 404);
       }
 
-      if (actor.role !== 'admin' && req.user_id !== actor.id) {
+      if (actor.role !== 'admin' && (req.user_id !== actor.id || req.origin !== 'request')) {
         throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
       }
 
@@ -1432,8 +1435,8 @@ export class RequestsService {
   unhideRequest(actor: AuthUser, requestId: number): RequestVisibilityResult {
     const outcome = withImmediateTx(this.db, () => {
       const req = this.db
-        .query<Pick<RequestRow, 'id' | 'user_id'>, [number]>(
-          'SELECT id, user_id FROM requests WHERE id = ?',
+        .query<Pick<RequestRow, 'id' | 'user_id' | 'origin'>, [number]>(
+          'SELECT id, user_id, origin FROM requests WHERE id = ?',
         )
         .get(requestId);
 
@@ -1441,7 +1444,7 @@ export class RequestsService {
         throw new RequestError('NOT_FOUND', 'Request not found', 404);
       }
 
-      if (actor.role !== 'admin' && req.user_id !== actor.id) {
+      if (actor.role !== 'admin' && (req.user_id !== actor.id || req.origin !== 'request')) {
         throw new RequestError('FORBIDDEN', 'You do not have access to this request', 403);
       }
 
@@ -1480,14 +1483,14 @@ export class RequestsService {
     const outcome = withImmediateTx(this.db, () => {
       const placeholders = uniqueIds.map(() => '?').join(', ');
       const reqRows = this.db
-        .query<Pick<RequestRow, 'id' | 'user_id' | 'status'>, number[]>(
-          `SELECT id, user_id, status FROM requests WHERE id IN (${placeholders})`,
+        .query<Pick<RequestRow, 'id' | 'user_id' | 'status' | 'origin'>, number[]>(
+          `SELECT id, user_id, status, origin FROM requests WHERE id IN (${placeholders})`,
         )
         .all(...uniqueIds);
       const reqById = new Map(reqRows.map((row) => [row.id, row]));
 
       const authorizedIds = reqRows
-        .filter((row) => isAdmin || row.user_id === actor.id)
+        .filter((row) => isAdmin || (row.user_id === actor.id && row.origin === 'request'))
         .map((row) => row.id);
 
       const itemsByReq = new Map<
@@ -1524,7 +1527,7 @@ export class RequestsService {
 
       for (const id of uniqueIds) {
         const req = reqById.get(id);
-        if (!req || (!isAdmin && req.user_id !== actor.id)) {
+        if (!req || (!isAdmin && (req.user_id !== actor.id || req.origin !== 'request'))) {
           skippedIds.push(id);
           continue;
         }
@@ -1580,7 +1583,7 @@ export class RequestsService {
             .all(...uniqueIds)
         : this.db
             .query<{ id: number }, [number, ...number[]]>(
-              `SELECT id FROM requests WHERE user_id = ? AND id IN (${placeholders})`,
+              `SELECT id FROM requests WHERE user_id = ? AND origin = 'request' AND id IN (${placeholders})`,
             )
             .all(actor.id, ...uniqueIds);
       const authorizedSet = new Set(authorizedRows.map((row) => row.id));
@@ -2084,6 +2087,7 @@ export class RequestsService {
       this.eventBus.emit('request.fulfilled', {
         requestId,
         userId: txOutcome.userId,
+        origin: txOutcome.rollup.origin,
         itemIds: fulfilledItemIds,
         method,
         triggerJellyfinRefresh: Boolean(
@@ -2097,6 +2101,7 @@ export class RequestsService {
       this.eventBus.emit('request.declined', {
         requestId,
         userId: txOutcome.userId,
+        origin: txOutcome.rollup.origin,
         itemIds: txOutcome.declinedItemIds,
         reason: txOutcome.declineReasons[0] ?? null,
       });
@@ -2105,6 +2110,7 @@ export class RequestsService {
     this.eventBus.emit('request.updated', {
       requestId,
       userId: txOutcome.userId,
+      origin: txOutcome.rollup.origin,
       status: finalRequest.status,
       counts: { ...finalRequest.counts },
     });
@@ -2150,6 +2156,7 @@ export class RequestsService {
           this.eventBus.emit('request.fulfilled', {
             requestId: entry.rollup.requestId,
             userId: entry.rollup.userId,
+            origin: entry.rollup.origin,
             itemIds,
             method: 'download',
           });
@@ -2157,6 +2164,7 @@ export class RequestsService {
         this.eventBus.emit('request.updated', {
           requestId: entry.rollup.requestId,
           userId: entry.rollup.userId,
+          origin: entry.rollup.origin,
           status: entry.rollup.status,
           counts: { ...entry.rollup.counts },
         });
@@ -2347,6 +2355,7 @@ export class RequestsService {
     this.eventBus.emit('request.updated', {
       requestId,
       userId: outcome.userId,
+      origin: outcome.rollup.origin,
       status: outcome.rollup.status,
       counts: { ...outcome.rollup.counts },
     });
@@ -2365,7 +2374,7 @@ export class RequestsService {
 
     const isAdmin = actor.role === 'admin';
     if (!isAdmin) {
-      if (existing.user_id !== actor.id) {
+      if (existing.user_id !== actor.id || existing.origin !== 'request') {
         throw new RequestError('FORBIDDEN', 'You can only cancel your own requests', 403);
       }
 
@@ -2410,6 +2419,7 @@ export class RequestsService {
       this.eventBus.emit('request.updated', {
         requestId,
         userId: outcome.userId,
+        origin: outcome.rollup.origin,
         status: outcome.rollup.status,
         counts: { ...outcome.rollup.counts },
       });
@@ -2541,6 +2551,7 @@ export class RequestsService {
     this.eventBus.emit('request.updated', {
       requestId,
       userId: outcome.userId,
+      origin: outcome.rollup.origin,
       status: outcome.rollup.status,
       counts: { ...outcome.rollup.counts },
     });

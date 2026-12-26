@@ -1,3 +1,4 @@
+import type { RequestOrigin } from '../db';
 import { sanitizeErrorMessage } from '../security/redact';
 import type { CreditSummaryDTO } from '../services/credits';
 import type { NotificationDTO } from '../services/notifications';
@@ -7,12 +8,14 @@ export interface AppEventMap {
   'request.created': {
     requestId: number;
     userId: number;
+    origin?: RequestOrigin;
     title: string;
     mediaType?: 'movie' | 'series';
   };
   'request.updated': {
     requestId: number;
     userId: number;
+    origin?: RequestOrigin;
     status: string;
     counts?: Record<string, number>;
   };
@@ -26,6 +29,7 @@ export interface AppEventMap {
   'request.fulfilled': {
     requestId: number;
     userId: number;
+    origin?: RequestOrigin;
     itemIds: number[];
     method: 'download' | 'external' | 'mixed';
     triggerJellyfinRefresh?: boolean;
@@ -34,6 +38,7 @@ export interface AppEventMap {
   'request.declined': {
     requestId: number;
     userId: number;
+    origin?: RequestOrigin;
     itemIds: number[];
     reason?: string | null;
   };

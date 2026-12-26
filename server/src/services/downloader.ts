@@ -547,6 +547,7 @@ export class DownloadManager {
       this.eventBus.emit('request.updated', {
         requestId: rollup.requestId,
         userId: rollup.userId,
+        origin: rollup.origin,
         status: rollup.status,
         counts: rollup.counts,
       });
@@ -593,6 +594,7 @@ export class DownloadManager {
         this.eventBus.emit('request.fulfilled', {
           requestId: entry.rollup.requestId,
           userId: entry.rollup.userId,
+          origin: entry.rollup.origin,
           itemIds,
           method: 'download',
         });
@@ -600,6 +602,7 @@ export class DownloadManager {
       this.eventBus.emit('request.updated', {
         requestId: entry.rollup.requestId,
         userId: entry.rollup.userId,
+        origin: entry.rollup.origin,
         status: entry.rollup.status,
         counts: entry.rollup.counts,
       });
