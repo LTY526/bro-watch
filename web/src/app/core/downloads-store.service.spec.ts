@@ -179,6 +179,7 @@ function createHarness(options: {
   const createdSources: MockEventSource[] = [];
   const getCalls: string[] = [];
   const postCalls: string[] = [];
+  const postBodies: Array<{ path: string; body: unknown }> = [];
   const deleteCalls: string[] = [];
   let dlCallIdx = 0;
   let reqCallIdx = 0;
@@ -256,8 +257,9 @@ function createHarness(options: {
       }
       throw new Error(`Unexpected GET ${path}`);
     },
-    async post<T>(path: string): Promise<T> {
+    async post<T>(path: string, body?: unknown): Promise<T> {
       postCalls.push(path);
+      postBodies.push({ path, body });
       if (path === '/api/notifications/read-all') {
         const res: MarkAllNotificationsReadResponse = {
           markedCount: 2,
@@ -265,6 +267,25 @@ function createHarness(options: {
           readAt: 1_700_000_500_000,
         };
         return res as T;
+      }
+      if (path === '/api/requests/bulk-hide') {
+        const ids = Array.isArray((body as { requestIds?: unknown })?.requestIds)
+          ? ((body as { requestIds: number[] }).requestIds)
+          : [];
+        return {
+          hiddenIds: ids.filter((id) => id !== 33),
+          skippedIds: ids.filter((id) => id === 33),
+          hiddenCount: ids.filter((id) => id !== 33).length,
+        } as T;
+      }
+      if (path === '/api/requests/bulk-unhide') {
+        const ids = Array.isArray((body as { requestIds?: unknown })?.requestIds)
+          ? ((body as { requestIds: number[] }).requestIds)
+          : [];
+        return {
+          unhiddenIds: ids,
+          hiddenCount: 0,
+        } as T;
       }
       const hideMatch = /^\/api\/requests\/(\d+)\/hide$/.exec(path);
       if (hideMatch) {
@@ -322,6 +343,7 @@ function createHarness(options: {
     createdSources,
     getCalls,
     postCalls,
+    postBodies,
     deleteCalls,
   };
 }
@@ -824,6 +846,86 @@ describe('DownloadsStoreService', () => {
 
     store.syncForUser(null);
     expect(store.hiddenRequestCount()).toBe(0);
+  });
+
+  it('removes all bulk requestIds from active cache on request.visibility_updated SSE event', async () => {
+    const req1 = makeRequest({ id: 31, status: 'available' });
+    const req2 = makeRequest({ id: 32, status: 'available' });
+    const req3 = makeRequest({ id: 33, status: 'pending' });
+
+    const { store, createdSources } = createHarness({
+      requestsResponses: [[req1, req2, req3]],
+      hiddenCounts: [0],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+    expect(store.requests().map((r) => r.id)).toEqual([31, 32, 33]);
+
+    const es = createdSources[0];
+    es.emitOpen();
+
+    es.emitEvent('request.visibility_updated', {
+      userId: 2,
+      requestId: 31,
+      requestIds: [31, 32],
+      hidden: true,
+      hiddenCount: 2,
+    });
+
+    expect(store.hiddenRequestCount()).toBe(2);
+    expect(store.requests().map((r) => r.id)).toEqual([33]);
+
+    store.disconnect(true);
+  });
+
+  it('calls POST /api/requests/bulk-hide and /bulk-unhide, updating active cache, hiddenCount, and requestsRevision', async () => {
+    const req1 = makeRequest({ id: 31, status: 'available' });
+    const req2 = makeRequest({ id: 32, status: 'available' });
+    const req3 = makeRequest({ id: 33, status: 'pending' });
+
+    const { store, postBodies } = createHarness({
+      requestsResponses: [
+        [req1, req2, req3],
+        [req1, req2, req3],
+      ],
+      hiddenCounts: [0, 0],
+    });
+
+    store.syncForUser({ id: 2, username: 'alex', role: 'user' });
+    await flushMicrotasks();
+
+    const rev0 = store.requestsRevision();
+    const hideRes = await store.bulkHideRequests([31, 32, 33]);
+    expect(postBodies[0]).toEqual({
+      path: '/api/requests/bulk-hide',
+      body: { requestIds: [31, 32, 33] },
+    });
+    expect(hideRes).toEqual({
+      hiddenIds: [31, 32],
+      skippedIds: [33],
+      hiddenCount: 2,
+    });
+    expect(store.requests().map((r) => r.id)).toEqual([33]);
+    expect(store.hiddenRequestCount()).toBe(2);
+    expect(store.requestsRevision()).toBe(rev0 + 1);
+
+    const rev1 = store.requestsRevision();
+    const unhideRes = await store.bulkUnhideRequests([31, 32]);
+    await flushMicrotasks();
+    expect(postBodies[1]).toEqual({
+      path: '/api/requests/bulk-unhide',
+      body: { requestIds: [31, 32] },
+    });
+    expect(unhideRes).toEqual({
+      unhiddenIds: [31, 32],
+      hiddenCount: 0,
+    });
+    expect(store.hiddenRequestCount()).toBe(0);
+    expect(store.requestsRevision()).toBe(rev1 + 1);
+    expect(store.requests().map((r) => r.id)).toEqual([31, 32, 33]);
+
+    store.disconnect(true);
   });
 
   it('records lastCompletedDownload with resolved imdbId from active downloads on download.completed SSE', async () => {

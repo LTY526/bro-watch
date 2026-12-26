@@ -1,13 +1,16 @@
 import type {
   BatchConfidence,
+  BatchDownloadResponse,
   BatchMatchEpisodeResult,
   CatalogMediaType,
   CollisionPolicy,
+  DownloadResponse,
   EnqueueDownloadPayload,
   FulfillAction,
   FulfillDispositionPayload,
   FulfillRequestPayload,
   ParsedStreamDTO,
+  RequestOrigin,
   SourcePickerPreferencesDTO,
   SourcePickerResolution,
   SourcePickerSortOrder,
@@ -557,6 +560,70 @@ export function buildFulfillRequestPayload(
   };
 }
 
+export interface DirectDownloadToastSummary {
+  message: string;
+  detail?: string;
+}
+
+export function formatSingleDirectDownloadToast(
+  title: string,
+  res: Pick<DownloadResponse, 'download' | 'request'>,
+): DirectDownloadToastSummary {
+  const message = `Queued ${title} for download`;
+  if (res.request) {
+    if (res.request.origin === 'direct') {
+      return { message, detail: 'Tracked in Requests' };
+    }
+    return { message, detail: 'Linked to pending request' };
+  }
+  if (res.download.requestId != null) {
+    return { message, detail: 'Linked to pending request' };
+  }
+  return { message };
+}
+
+export function formatBatchDirectDownloadToast(
+  itemCount: number,
+  res: Pick<BatchDownloadResponse, 'downloads' | 'requests'>,
+): DirectDownloadToastSummary {
+  const message = `Queued ${itemCount} episode download${itemCount === 1 ? '' : 's'}`;
+  const originByRequestId = new Map<number, RequestOrigin>();
+  for (const req of res.requests ?? []) {
+    if (req.origin) {
+      originByRequestId.set(req.id, req.origin);
+    }
+  }
+
+  let linkedUserCount = 0;
+  let directTrackedCount = 0;
+  for (const dl of res.downloads ?? []) {
+    if (dl.requestId == null) continue;
+    const origin = originByRequestId.get(dl.requestId);
+    if (origin === 'direct') {
+      directTrackedCount += 1;
+    } else {
+      linkedUserCount += 1;
+    }
+  }
+
+  if (linkedUserCount > 0 && directTrackedCount > 0) {
+    return {
+      message,
+      detail: `Linked ${linkedUserCount} to pending request${linkedUserCount === 1 ? '' : 's'} · ${directTrackedCount} tracked directly`,
+    };
+  }
+  if (linkedUserCount > 0) {
+    return {
+      message,
+      detail: `Linked ${linkedUserCount} to pending request${linkedUserCount === 1 ? '' : 's'}`,
+    };
+  }
+  if (directTrackedCount > 0) {
+    return { message, detail: 'Tracked in Requests' };
+  }
+  return { message };
+}
+
 export function buildDirectDownloadPayloads(
   rows: readonly BatchReviewRow[],
   options: {
@@ -564,6 +631,7 @@ export function buildDirectDownloadPayloads(
     imdbId: string;
     title: string;
     year?: string | null;
+    posterUrl?: string | null;
     destinationDir: string;
     useJellyfinNaming: boolean;
     smartNaming?: boolean;
@@ -571,6 +639,10 @@ export function buildDirectDownloadPayloads(
     subtitlesByEpisode?: ReadonlyMap<string, readonly SubtitleSelectionInput[]>;
   },
 ): EnqueueDownloadPayload[] {
+  const normalizedPosterUrl =
+    typeof options.posterUrl === 'string' && options.posterUrl.trim().length > 0
+      ? options.posterUrl.trim()
+      : null;
   const payloads: EnqueueDownloadPayload[] = [];
   for (const row of rows) {
     if (row.action !== 'download' || !row.selectedStream?.url) continue;
@@ -582,6 +654,7 @@ export function buildDirectDownloadPayloads(
       imdbId: options.imdbId,
       title: options.title,
       year: options.year ?? null,
+      ...(normalizedPosterUrl ? { posterUrl: normalizedPosterUrl } : {}),
       season: options.mediaType === 'series' ? row.season : null,
       episode: options.mediaType === 'series' ? row.episode : null,
       episodeTitle: options.mediaType === 'series' ? row.episodeTitle : null,
