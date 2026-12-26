@@ -884,4 +884,280 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
       bobReader.cancel(),
     ]);
   });
+
+  test('T21: bulk-hide and bulk-unhide emit request.visibility_updated with requestIds strictly to acting user and only when rows change', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app } = runtime;
+    const { adminCookie, aliceCookie, bobCookie, aliceId } = await setupUsers(runtime);
+
+    const req1 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt7000001', title: 'SSE Bulk 1' }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request.id;
+    const req2 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt7000002', title: 'SSE Bulk 2' }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request.id;
+
+    for (const id of [req1, req2]) {
+      await app.request(`/api/requests/${id}/fulfill-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+    }
+
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    const bobStream = await app.request('/api/requests/events', {
+      headers: { Cookie: bobCookie },
+    });
+    const aliceReader = aliceStream.body!.getReader();
+    const bobReader = bobStream.body!.getReader();
+    await readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(bobReader, (s) => s.includes(': connected\n\n'));
+
+    expect(
+      (
+        await app.request('/api/requests/bulk-hide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ requestIds: [req1, req2] }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/requests/bulk-unhide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ requestIds: [req1, req2] }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const [aliceVis, bobVis] = await Promise.all([
+      readChunksUntil(
+        aliceReader,
+        (s) => s.includes('event: request.visibility_updated') && s.includes('"hidden":false'),
+      ),
+      readChunksUntil(bobReader, () => false, 150),
+    ]);
+
+    const parseVis = (raw: string) =>
+      raw
+        .split('\n\n')
+        .map((frame) => {
+          const eventMatch = frame.match(/^event: (.+)$/m);
+          const dataMatch = frame.match(/^data: (.+)$/m);
+          if (!eventMatch || !dataMatch || eventMatch[1]!.trim() !== 'request.visibility_updated') {
+            return null;
+          }
+          return JSON.parse(dataMatch[1]!) as {
+            userId: number;
+            requestId: number;
+            requestIds?: number[];
+            hidden: boolean;
+            hiddenCount: number;
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null);
+
+    expect(parseVis(aliceVis.text)).toEqual([
+      {
+        userId: aliceId,
+        requestId: req1,
+        requestIds: [req1, req2],
+        hidden: true,
+        hiddenCount: 2,
+      },
+      {
+        userId: aliceId,
+        requestId: req1,
+        requestIds: [req1, req2],
+        hidden: false,
+        hiddenCount: 0,
+      },
+    ]);
+    expect(parseVis(bobVis.text)).toEqual([]);
+
+    await Promise.all([aliceReader.cancel(), bobReader.cancel()]);
+  });
+
+  test('T21: origin=direct requests stay invisible to demoted admins across list, detail, visibility, cancel, and SSE', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app, db, eventBus } = runtime;
+    const { adminCookie } = await setupUsers(runtime);
+
+    // Create a second admin
+    const createAdmin2 = await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        username: 'admin2',
+        password: 'Admin2Password123!',
+        role: 'admin',
+      }),
+    });
+    const admin2Id = ((await createAdmin2.json()) as { user: { id: number } }).user.id;
+    const now = Date.now();
+
+    // Seed an origin='direct' request owned by admin2 (e.g. from a prior direct download)
+    const directReqId = Number(
+      db
+        .query(
+          `INSERT INTO requests (
+             user_id, media_type, imdb_id, title, status, version, origin, created_at, updated_at
+           ) VALUES (?, 'movie', 'tt7777001', 'Former Admin Direct', 'cancelled', 1, 'direct', ?, ?)`,
+        )
+        .run(admin2Id, now, now).lastInsertRowid,
+    );
+    db.query(
+      `INSERT INTO request_items (
+         request_id, season_key, episode_key, status, created_at, updated_at
+       ) VALUES (?, -1, -1, 'cancelled', ?, ?)`,
+    ).run(directReqId, now, now);
+    // Also hide it while admin2 was still admin
+    db.query(
+      'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
+    ).run(admin2Id, directReqId, now);
+
+    // Demote admin2 to normal user
+    const demoteRes = await app.request(`/api/users/${admin2Id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ role: 'user' }),
+    });
+    expect(demoteRes.status).toBe(200);
+
+    const demotedLogin = await app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin2', password: 'Admin2Password123!' }),
+    });
+    const demotedCookie = extractCookie(demotedLogin);
+
+    // Active & hidden lists + statusCounts + hiddenCount must NOT include the direct request
+    const activeBody = (await (
+      await app.request('/api/requests', { headers: { Cookie: demotedCookie } })
+    ).json()) as {
+      requests: Array<{ id: number }>;
+      statusCounts: { all: number };
+      hiddenCount: number;
+    };
+    expect(activeBody.requests).toHaveLength(0);
+    expect(activeBody.statusCounts.all).toBe(0);
+    expect(activeBody.hiddenCount).toBe(0);
+
+    const hiddenBody = (await (
+      await app.request('/api/requests?visibility=hidden', { headers: { Cookie: demotedCookie } })
+    ).json()) as { requests: Array<{ id: number }>; hiddenCount: number };
+    expect(hiddenBody.requests).toHaveLength(0);
+    expect(hiddenBody.hiddenCount).toBe(0);
+
+    // Detail, single hide/unhide, and cancel return 403
+    expect(
+      (await app.request(`/api/requests/${directReqId}`, { headers: { Cookie: demotedCookie } }))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${directReqId}/hide`, {
+          method: 'POST',
+          headers: { Cookie: demotedCookie },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${directReqId}/hide`, {
+          method: 'DELETE',
+          headers: { Cookie: demotedCookie },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await app.request(`/api/requests/${directReqId}`, {
+          method: 'DELETE',
+          headers: { Cookie: demotedCookie },
+        })
+      ).status,
+    ).toBe(403);
+
+    // Bulk hide/unhide skip direct request without leaking existence or deleting hidden row
+    const bulkHide = (await (
+      await app.request('/api/requests/bulk-hide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: demotedCookie },
+        body: JSON.stringify({ requestIds: [directReqId] }),
+      })
+    ).json()) as { hiddenIds: number[]; skippedIds: number[]; hiddenCount: number };
+    expect(bulkHide).toEqual({ hiddenIds: [], skippedIds: [directReqId], hiddenCount: 0 });
+
+    const bulkUnhide = (await (
+      await app.request('/api/requests/bulk-unhide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: demotedCookie },
+        body: JSON.stringify({ requestIds: [directReqId] }),
+      })
+    ).json()) as { unhiddenIds: number[]; hiddenCount: number };
+    expect(bulkUnhide).toEqual({ unhiddenIds: [], hiddenCount: 0 });
+
+    // SSE /api/requests/events must NOT deliver request.updated (with or without origin field) for direct requests to demoted user
+    const demotedStream = await app.request('/api/requests/events', {
+      headers: { Cookie: demotedCookie },
+    });
+    const adminStream = await app.request('/api/requests/events', {
+      headers: { Cookie: adminCookie },
+    });
+    const demotedReader = demotedStream.body!.getReader();
+    const adminReader = adminStream.body!.getReader();
+    await readChunksUntil(demotedReader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(adminReader, (s) => s.includes(': connected\n\n'));
+
+    eventBus.emit('request.updated', {
+      requestId: directReqId,
+      userId: admin2Id,
+      origin: 'direct',
+      status: 'downloading',
+    });
+    // Also test emission without explicit origin (DB fallback check)
+    eventBus.emit('request.updated', {
+      requestId: directReqId,
+      userId: admin2Id,
+      status: 'available',
+    });
+
+    const [adminOut, demotedOut] = await Promise.all([
+      readChunksUntil(adminReader, (s) => s.includes('"status":"available"')),
+      readChunksUntil(demotedReader, () => false, 150),
+    ]);
+    expect(adminOut.text).toContain(`"requestId":${directReqId}`);
+    expect(demotedOut.text).toBe('');
+
+    await Promise.all([adminReader.cancel(), demotedReader.cancel()]);
+  });
 });

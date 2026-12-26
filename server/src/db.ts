@@ -5,6 +5,7 @@ import path from 'node:path';
 export type UserRole = 'admin' | 'user';
 export type SessionClientType = 'web' | 'mobile';
 export type MediaType = 'movie' | 'series';
+export type RequestOrigin = 'request' | 'direct';
 export type RequestStatus =
   | 'pending'
   | 'downloading'
@@ -81,6 +82,7 @@ export interface RequestRow {
   poster_url: string | null;
   status: RequestStatus;
   version: number;
+  origin: RequestOrigin;
   note: string | null;
   fulfillment_mode: FulfillmentMode | null;
   fulfillment_note: string | null;
@@ -651,6 +653,21 @@ export const MIGRATIONS: readonly Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_download_subtitles_download_id
           ON download_subtitles(download_id);
       `);
+    },
+  },
+  {
+    version: 9,
+    name: '009_request_origin',
+    up(db) {
+      const columns = db
+        .query<{ name: string }, []>('PRAGMA table_info(requests)')
+        .all()
+        .map((c) => c.name);
+      if (!columns.includes('origin')) {
+        db.run(
+          "ALTER TABLE requests ADD COLUMN origin TEXT NOT NULL DEFAULT 'request' CHECK (origin IN ('request', 'direct'));",
+        );
+      }
     },
   },
 ];

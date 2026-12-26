@@ -12,6 +12,7 @@ import {
   DownloadError,
   type DownloadManager,
 } from '../services/downloader';
+import type { RequestDTO, RequestsService } from '../services/requests';
 import type {
   SubtitleWarningDTO,
   SubtitlesService,
@@ -24,6 +25,7 @@ export interface DownloadsRouterDeps {
   downloadManager: DownloadManager;
   sseBroker: SseBroker;
   subtitlesService?: SubtitlesService;
+  requestsService?: RequestsService;
 }
 
 const VALID_STATUSES = new Set<DownloadStatus>([
@@ -37,6 +39,23 @@ const VALID_STATUSES = new Set<DownloadStatus>([
   'cancelled',
 ]);
 
+const httpUrlOrEmptySchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(
+    (value) => {
+      if (value.length === 0) return true;
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'posterUrl must be a valid http:// or https:// URL' },
+  );
+
 const enqueueItemSchema = z.object({
   requestId: z.number().int().positive().nullable().optional(),
   requestItemId: z.number().int().positive().nullable().optional(),
@@ -44,6 +63,7 @@ const enqueueItemSchema = z.object({
   imdbId: z.string().trim().min(1, 'imdbId is required').max(64),
   title: z.string().trim().min(1, 'title is required').max(512),
   year: z.union([z.string(), z.number()]).nullable().optional(),
+  posterUrl: httpUrlOrEmptySchema.nullable().optional(),
   season: z.number().int().min(0).max(9999).nullable().optional(),
   episode: z.number().int().min(0).max(9999).nullable().optional(),
   episodeTitle: z.string().max(512).nullable().optional(),
@@ -99,7 +119,7 @@ function handleDownloadError(
 export function createDownloadsRouter(
   deps: DownloadsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, downloadManager, sseBroker, subtitlesService } = deps;
+  const { db, downloadManager, sseBroker, subtitlesService, requestsService } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -193,9 +213,24 @@ export function createDownloadsRouter(
             }
           }
         }
+        const requests: RequestDTO[] = [];
+        if (requestsService) {
+          const seenRequestIds = new Set<number>();
+          for (const download of downloads) {
+            if (download.requestId !== null && !seenRequestIds.has(download.requestId)) {
+              seenRequestIds.add(download.requestId);
+              try {
+                requests.push(requestsService.getRequest(user, download.requestId));
+              } catch {
+                // Skip if request was removed concurrently
+              }
+            }
+          }
+        }
         return c.json(
           {
             downloads,
+            ...(requests.length > 0 ? { requests } : {}),
             ...(subtitleWarnings.length > 0 ? { subtitleWarnings } : {}),
           },
           201,
@@ -219,9 +254,18 @@ export function createDownloadsRouter(
         subtitlesService && subtitles && subtitles.length > 0
           ? await subtitlesService.attachSubtitlesToDownload(download.id, subtitles)
           : [];
+      let request: RequestDTO | undefined;
+      if (requestsService && download.requestId !== null) {
+        try {
+          request = requestsService.getRequest(user, download.requestId);
+        } catch {
+          // Skip if request was removed concurrently
+        }
+      }
       return c.json(
         {
           download,
+          ...(request ? { request } : {}),
           ...(subtitleWarnings.length > 0 ? { subtitleWarnings } : {}),
         },
         201,

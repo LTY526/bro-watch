@@ -2406,4 +2406,480 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       unsub();
     }
   });
+
+  test('T21: GET /api/requests supports all sortBy/sortDir keys, pagination stability, NULLS LAST fulfilledAt, NOCASE, workflow status rank, hidden default createdAt DESC, and RBAC/visibility guards', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId, bobId } = await setupRuntime({
+      adapter,
+    });
+    const { app, db } = runtime;
+
+    // Seed requests across users, statuses, case-mixed titles, and multi-episode series with distinct timestamps
+    const insertReq = (params: {
+      userId: number;
+      mediaType: 'movie' | 'series';
+      imdbId: string;
+      title: string;
+      status: string;
+      createdAt: number;
+      updatedAt: number;
+      items: Array<{ season: number; episode: number; status: string; resolvedAt: number | null }>;
+    }) => {
+      const reqId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(
+            params.userId,
+            params.mediaType,
+            params.imdbId,
+            params.title,
+            params.status,
+            params.createdAt,
+            params.updatedAt,
+          ).lastInsertRowid,
+      );
+      for (const item of params.items) {
+        db.query(
+          `INSERT INTO request_items (request_id, season_key, episode_key, status, resolved_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          reqId,
+          item.season,
+          item.episode,
+          item.status,
+          item.resolvedAt,
+          params.createdAt,
+          params.updatedAt,
+        );
+      }
+      return reqId;
+    };
+
+    const rPending = insertReq({
+      userId: bobId,
+      mediaType: 'movie',
+      imdbId: 'tt3000001',
+      title: 'beta Movie',
+      status: 'pending',
+      createdAt: 1000,
+      updatedAt: 5000,
+      items: [{ season: -1, episode: -1, status: 'pending', resolvedAt: null }],
+    });
+    const rDownloading = insertReq({
+      userId: aliceId,
+      mediaType: 'movie',
+      imdbId: 'tt3000002',
+      title: 'Alpha Movie',
+      status: 'downloading',
+      createdAt: 2000,
+      updatedAt: 4000,
+      items: [{ season: -1, episode: -1, status: 'downloading', resolvedAt: null }],
+    });
+    const rPartial = insertReq({
+      userId: bobId,
+      mediaType: 'series',
+      imdbId: 'tt3000003',
+      title: 'delta Show',
+      status: 'partial',
+      createdAt: 3000,
+      updatedAt: 6000,
+      items: [
+        { season: 1, episode: 1, status: 'available', resolvedAt: 8000 },
+        { season: 1, episode: 2, status: 'available', resolvedAt: 9500 },
+        { season: 1, episode: 3, status: 'declined', resolvedAt: 9900 },
+      ],
+    });
+    const rFailed = insertReq({
+      userId: aliceId,
+      mediaType: 'movie',
+      imdbId: 'tt3000004',
+      title: 'Charlie Film',
+      status: 'failed',
+      createdAt: 4000,
+      updatedAt: 2000,
+      items: [{ season: -1, episode: -1, status: 'failed', resolvedAt: null }],
+    });
+    const rAvailable = insertReq({
+      userId: aliceId,
+      mediaType: 'movie',
+      imdbId: 'tt3000005',
+      title: 'echo Film',
+      status: 'available',
+      createdAt: 5000,
+      updatedAt: 7000,
+      items: [{ season: -1, episode: -1, status: 'available', resolvedAt: 7500 }],
+    });
+    const rDeclined = insertReq({
+      userId: bobId,
+      mediaType: 'movie',
+      imdbId: 'tt3000006',
+      title: 'Foxtrot',
+      status: 'declined',
+      createdAt: 6000,
+      updatedAt: 1000,
+      items: [{ season: -1, episode: -1, status: 'declined', resolvedAt: 9999 }],
+    });
+    const rCancelled = insertReq({
+      userId: aliceId,
+      mediaType: 'movie',
+      imdbId: 'tt3000007',
+      title: 'golf',
+      status: 'cancelled',
+      createdAt: 6000, // intentional tie with rDeclined to verify r.id DESC tie-breaker
+      updatedAt: 3000,
+      items: [{ season: -1, episode: -1, status: 'cancelled', resolvedAt: null }],
+    });
+
+    type ExtendedRequestDTO = RequestDTO & { origin?: string; fulfilledAt?: number | null };
+
+    // Validation & RBAC guards
+    expect(
+      (await app.request('/api/requests?sortBy=bogus', { headers: { Cookie: adminCookie } })).status,
+    ).toBe(400);
+    expect(
+      (await app.request('/api/requests?sortDir=sideways', { headers: { Cookie: adminCookie } })).status,
+    ).toBe(400);
+    expect(
+      (await app.request('/api/requests?sortBy=username', { headers: { Cookie: aliceCookie } })).status,
+    ).toBe(403);
+    expect(
+      (await app.request('/api/requests?sortBy=hiddenAt', { headers: { Cookie: adminCookie } })).status,
+    ).toBe(400);
+
+    // Default active sort: createdAt DESC, r.id DESC (and DTO has origin + fulfilledAt)
+    const defaultActive = (await (
+      await app.request('/api/requests', { headers: { Cookie: adminCookie } })
+    ).json()) as { requests: ExtendedRequestDTO[]; pagination: { total: number } };
+    expect(defaultActive.pagination.total).toBe(7);
+    expect(defaultActive.requests.map((r) => r.id)).toEqual([
+      rCancelled,
+      rDeclined,
+      rAvailable,
+      rFailed,
+      rPartial,
+      rDownloading,
+      rPending,
+    ]);
+    const partialDto = defaultActive.requests.find((r) => r.id === rPartial)!;
+    expect(partialDto.origin).toBe('request');
+    expect(partialDto.fulfilledAt).toBe(9500); // max of available items ONLY (ignores declined 9900)
+    expect(defaultActive.requests.find((r) => r.id === rDeclined)!.fulfilledAt).toBeNull();
+
+    // Detail endpoint exposes identical origin & fulfilledAt
+    const detailPartial = (
+      (await (
+        await app.request(`/api/requests/${rPartial}`, { headers: { Cookie: adminCookie } })
+      ).json()) as { request: ExtendedRequestDTO }
+    ).request;
+    expect(detailPartial.origin).toBe('request');
+    expect(detailPartial.fulfilledAt).toBe(9500);
+
+    // fulfilledAt DESC NULLS LAST + multi-page stability (no row multiplication on 3-item series!)
+    const fetchAllPages = async (query: string, cookie = adminCookie) => {
+      const seen: ExtendedRequestDTO[] = [];
+      for (let page = 1; page <= 4; page++) {
+        const res = await app.request(`/api/requests?${query}&page=${page}&pageSize=2`, {
+          headers: { Cookie: cookie },
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          requests: ExtendedRequestDTO[];
+          pagination: { total: number };
+        };
+        expect(body.pagination.total).toBe(7);
+        seen.push(...body.requests);
+      }
+      return seen.map((r) => r.id);
+    };
+
+    expect(await fetchAllPages('sortBy=fulfilledAt&sortDir=desc')).toEqual([
+      rPartial, // 9500
+      rAvailable, // 7500
+      rCancelled, // NULL, tie-break r.id DESC
+      rDeclined,
+      rFailed,
+      rDownloading,
+      rPending,
+    ]);
+
+    expect(await fetchAllPages('sortBy=fulfilledAt&sortDir=asc')).toEqual([
+      rAvailable, // 7500
+      rPartial, // 9500
+      rCancelled, // NULLS LAST even in ASC!
+      rDeclined,
+      rFailed,
+      rDownloading,
+      rPending,
+    ]);
+
+    // title COLLATE NOCASE ASC across pages
+    expect(await fetchAllPages('sortBy=title&sortDir=asc')).toEqual([
+      rDownloading, // Alpha Movie
+      rPending, // beta Movie
+      rFailed, // Charlie Film
+      rPartial, // delta Show
+      rAvailable, // echo Film
+      rDeclined, // Foxtrot
+      rCancelled, // golf
+    ]);
+
+    // status workflow rank ASC: pending -> downloading -> partial -> failed -> available -> declined -> cancelled
+    expect(await fetchAllPages('sortBy=status&sortDir=asc')).toEqual([
+      rPending,
+      rDownloading,
+      rPartial,
+      rFailed,
+      rAvailable,
+      rDeclined,
+      rCancelled,
+    ]);
+    expect(await fetchAllPages('sortBy=status&sortDir=desc')).toEqual([
+      rCancelled,
+      rDeclined,
+      rAvailable,
+      rFailed,
+      rPartial,
+      rDownloading,
+      rPending,
+    ]);
+
+    // username COLLATE NOCASE ASC (admin only)
+    expect(await fetchAllPages('sortBy=username&sortDir=asc')).toEqual([
+      rCancelled, // alice (highest id)
+      rAvailable, // alice
+      rFailed, // alice
+      rDownloading, // alice
+      rDeclined, // bob (highest id)
+      rPartial, // bob
+      rPending, // bob
+    ]);
+
+    // updatedAt DESC
+    expect(await fetchAllPages('sortBy=updatedAt&sortDir=desc')).toEqual([
+      rAvailable, // 7000
+      rPartial, // 6000
+      rPending, // 5000
+      rDownloading, // 4000
+      rCancelled, // 3000
+      rFailed, // 2000
+      rDeclined, // 1000
+    ]);
+
+    // Hidden view: default is createdAt DESC (NOT hidden_at DESC!), while sortBy=hiddenAt uses hidden_at
+    const adminId = db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'")
+      .get()!.id;
+    // Hide rDeclined (createdAt 6000) earlier (hidden_at 100), and rFailed (createdAt 4000) later (hidden_at 500)
+    db.query(
+      'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?), (?, ?, ?)',
+    ).run(adminId, rDeclined, 100, adminId, rFailed, 500);
+
+    const hiddenDefault = (await (
+      await app.request('/api/requests?visibility=hidden', { headers: { Cookie: adminCookie } })
+    ).json()) as { requests: ExtendedRequestDTO[] };
+    expect(hiddenDefault.requests.map((r) => r.id)).toEqual([rDeclined, rFailed]); // createdAt 6000 > 4000
+
+    const hiddenByHiddenAt = (await (
+      await app.request('/api/requests?visibility=hidden&sortBy=hiddenAt&sortDir=desc', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { requests: ExtendedRequestDTO[] };
+    expect(hiddenByHiddenAt.requests.map((r) => r.id)).toEqual([rFailed, rDeclined]); // hidden_at 500 > 100
+
+    const hiddenByHiddenAtAsc = (await (
+      await app.request('/api/requests?visibility=hidden&sortBy=hiddenAt&sortDir=asc', {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { requests: ExtendedRequestDTO[] };
+    expect(hiddenByHiddenAtAsc.requests.map((r) => r.id)).toEqual([rDeclined, rFailed]);
+  });
+
+  test('T21: POST /api/requests/bulk-hide and bulk-unhide validate 1-200 IDs, enforce ownership/hideability, and emit SSE only on changes', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId } = await setupRuntime({
+      adapter,
+    });
+    const { app, eventBus } = runtime;
+
+    const visibilityEvents: Array<{
+      userId: number;
+      requestId: number;
+      requestIds?: number[];
+      hidden: boolean;
+      hiddenCount: number;
+    }> = [];
+    const unsub = eventBus.on('request.visibility_updated', (p) => {
+      visibilityEvents.push(p);
+    });
+
+    try {
+      // Create 2 hideable requests for Alice, 1 active (pending) for Alice, 1 hideable for Bob
+      const aliceDone1 = (
+        (await (
+          await app.request('/api/requests', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000001', title: 'Alice Done 1' }),
+          })
+        ).json()) as { request: RequestDTO }
+      ).request;
+      const aliceDone2 = (
+        (await (
+          await app.request('/api/requests', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000002', title: 'Alice Done 2' }),
+          })
+        ).json()) as { request: RequestDTO }
+      ).request;
+      const alicePending = (
+        (await (
+          await app.request('/api/requests', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000003', title: 'Alice Pending' }),
+          })
+        ).json()) as { request: RequestDTO }
+      ).request;
+      const bobDone = (
+        (await (
+          await app.request('/api/requests', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000004', title: 'Bob Done' }),
+          })
+        ).json()) as { request: RequestDTO }
+      ).request;
+
+      for (const reqId of [aliceDone1.id, aliceDone2.id, bobDone.id]) {
+        await app.request(`/api/requests/${reqId}/fulfill-external`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({}),
+        });
+      }
+
+      // Validation errors: empty, >200, non-positive
+      expect(
+        (
+          await app.request('/api/requests/bulk-hide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ requestIds: [] }),
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await app.request('/api/requests/bulk-hide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ requestIds: Array.from({ length: 201 }, (_, i) => i + 1) }),
+          })
+        ).status,
+      ).toBe(400);
+      expect(
+        (
+          await app.request('/api/requests/bulk-unhide', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+            body: JSON.stringify({ requestIds: [0, -1] }),
+          })
+        ).status,
+      ).toBe(400);
+
+      // Alice bulk-hides her 2 done requests (with duplicate id), her active request, Bob's request, and a missing id
+      const bulkHideRes = await app.request('/api/requests/bulk-hide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({
+          requestIds: [aliceDone1.id, aliceDone1.id, aliceDone2.id, alicePending.id, bobDone.id, 999999],
+        }),
+      });
+      expect(bulkHideRes.status).toBe(200);
+      expect(await bulkHideRes.json()).toEqual({
+        hiddenIds: [aliceDone1.id, aliceDone2.id],
+        skippedIds: [alicePending.id, bobDone.id, 999999],
+        hiddenCount: 2,
+      });
+      expect(visibilityEvents).toEqual([
+        {
+          userId: aliceId,
+          requestId: aliceDone1.id,
+          requestIds: [aliceDone1.id, aliceDone2.id],
+          hidden: true,
+          hiddenCount: 2,
+        },
+      ]);
+
+      // Repeating bulk-hide on already-hidden IDs is idempotent and emits NO SSE event
+      visibilityEvents.length = 0;
+      const repeatHideRes = await app.request('/api/requests/bulk-hide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ requestIds: [aliceDone1.id, aliceDone2.id] }),
+      });
+      expect(repeatHideRes.status).toBe(200);
+      expect(await repeatHideRes.json()).toEqual({
+        hiddenIds: [aliceDone1.id, aliceDone2.id],
+        skippedIds: [],
+        hiddenCount: 2,
+      });
+      expect(visibilityEvents).toHaveLength(0);
+
+      // Admin can bulk-hide both Alice's and Bob's done requests
+      const adminHideRes = await app.request('/api/requests/bulk-hide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ requestIds: [aliceDone1.id, bobDone.id, alicePending.id] }),
+      });
+      expect(adminHideRes.status).toBe(200);
+      expect(await adminHideRes.json()).toEqual({
+        hiddenIds: [aliceDone1.id, bobDone.id],
+        skippedIds: [alicePending.id],
+        hiddenCount: 2,
+      });
+
+      // Alice bulk-unhides one of hers + Bob's + non-hidden ID -> only deletes her actually hidden row
+      visibilityEvents.length = 0;
+      const bulkUnhideRes = await app.request('/api/requests/bulk-unhide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ requestIds: [aliceDone1.id, bobDone.id, alicePending.id] }),
+      });
+      expect(bulkUnhideRes.status).toBe(200);
+      expect(await bulkUnhideRes.json()).toEqual({
+        unhiddenIds: [aliceDone1.id],
+        hiddenCount: 1,
+      });
+      expect(visibilityEvents).toEqual([
+        {
+          userId: aliceId,
+          requestId: aliceDone1.id,
+          requestIds: [aliceDone1.id],
+          hidden: false,
+          hiddenCount: 1,
+        },
+      ]);
+
+      // Repeating bulk-unhide on already unhidden ID emits NO SSE event
+      visibilityEvents.length = 0;
+      const repeatUnhideRes = await app.request('/api/requests/bulk-unhide', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+        body: JSON.stringify({ requestIds: [aliceDone1.id] }),
+      });
+      expect(repeatUnhideRes.status).toBe(200);
+      expect(await repeatUnhideRes.json()).toEqual({
+        unhiddenIds: [],
+        hiddenCount: 1,
+      });
+      expect(visibilityEvents).toHaveLength(0);
+    } finally {
+      unsub();
+    }
+  });
 });

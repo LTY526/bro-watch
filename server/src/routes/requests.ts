@@ -9,7 +9,12 @@ import {
 import type { RequestStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
 import {
+  MAX_BULK_VISIBILITY_IDS,
   RequestError,
+  VALID_REQUEST_SORT_BY,
+  VALID_REQUEST_SORT_DIR,
+  type RequestSortBy,
+  type RequestSortDir,
   type RequestVisibility,
   type RequestsService,
 } from '../services/requests';
@@ -31,6 +36,21 @@ const VALID_REQUEST_STATUSES = new Set<RequestStatus>([
   'declined',
   'cancelled',
 ]);
+
+const VALID_SORT_BY_SET = new Set<string>(VALID_REQUEST_SORT_BY);
+const VALID_SORT_DIR_SET = new Set<string>(VALID_REQUEST_SORT_DIR);
+
+const bulkVisibilitySchema = z
+  .object({
+    requestIds: z
+      .array(z.number().int().positive())
+      .min(1, 'At least one requestId is required')
+      .max(
+        MAX_BULK_VISIBILITY_IDS,
+        `At most ${MAX_BULK_VISIBILITY_IDS} requestIds can be updated at once`,
+      ),
+  })
+  .strict();
 
 const IMDB_ID_PATTERN = /^tt\d+$/i;
 
@@ -238,8 +258,60 @@ export function createRequestsRouter(
 
   router.use('*', requireAuth);
 
-  // Register SSE stream BEFORE /:id so /api/requests/events never collides with numeric lookup
+  // Register static routes BEFORE /:id so they never collide with numeric lookup
   router.get('/events', (c) => sseBroker.createRequestsStream(c));
+
+  router.post('/bulk-hide', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = bulkVisibilitySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid bulk hide payload' },
+        400,
+      );
+    }
+
+    try {
+      const result = requestsService.bulkHideRequests(c.get('user'), parsed.data.requestIds);
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  router.post('/bulk-unhide', async (c) => {
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON body' }, 400);
+    }
+
+    const parsed = bulkVisibilitySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid bulk unhide payload' },
+        400,
+      );
+    }
+
+    try {
+      const result = requestsService.bulkUnhideRequests(c.get('user'), parsed.data.requestIds);
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
 
   router.post('/', async (c) => {
     let body: unknown;
@@ -297,20 +369,48 @@ export function createRequestsRouter(
       visibility = normalized;
     }
 
+    const rawSortBy = c.req.query('sortBy');
+    let sortBy: RequestSortBy = 'createdAt';
+    if (rawSortBy !== undefined && rawSortBy.trim().length > 0) {
+      const trimmed = rawSortBy.trim();
+      if (!VALID_SORT_BY_SET.has(trimmed)) {
+        return c.json({ error: `Invalid sortBy "${rawSortBy}"` }, 400);
+      }
+      sortBy = trimmed as RequestSortBy;
+    }
+
+    const rawSortDir = c.req.query('sortDir');
+    let sortDir: RequestSortDir = 'desc';
+    if (rawSortDir !== undefined && rawSortDir.trim().length > 0) {
+      const normalized = rawSortDir.trim().toLowerCase();
+      if (!VALID_SORT_DIR_SET.has(normalized)) {
+        return c.json({ error: `Invalid sortDir "${rawSortDir}"` }, 400);
+      }
+      sortDir = normalized as RequestSortDir;
+    }
+
     const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
     if (!parsedPagination.ok) {
       return c.json({ error: parsedPagination.error }, 400);
     }
 
     const user = c.get('user');
-    const result = requestsService.listRequestsPaginated(user, {
-      statuses,
-      visibility,
-      page: parsedPagination.value.page,
-      pageSize: parsedPagination.value.pageSize,
-      offset: parsedPagination.value.offset,
-    });
-    return c.json(result, 200);
+    try {
+      const result = requestsService.listRequestsPaginated(user, {
+        statuses,
+        visibility,
+        sortBy,
+        sortDir,
+        page: parsedPagination.value.page,
+        pageSize: parsedPagination.value.pageSize,
+        offset: parsedPagination.value.offset,
+      });
+      return c.json(result, 200);
+    } catch (err) {
+      const mapped = handleRequestError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
   });
 
   router.get('/:id', (c) => {

@@ -657,7 +657,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   );
   app.route(
     '/api/downloads',
-    createDownloadsRouter({ db, downloadManager, sseBroker, subtitlesService }),
+    createDownloadsRouter({ db, downloadManager, sseBroker, subtitlesService, requestsService }),
   );
   app.route('/api/subtitles', createSubtitlesRouter({ db, subtitlesService }));
   app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
