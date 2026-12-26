@@ -48,11 +48,13 @@ import type {
   DigestMode,
   EmailProviderId,
   EmailTestResult,
+  FolderBrowseScope,
   JellyfinLibrariesResponse,
   JellyfinLibraryDTO,
   JellyfinTestResult,
   ManifestTestResult,
   MediaRootInfo,
+  MediaRootsMode,
   MediaRootsResponse,
   NotificationTargetDTO,
   NotificationTargetResponse,
@@ -69,12 +71,16 @@ import {
   DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
   DEFAULT_USER_DIGEST,
   MAX_ADMIN_EMAIL_RECIPIENTS,
+  MAX_DOWNLOADER_CONCURRENCY,
   MAX_SUBTITLE_PREFERRED_LANGUAGES,
+  MIN_DOWNLOADER_CONCURRENCY,
   type LibraryRootDraft,
+  type LibraryRootFolderTarget,
   type NotificationsSettingsDraft,
   type OpenSubtitlesDraft,
   type SpeedLimitUnit,
   type TestEmailDraft,
+  applyPickedLibraryRootPath,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
@@ -86,6 +92,8 @@ import {
   buildTestJellyfinPayload,
   buildTestManifestPayload,
   buildTestOpenSubtitlesPayload,
+  clampDownloaderConcurrency,
+  deriveLibraryRootLabelFromPath,
   formatSpeedLimitSetting,
   normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
@@ -102,8 +110,10 @@ import {
   validateTestEmailDraft,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
+import { FolderBrowserComponent } from '../title/folder-browser.component';
 
 type OutboxFilter = 'active' | 'dead' | 'all';
+type SettingsFolderBrowserTarget = { kind: 'closed' } | LibraryRootFolderTarget;
 
 const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
 
@@ -111,6 +121,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
   selector: 'app-settings',
   standalone: true,
   imports: [
+    FolderBrowserComponent,
     HlmAlert,
     HlmAlertTitle,
     HlmAlertDescription,
@@ -387,9 +398,15 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                 Detected Container Mounts
               </div>
               @if (detectedRoots().length === 0) {
-                <p class="text-xs text-muted-foreground">
-                  No media mount paths reported by the server. Configure <code class="font-mono">MEDIA_ROOTS</code> in your container environment.
-                </p>
+                @if (mediaRootsMode() === 'dynamic') {
+                  <p class="text-xs text-muted-foreground">
+                    No library roots configured yet. Click <strong>Browse Folder</strong> below to pick mounted folders directly from the container filesystem (no <code class="font-mono">MEDIA_ROOTS</code> env var required).
+                  </p>
+                } @else {
+                  <p class="text-xs text-muted-foreground">
+                    No media mount paths reported by the server. Configure <code class="font-mono">MEDIA_ROOTS</code> in your container environment.
+                  </p>
+                }
               } @else {
                 <div class="grid gap-2 sm:grid-cols-2">
                   @for (root of detectedRoots(); track root.path) {
@@ -437,10 +454,23 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                     Map each container mount path to its optional Jellyfin path prefix for targeted library refreshes.
                   </p>
                 </div>
-                <button hlmBtn type="button" variant="outline" size="sm" (click)="addEmptyRoot()">
-                  <ng-icon name="lucidePlus" size="14" />
-                  Add Library Root
-                </button>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    [disabled]="!canBrowseFolders()"
+                    (click)="openFolderBrowserForAdd()"
+                  >
+                    <ng-icon name="lucideFolder" size="14" />
+                    Browse Folder
+                  </button>
+                  <button hlmBtn type="button" variant="outline" size="sm" (click)="addEmptyRoot()">
+                    <ng-icon name="lucidePlus" size="14" />
+                    Add Library Root
+                  </button>
+                </div>
               </div>
 
               @if (storageError()) {
@@ -452,14 +482,18 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
 
               @if (libraryRoots().length === 0) {
                 <div class="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-6 text-center text-xs text-muted-foreground">
-                  No library root presets configured yet. Click <strong>Use</strong> on a detected mount or <strong>Add Library Root</strong>.
+                  @if (browseFilesystemAllowed()) {
+                    No library root presets configured yet. Click <strong>Browse Folder</strong> to pick a mounted container directory, or <strong>Add Library Root</strong> to enter a path manually.
+                  } @else {
+                    No library root presets configured yet. Click <strong>Use</strong> on a detected mount or <strong>Add Library Root</strong>.
+                  }
                 </div>
               } @else {
                 <div class="space-y-3">
                   @for (row of libraryRoots(); track $index; let i = $index) {
                     <div class="space-y-3 rounded-xl border border-border bg-muted/20 p-3.5">
-                      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                        <div class="space-y-1">
+                      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-12">
+                        <div class="space-y-1 lg:col-span-3">
                           <label [for]="'root-label-' + i" class="block text-[11px] font-medium text-muted-foreground">
                             Label
                           </label>
@@ -473,7 +507,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                             (input)="updateRootField(i, 'label', asInputValue($event))"
                           />
                         </div>
-                        <div class="space-y-1">
+                        <div class="space-y-1 lg:col-span-2">
                           <label [for]="'root-id-' + i" class="block text-[11px] font-medium text-muted-foreground">
                             ID (unique)
                           </label>
@@ -487,21 +521,36 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                             (input)="updateRootField(i, 'id', asInputValue($event))"
                           />
                         </div>
-                        <div class="space-y-1">
+                        <div class="space-y-1 lg:col-span-4">
                           <label [for]="'root-container-' + i" class="block text-[11px] font-medium text-muted-foreground">
                             Container Path
                           </label>
-                          <input
-                            hlmInput
-                            [id]="'root-container-' + i"
-                            type="text"
-                            placeholder="/media/movies"
-                            class="w-full font-mono text-xs"
-                            [value]="row.containerPath"
-                            (input)="updateRootField(i, 'containerPath', asInputValue($event))"
-                          />
+                          <div class="flex items-center gap-1.5">
+                            <input
+                              hlmInput
+                              [id]="'root-container-' + i"
+                              type="text"
+                              placeholder="/media/movies"
+                              class="min-w-0 flex-1 font-mono text-xs"
+                              [value]="row.containerPath"
+                              (input)="updateRootField(i, 'containerPath', asInputValue($event))"
+                            />
+                            <button
+                              hlmBtn
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              class="shrink-0"
+                              [disabled]="!canBrowseFolders()"
+                              [attr.aria-label]="'Browse container path for library root ' + (i + 1)"
+                              (click)="openFolderBrowserForRow(i)"
+                            >
+                              <ng-icon name="lucideFolder" size="13" />
+                              Browse
+                            </button>
+                          </div>
                         </div>
-                        <div class="space-y-1">
+                        <div class="space-y-1 lg:col-span-3">
                           <label [for]="'root-jellyfin-' + i" class="block text-[11px] font-medium text-muted-foreground">
                             Jellyfin Path (optional)
                           </label>
@@ -1189,37 +1238,125 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               </div>
             }
 
-            <div class="grid gap-4 sm:grid-cols-2">
-              <div class="space-y-1.5">
-                <label for="dl-concurrent" class="block text-xs font-medium text-foreground">
-                  Max Concurrent Downloads (1–16)
-                </label>
-                <input
-                  hlmInput
-                  id="dl-concurrent"
-                  type="number"
-                  min="1"
-                  max="16"
-                  class="w-full"
-                  [value]="maxConcurrentDownloads()"
-                  (input)="maxConcurrentDownloads.set(asNumber($event, 3)); downloaderError.set(null)"
-                />
+            <!-- Concurrency & Connections (Sliders + Number Inputs) -->
+            <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="space-y-0.5">
+                <h3 class="text-sm font-semibold text-foreground">Concurrency &amp; Connections</h3>
+                <p class="text-xs text-muted-foreground">
+                  Control how many downloads run simultaneously and how many parallel connections each file uses ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }}).
+                </p>
               </div>
 
-              <div class="space-y-1.5">
-                <label for="dl-split" class="block text-xs font-medium text-foreground">
-                  Connections per File / Split (1–16)
-                </label>
-                <input
-                  hlmInput
-                  id="dl-split"
-                  type="number"
-                  min="1"
-                  max="16"
-                  class="w-full"
-                  [value]="downloadSplit()"
-                  (input)="downloadSplit.set(asNumber($event, 16)); downloaderError.set(null)"
-                />
+              <!-- Max Concurrent Downloads -->
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="dl-concurrent" class="text-xs font-medium text-foreground">
+                    Max Concurrent Downloads ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }})
+                  </label>
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="font-mono text-[10.5px] accent-tint-bg accent-text"
+                  >
+                    {{ maxConcurrentDownloads() }} active
+                  </span>
+                </div>
+
+                <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
+                  <div class="flex-1 space-y-1">
+                    <input
+                      id="dl-concurrent-slider"
+                      type="range"
+                      [min]="minDownloaderConcurrency"
+                      [max]="maxDownloaderConcurrency"
+                      step="1"
+                      aria-label="Max concurrent downloads slider"
+                      class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-muted accent-cyan-500"
+                      [value]="maxConcurrentDownloads()"
+                      (input)="onMaxConcurrentDownloadsInput(asNumber($event, maxConcurrentDownloads()))"
+                    />
+                    <div class="flex justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>1</span>
+                      <span>4</span>
+                      <span>8</span>
+                      <span>12</span>
+                      <span>16</span>
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <input
+                      hlmInput
+                      id="dl-concurrent"
+                      type="number"
+                      [min]="minDownloaderConcurrency"
+                      [max]="maxDownloaderConcurrency"
+                      step="1"
+                      aria-label="Max concurrent downloads value"
+                      class="w-24 font-mono text-xs text-right"
+                      [value]="maxConcurrentDownloads()"
+                      (input)="onConcurrencyNumberInput($event, 'concurrent')"
+                      (change)="syncConcurrencyInputValue($event, maxConcurrentDownloads())"
+                      (blur)="syncConcurrencyInputValue($event, maxConcurrentDownloads())"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Connections per File / Split -->
+              <div class="space-y-2 border-t border-border/60 pt-3.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="dl-split" class="text-xs font-medium text-foreground">
+                    Connections per File / Split ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }})
+                  </label>
+                  <span
+                    hlmBadge
+                    variant="secondary"
+                    class="font-mono text-[10.5px] accent-tint-bg accent-text"
+                  >
+                    {{ formatSplitBadge(downloadSplit()) }}
+                  </span>
+                </div>
+
+                <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:gap-3">
+                  <div class="flex-1 space-y-1">
+                    <input
+                      id="dl-split-slider"
+                      type="range"
+                      [min]="minDownloaderConcurrency"
+                      [max]="maxDownloaderConcurrency"
+                      step="1"
+                      aria-label="Connections per file slider"
+                      class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-muted accent-cyan-500"
+                      [value]="downloadSplit()"
+                      (input)="onDownloadSplitInput(asNumber($event, downloadSplit()))"
+                    />
+                    <div class="flex justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>1</span>
+                      <span>4</span>
+                      <span>8</span>
+                      <span>12</span>
+                      <span>16</span>
+                    </div>
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <input
+                      hlmInput
+                      id="dl-split"
+                      type="number"
+                      [min]="minDownloaderConcurrency"
+                      [max]="maxDownloaderConcurrency"
+                      step="1"
+                      aria-label="Connections per file value"
+                      class="w-24 font-mono text-xs text-right"
+                      [value]="downloadSplit()"
+                      (input)="onConcurrencyNumberInput($event, 'split')"
+                      (change)="syncConcurrencyInputValue($event, downloadSplit())"
+                      (blur)="syncConcurrencyInputValue($event, downloadSplit())"
+                    />
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -2467,6 +2604,16 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           </section>
         </hlm-tabs>
       }
+
+      <app-folder-browser
+        [open]="folderBrowserOpen()"
+        [initialPath]="folderBrowserInitialPath()"
+        [presetRoots]="settings()?.libraryRoots ?? []"
+        [browseScope]="folderBrowseScope()"
+        [title]="folderBrowserTitle()"
+        (closed)="closeFolderBrowser()"
+        (selected)="onLibraryRootFolderSelected($event)"
+      />
     </div>
   `,
 })
@@ -2478,6 +2625,8 @@ export class SettingsComponent implements OnInit {
   protected readonly commonTimezones = COMMON_IANA_TIMEZONES;
   protected readonly minDailyCredits = MIN_DAILY_CREDITS;
   protected readonly maxDailyCredits = MAX_DAILY_CREDITS;
+  protected readonly minDownloaderConcurrency = MIN_DOWNLOADER_CONCURRENCY;
+  protected readonly maxDownloaderConcurrency = MAX_DOWNLOADER_CONCURRENCY;
   protected readonly maxAdminRecipients = MAX_ADMIN_EMAIL_RECIPIENTS;
   protected readonly maxSubtitleLanguages = MAX_SUBTITLE_PREFERRED_LANGUAGES;
   protected readonly commonSubtitleLanguagePresets: ReadonlyArray<{ code: string; label: string }> = [
@@ -2494,6 +2643,8 @@ export class SettingsComponent implements OnInit {
 
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
+  protected readonly mediaRootsMode = signal<MediaRootsMode>('explicit');
+  protected readonly browseFilesystemAllowed = signal<boolean>(false);
   protected readonly loading = signal<boolean>(false);
   protected readonly loadError = signal<string | null>(null);
 
@@ -2510,6 +2661,26 @@ export class SettingsComponent implements OnInit {
   protected readonly libraryRoots = signal<LibraryRootDraft[]>([]);
   protected readonly storageError = signal<string | null>(null);
   protected readonly savingStorage = signal<boolean>(false);
+  protected readonly folderBrowserTarget = signal<SettingsFolderBrowserTarget>({ kind: 'closed' });
+
+  protected readonly folderBrowserOpen = computed(
+    () => this.folderBrowserTarget().kind !== 'closed',
+  );
+  protected readonly folderBrowseScope = computed<FolderBrowseScope>(() =>
+    this.browseFilesystemAllowed() ? 'filesystem' : 'roots',
+  );
+  protected readonly canBrowseFolders = computed(
+    () => this.browseFilesystemAllowed() || this.detectedRoots().length > 0,
+  );
+  protected readonly folderBrowserTitle = computed(() =>
+    this.browseFilesystemAllowed() ? 'Browse Container Folders' : 'Browse Media Roots',
+  );
+  protected readonly folderBrowserInitialPath = computed<string | null>(() => {
+    const target = this.folderBrowserTarget();
+    if (target.kind !== 'row') return null;
+    const path = this.libraryRoots()[target.index]?.containerPath.trim();
+    return path && path.length > 0 ? path : null;
+  });
 
   // Jellyfin form state (write-only API key)
   protected readonly jellyfinEnabled = signal<boolean>(false);
@@ -2653,7 +2824,15 @@ export class SettingsComponent implements OnInit {
     try {
       const [settingsRes, rootsRes, targetsRes] = await Promise.all([
         this.api.get<SettingsResponse>('/api/settings'),
-        this.api.get<MediaRootsResponse>('/api/files/roots').catch(() => ({ roots: [] })),
+        this.api
+          .get<MediaRootsResponse>('/api/files/roots')
+          .catch(
+            (): MediaRootsResponse => ({
+              roots: [],
+              mode: 'explicit',
+              browseFilesystemAllowed: false,
+            }),
+          ),
         this.api
           .get<NotificationTargetsListResponse>('/api/me/notification-targets', {
             channel: 'email',
@@ -2662,7 +2841,7 @@ export class SettingsComponent implements OnInit {
       ]);
 
       this.hydrateFromPublicSettings(settingsRes.settings);
-      this.detectedRoots.set(rootsRes.roots);
+      this.applyMediaRootsResponse(rootsRes);
       this.myAdminEmailTargets.set(targetsRes.targets);
       await this.loadOutbox();
     } catch (err) {
@@ -2729,8 +2908,7 @@ export class SettingsComponent implements OnInit {
   }
 
   protected addDetectedRoot(root: MediaRootInfo): void {
-    const segment = root.path.split('/').filter(Boolean).at(-1) ?? 'Media';
-    const label = segment.charAt(0).toUpperCase() + segment.slice(1);
+    const label = deriveLibraryRootLabelFromPath(root.path);
     const id = slugifyRootId(
       label,
       this.libraryRoots().map((r) => r.id),
@@ -2740,6 +2918,29 @@ export class SettingsComponent implements OnInit {
       { id, label, containerPath: root.path, jellyfinPath: '' },
     ]);
     this.storageError.set(null);
+  }
+
+  protected openFolderBrowserForAdd(): void {
+    if (!this.canBrowseFolders()) return;
+    this.folderBrowserTarget.set({ kind: 'add' });
+  }
+
+  protected openFolderBrowserForRow(index: number): void {
+    if (!this.canBrowseFolders()) return;
+    if (index < 0 || index >= this.libraryRoots().length) return;
+    this.folderBrowserTarget.set({ kind: 'row', index });
+  }
+
+  protected closeFolderBrowser(): void {
+    this.folderBrowserTarget.set({ kind: 'closed' });
+  }
+
+  protected onLibraryRootFolderSelected(pickedPath: string): void {
+    const target = this.folderBrowserTarget();
+    if (target.kind === 'closed') return;
+    this.libraryRoots.update((list) => applyPickedLibraryRootPath(list, target, pickedPath));
+    this.storageError.set(null);
+    this.folderBrowserTarget.set({ kind: 'closed' });
   }
 
   protected addEmptyRoot(): void {
@@ -2798,6 +2999,7 @@ export class SettingsComponent implements OnInit {
       });
       const res = await this.api.put<SettingsResponse>('/api/settings', payload);
       this.hydrateFromPublicSettings(res.settings);
+      await this.refreshMediaRoots();
       this.toast.success('Storage and naming settings saved');
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : 'Failed to save storage settings.';
@@ -3147,6 +3349,43 @@ export class SettingsComponent implements OnInit {
   protected formatSpeedBadge(value: number, unit: SpeedLimitUnit): string {
     if (!Number.isFinite(value) || value <= 0) return 'UNLIMITED';
     return `${value} ${unit === 'M' ? 'MB/s' : 'KB/s'}`;
+  }
+
+  protected formatSplitBadge(value: number): string {
+    return value === 1 ? '1 connection' : `${value} connections`;
+  }
+
+  protected onMaxConcurrentDownloadsInput(val: number): void {
+    this.maxConcurrentDownloads.set(
+      clampDownloaderConcurrency(val, this.maxConcurrentDownloads()),
+    );
+    this.downloaderError.set(null);
+  }
+
+  protected onDownloadSplitInput(val: number): void {
+    this.downloadSplit.set(clampDownloaderConcurrency(val, this.downloadSplit()));
+    this.downloaderError.set(null);
+  }
+
+  protected onConcurrencyNumberInput(event: Event, field: 'concurrent' | 'split'): void {
+    const raw = (event.target as HTMLInputElement).value.trim();
+    if (raw.length === 0) {
+      this.downloaderError.set(null);
+      return;
+    }
+    const current =
+      field === 'concurrent' ? this.maxConcurrentDownloads() : this.downloadSplit();
+    const clamped = clampDownloaderConcurrency(raw, current);
+    if (field === 'concurrent') {
+      this.maxConcurrentDownloads.set(clamped);
+    } else {
+      this.downloadSplit.set(clamped);
+    }
+    this.downloaderError.set(null);
+  }
+
+  protected syncConcurrencyInputValue(event: Event, value: number): void {
+    (event.target as HTMLInputElement).value = String(value);
   }
 
   protected onTotalSpeedInput(val: number): void {
@@ -3614,6 +3853,22 @@ export class SettingsComponent implements OnInit {
     if (!raw) return 0;
     const parsed = Number.parseInt(raw, 10);
     return Number.isFinite(parsed) && parsed > 0 ? Math.min(100_000, parsed) : 0;
+  }
+
+  private applyMediaRootsResponse(res: MediaRootsResponse): void {
+    this.detectedRoots.set(res.roots);
+    const allowed = res.browseFilesystemAllowed === true;
+    this.browseFilesystemAllowed.set(allowed);
+    this.mediaRootsMode.set(res.mode ?? (allowed ? 'dynamic' : 'explicit'));
+  }
+
+  private async refreshMediaRoots(): Promise<void> {
+    try {
+      const rootsRes = await this.api.get<MediaRootsResponse>('/api/files/roots');
+      this.applyMediaRootsResponse(rootsRes);
+    } catch {
+      // Non-fatal: keep existing roots state if refresh fails after a successful save
+    }
   }
 
   private hydrateFromPublicSettings(s: PublicSettings): void {

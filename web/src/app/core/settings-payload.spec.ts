@@ -4,8 +4,11 @@ import {
   DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
   DEFAULT_USER_DIGEST,
   MAX_ADMIN_EMAIL_RECIPIENTS,
+  MAX_DOWNLOADER_CONCURRENCY,
   MAX_SUBTITLE_PREFERRED_LANGUAGES,
+  MIN_DOWNLOADER_CONCURRENCY,
   type NotificationsSettingsDraft,
+  applyPickedLibraryRootPath,
   buildCreditsSettingsUpdatePayload,
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
@@ -17,6 +20,8 @@ import {
   buildTestJellyfinPayload,
   buildTestManifestPayload,
   buildTestOpenSubtitlesPayload,
+  clampDownloaderConcurrency,
+  deriveLibraryRootLabelFromPath,
   formatSpeedLimitSetting,
   isValidDailyTime,
   isValidEmailAddress,
@@ -205,6 +210,102 @@ describe('Write-Only Settings Payload Builders', () => {
     expect(slugifyRootId('Movies', [])).toBe('movies');
     expect(slugifyRootId('Movies', ['movies'])).toBe('movies-2');
     expect(slugifyRootId('4K Movies!', ['4k-movies', '4k-movies-2'])).toBe('4k-movies-3');
+  });
+
+  it('derives labels and applies picked Library Root paths for add and row targets without clobbering custom fields', () => {
+    expect(deriveLibraryRootLabelFromPath('/media/rclone/gdrive/movies')).toBe('Movies');
+    expect(deriveLibraryRootLabelFromPath('/')).toBe('Media');
+
+    // Add mode appends with unique slug
+    const addedFirst = applyPickedLibraryRootPath([], { kind: 'add' }, '/mnt/disk1/movies');
+    expect(addedFirst).toEqual([
+      { id: 'movies', label: 'Movies', containerPath: '/mnt/disk1/movies', jellyfinPath: '' },
+    ]);
+
+    const addedSecond = applyPickedLibraryRootPath(
+      addedFirst,
+      { kind: 'add' },
+      '/mnt/disk2/movies',
+    );
+    expect(addedSecond[1]).toEqual({
+      id: 'movies-2',
+      label: 'Movies',
+      containerPath: '/mnt/disk2/movies',
+      jellyfinPath: '',
+    });
+
+    // Row mode preserves existing custom label, id, and jellyfinPath
+    const existingRows = [
+      {
+        id: 'custom-movies',
+        label: '4K Movies',
+        containerPath: '/old/movies',
+        jellyfinPath: '/jf/movies',
+      },
+      {
+        id: '',
+        label: 'Anime',
+        containerPath: '',
+        jellyfinPath: '',
+      },
+      {
+        id: 'library',
+        label: '',
+        containerPath: '',
+        jellyfinPath: '',
+      },
+    ];
+
+    const updatedCustom = applyPickedLibraryRootPath(
+      existingRows,
+      { kind: 'row', index: 0 },
+      '/mnt/user/movies',
+    );
+    expect(updatedCustom[0]).toEqual({
+      id: 'custom-movies',
+      label: '4K Movies',
+      containerPath: '/mnt/user/movies',
+      jellyfinPath: '/jf/movies',
+    });
+
+    // Row mode with non-blank label and blank id derives id from label
+    const updatedBlankId = applyPickedLibraryRootPath(
+      existingRows,
+      { kind: 'row', index: 1 },
+      '/mnt/user/japanese-shows',
+    );
+    expect(updatedBlankId[1]).toEqual({
+      id: 'anime',
+      label: 'Anime',
+      containerPath: '/mnt/user/japanese-shows',
+      jellyfinPath: '',
+    });
+
+    // Row mode with fresh empty-row placeholder replaces default "library" id and blank label
+    const updatedPlaceholder = applyPickedLibraryRootPath(
+      existingRows,
+      { kind: 'row', index: 2 },
+      '/mnt/user/tv',
+    );
+    expect(updatedPlaceholder[2]).toEqual({
+      id: 'tv',
+      label: 'Tv',
+      containerPath: '/mnt/user/tv',
+      jellyfinPath: '',
+    });
+  });
+
+  it('clamps Downloader concurrency and split values cleanly to 1-16', () => {
+    expect(MIN_DOWNLOADER_CONCURRENCY).toBe(1);
+    expect(MAX_DOWNLOADER_CONCURRENCY).toBe(16);
+    expect(clampDownloaderConcurrency(0, 3)).toBe(1);
+    expect(clampDownloaderConcurrency(-5, 3)).toBe(1);
+    expect(clampDownloaderConcurrency(17, 3)).toBe(16);
+    expect(clampDownloaderConcurrency('24', 3)).toBe(16);
+    expect(clampDownloaderConcurrency('8', 3)).toBe(8);
+    expect(clampDownloaderConcurrency('   ', 4)).toBe(4);
+    expect(clampDownloaderConcurrency(Number.NaN, 12)).toBe(12);
+    expect(clampDownloaderConcurrency(7.9, 3)).toBe(7);
   });
 
   it('normalizes and serializes jellyfinExcludedLibraryIds and jellyfinExcludedTags in Jellyfin payload', () => {
