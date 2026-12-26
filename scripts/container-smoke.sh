@@ -7,6 +7,7 @@ MOCK_NAME="bro-watch-smoke-mock-$$"
 C1_NAME="bro-watch-smoke-99-$$"
 C2_NAME="bro-watch-smoke-1000-$$"
 C3_NAME="bro-watch-smoke-unready-$$"
+C4_NAME="bro-watch-smoke-dynamic-$$"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bro-watch-smoke.XXXXXX")"
 
 log() {
@@ -20,7 +21,7 @@ fail() {
 
 cleanup() {
   set +e
-  docker rm -f "$C1_NAME" "$C2_NAME" "$C3_NAME" "$MOCK_NAME" >/dev/null 2>&1 || true
+  docker rm -f "$C1_NAME" "$C2_NAME" "$C3_NAME" "$C4_NAME" "$MOCK_NAME" >/dev/null 2>&1 || true
   docker network rm "$NET_NAME" >/dev/null 2>&1 || true
   if [ -n "$TMP_ROOT" ] && [ -d "$TMP_ROOT" ]; then
     # Clean files potentially owned by container UIDs via root inside image
@@ -418,5 +419,111 @@ log "Verified /api/ready returned 503 with checks.aria2.ok=false when aria2c RPC
 
 docker stop -t 10 "$C3_NAME" >/dev/null
 docker rm "$C3_NAME" >/dev/null
+
+# ============================================================================
+# Scenario 4: Dynamic mode (MEDIA_ROOTS="", PUID=99, PGID=100)
+# ============================================================================
+log "=== Scenario 4: Dynamic Library Roots mode (MEDIA_ROOTS=\"\", PUID=99) ==="
+S4_DIR="${TMP_ROOT}/s4"
+mkdir -p "${S4_DIR}/config" "${S4_DIR}/custom-movies"
+chmod 0777 "${S4_DIR}/custom-movies"
+
+HOST_PORT_4=18084
+docker run -d \
+  --name "$C4_NAME" \
+  --network "$NET_NAME" \
+  -p "127.0.0.1:${HOST_PORT_4}:8080" \
+  -e PUID=99 \
+  -e PGID=100 \
+  -e UMASK=022 \
+  -e MEDIA_ROOTS="" \
+  -e ADMIN_USERNAME=smokeadmin \
+  -e ADMIN_PASSWORD=SmokePassword123! \
+  -v "${S4_DIR}/config:/config" \
+  -v "${S4_DIR}/custom-movies:/mnt/custom-movies" \
+  "$IMAGE" >/dev/null
+
+wait_for_ready "http://127.0.0.1:${HOST_PORT_4}/api/ready" "$C4_NAME"
+log "Scenario 4 /api/ready returned 200 on first run with empty libraryRoots: $(cat "${TMP_ROOT}/ready.json")"
+
+COOKIE_JAR_4="${TMP_ROOT}/cookies4.txt"
+login4_code="$(curl -s -o "${TMP_ROOT}/login4.json" -w '%{http_code}' \
+  -c "$COOKIE_JAR_4" \
+  -H "Content-Type: application/json" \
+  -H "Origin: http://127.0.0.1:${HOST_PORT_4}" \
+  -d '{"username":"smokeadmin","password":"SmokePassword123!"}' \
+  "http://127.0.0.1:${HOST_PORT_4}/api/auth/login")"
+[ "$login4_code" = "200" ] || fail "Scenario 4 admin login failed (HTTP ${login4_code})"
+
+curl -fsS -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/files/roots" > "${TMP_ROOT}/roots4.json"
+roots4_mode="$(json_field "${TMP_ROOT}/roots4.json" 'data.mode')"
+roots4_browse="$(json_field "${TMP_ROOT}/roots4.json" 'data.browseFilesystemAllowed')"
+[ "$roots4_mode" = "dynamic" ] || fail "Expected dynamic mode, got ${roots4_mode}"
+[ "$roots4_browse" = "true" ] || fail "Expected browseFilesystemAllowed=true, got ${roots4_browse}"
+
+curl -fsS -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/files/browse?scope=filesystem" > "${TMP_ROOT}/browse4.json"
+has_mnt="$(json_field "${TMP_ROOT}/browse4.json" 'data.directories.some(d => d.name === "mnt")')"
+hides_system="$(json_field "${TMP_ROOT}/browse4.json" '!data.directories.some(d => ["etc","config","app","var","tmp","proc","sys"].includes(d.name))')"
+[ "$has_mnt" = "true" ] || fail "Expected /mnt to be visible in filesystem browse: $(cat "${TMP_ROOT}/browse4.json")"
+[ "$hides_system" = "true" ] || fail "Expected /etc, /config, /app, /var, /tmp, /proc, /sys to be hidden: $(cat "${TMP_ROOT}/browse4.json")"
+
+etc_code="$(curl -s -o "${TMP_ROOT}/etc4.json" -w '%{http_code}' -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/files/browse?scope=filesystem&path=%2Fetc")"
+[ "$etc_code" = "403" ] || fail "Expected 403 for /etc filesystem browse, got ${etc_code}"
+cfg_code="$(curl -s -o "${TMP_ROOT}/cfg4.json" -w '%{http_code}' -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/files/browse?scope=filesystem&path=%2Fconfig")"
+[ "$cfg_code" = "403" ] || fail "Expected 403 for /config filesystem browse, got ${cfg_code}"
+log "Verified dynamic mode / browse hides system dirs and /config and returns 403 on direct access"
+
+settings4_code="$(curl -s -o "${TMP_ROOT}/settings4.json" -w '%{http_code}' \
+  -X PUT \
+  -b "$COOKIE_JAR_4" \
+  -H "Content-Type: application/json" \
+  -H "Origin: http://127.0.0.1:${HOST_PORT_4}" \
+  -d '{"libraryRoots":[{"id":"custom-movies","label":"Custom Movies","containerPath":"/mnt/custom-movies"}]}' \
+  "http://127.0.0.1:${HOST_PORT_4}/api/settings")"
+[ "$settings4_code" = "200" ] || fail "Scenario 4 PUT /api/settings failed (HTTP ${settings4_code}): $(cat "${TMP_ROOT}/settings4.json")"
+
+curl -fsS -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/files/roots" > "${TMP_ROOT}/roots4_after.json"
+roots4_path="$(json_field "${TMP_ROOT}/roots4_after.json" 'data.roots[0]?.path')"
+[ "$roots4_path" = "/mnt/custom-movies" ] || fail "Expected saved Library Root /mnt/custom-movies immediately, got ${roots4_path}"
+
+dl4_code="$(curl -s -o "${TMP_ROOT}/dl4.json" -w '%{http_code}' \
+  -b "$COOKIE_JAR_4" \
+  -H "Content-Type: application/json" \
+  -H "Origin: http://127.0.0.1:${HOST_PORT_4}" \
+  -d '{
+    "mediaType": "movie",
+    "imdbId": "tt1375666",
+    "title": "Dynamic Root Film",
+    "year": "2026",
+    "sourceUrl": "http://mock-origin:9000/redirect-video",
+    "sourceHeaders": { "X-Custom-Auth": "smoke-token-123" },
+    "destinationBaseDir": "/mnt/custom-movies",
+    "extension": ".mkv",
+    "useJellyfinNaming": true,
+    "collisionPolicy": "error"
+  }' \
+  "http://127.0.0.1:${HOST_PORT_4}/api/downloads")"
+[ "$dl4_code" = "201" ] || fail "Scenario 4 enqueue download failed (HTTP ${dl4_code}): $(cat "${TMP_ROOT}/dl4.json")"
+dl4_id="$(json_field "${TMP_ROOT}/dl4.json" 'data.download.id')"
+
+tries=0
+dl4_status=""
+while [ "$tries" -lt 60 ]; do
+  curl -fsS -b "$COOKIE_JAR_4" "http://127.0.0.1:${HOST_PORT_4}/api/downloads" > "${TMP_ROOT}/list4.json"
+  dl4_status="$(json_field "${TMP_ROOT}/list4.json" "data.downloads.find(d => d.id === ${dl4_id}).status")"
+  if [ "$dl4_status" = "completed" ] || [ "$dl4_status" = "failed" ]; then
+    break
+  fi
+  sleep 0.5
+  tries=$((tries + 1))
+done
+[ "$dl4_status" = "completed" ] || fail "Scenario 4 dynamic-root download did not complete (status=${dl4_status})"
+
+s4_owner="$(docker run --rm -v "${S4_DIR}/custom-movies:/m:ro" --entrypoint stat "$IMAGE" -c '%u:%g' '/m/Dynamic Root Film (2026)/Dynamic Root Film (2026).mkv')"
+[ "$s4_owner" = "99:100" ] || fail "Expected Scenario 4 file owner 99:100, got ${s4_owner}"
+log "Verified dynamic Library Root save and download staging under /mnt/custom-movies/.incomplete (${s4_owner})"
+
+docker stop -t 10 "$C4_NAME" >/dev/null
+docker rm "$C4_NAME" >/dev/null
 
 log "ALL CONTAINER SMOKE TESTS PASSED!"

@@ -119,6 +119,7 @@ export interface AppConfig {
   configDir: string;
   mediaDir: string;
   mediaRoots: string[];
+  mediaRootsExplicit: boolean;
   staticDir?: string;
   cookieSecure: CookieSecureMode;
   trustProxy: boolean;
@@ -128,9 +129,12 @@ export interface AppConfig {
   aria2RpcSecret?: string;
 }
 
-function parseMediaRoots(rawRoots: string | undefined, fallbackMediaDir: string): string[] {
+function parseMediaRoots(
+  rawRoots: string | undefined,
+  fallbackMediaDir: string,
+): { mediaRoots: string[]; mediaRootsExplicit: boolean } {
   if (!rawRoots) {
-    return [fallbackMediaDir];
+    return { mediaRoots: [fallbackMediaDir], mediaRootsExplicit: false };
   }
   const seen = new Set<string>();
   const roots: string[] = [];
@@ -141,12 +145,18 @@ function parseMediaRoots(rawRoots: string | undefined, fallbackMediaDir: string)
       roots.push(trimmed);
     }
   }
-  return roots.length > 0 ? roots : [fallbackMediaDir];
+  if (roots.length > 0) {
+    return { mediaRoots: roots, mediaRootsExplicit: true };
+  }
+  return { mediaRoots: [fallbackMediaDir], mediaRootsExplicit: false };
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
   const parsed = envSchema.parse(env);
-  const mediaRoots = parseMediaRoots(parsed.MEDIA_ROOTS, parsed.MEDIA_DIR);
+  const { mediaRoots, mediaRootsExplicit } = parseMediaRoots(
+    parsed.MEDIA_ROOTS,
+    parsed.MEDIA_DIR,
+  );
   const mediaDir = mediaRoots[0] ?? parsed.MEDIA_DIR;
 
   return {
@@ -154,6 +164,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     configDir: parsed.CONFIG_DIR,
     mediaDir,
     mediaRoots,
+    mediaRootsExplicit,
     staticDir: parsed.STATIC_DIR,
     cookieSecure: parsed.COOKIE_SECURE,
     trustProxy: parsed.TRUST_PROXY,

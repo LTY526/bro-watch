@@ -40,6 +40,7 @@ import {
   type DownloadManager,
   type LinkedRequestUpdate,
 } from './downloader';
+import { getEffectiveMediaRoots } from './filesystem';
 import {
   evaluateJellyfinAvailability,
   type JellyfinAvailabilityCache,
@@ -276,6 +277,7 @@ export interface RequestsServiceOptions {
   jellyfinFetch?: typeof fetch;
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   jellyfinDebounceMs?: number;
+  denylistedSystemRoots?: readonly string[];
   now?: () => number;
 }
 
@@ -359,6 +361,7 @@ export class RequestsService {
   private readonly jellyfinFetch?: typeof fetch;
   private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   private readonly jellyfinDebounceMs: number;
+  private readonly denylistedSystemRoots?: readonly string[];
   private readonly now: () => number;
 
   constructor(options: RequestsServiceOptions) {
@@ -379,6 +382,7 @@ export class RequestsService {
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
+    this.denylistedSystemRoots = options.denylistedSystemRoots;
   }
 
   private redactUserText(text: string | null | undefined): string | null {
@@ -1645,15 +1649,21 @@ export class RequestsService {
       if (externalItemIds.length > 0 && options.triggerJellyfinRefresh === true) {
         const settings = getRawSettings(this.db);
         if (settings.jellyfinEnabled) {
-          const refreshRoot =
-            settings.libraryRoots[0]?.containerPath ?? this.config.mediaRoots[0] ?? '/';
-          enqueueJellyfinRefresh(this.db, {
-            containerPath: refreshRoot,
-            mountRoot: refreshRoot,
-            debounceMs: this.jellyfinDebounceMs,
-            now,
-          });
-          jellyfinRefreshQueuedInTx = true;
+          const effectiveRoots = getEffectiveMediaRoots(
+            this.db,
+            this.config,
+            this.denylistedSystemRoots,
+          );
+          const refreshRoot = settings.libraryRoots[0]?.containerPath ?? effectiveRoots[0];
+          if (refreshRoot) {
+            enqueueJellyfinRefresh(this.db, {
+              containerPath: refreshRoot,
+              mountRoot: refreshRoot,
+              debounceMs: this.jellyfinDebounceMs,
+              now,
+            });
+            jellyfinRefreshQueuedInTx = true;
+          }
         }
       }
 

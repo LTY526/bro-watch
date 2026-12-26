@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import {
   accessSync,
   constants as fsConstants,
@@ -14,6 +15,7 @@ import {
 } from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import type { AppConfig } from '../config';
 import type { CollisionPolicy, MediaType } from '../db';
 import {
   detectSeriesNamingInDirectory,
@@ -24,6 +26,26 @@ import {
 
 export const INCOMPLETE_DIR_NAME = '.incomplete';
 export const MAX_COMPONENT_UTF8_BYTES = 255;
+
+export const DENYLISTED_SYSTEM_ROOTS: readonly string[] = [
+  '/app',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/lib',
+  '/lib32',
+  '/lib64',
+  '/libx32',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/var',
+] as const;
 
 const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 const SMB_ILLEGAL_CHARS_PATTERN = /[<>:"/\\|?*]/g;
@@ -140,7 +162,24 @@ export interface MediaRootInfo {
   writable: boolean;
 }
 
-function isWithinRoot(targetPath: string, rootPath: string): boolean {
+export interface CanonicalPathResult {
+  canonicalPath: string;
+  hasDanglingSymlink: boolean;
+  symlinkResolvedToRoot: boolean;
+}
+
+export interface ValidateLibraryRootOptions {
+  containerPath: string;
+  config?: Pick<AppConfig, 'configDir' | 'mediaRoots' | 'mediaRootsExplicit'>;
+  denylistedSystemRoots?: readonly string[];
+}
+
+export interface BrowseFilesystemOptions {
+  configDir: string;
+  denylistedSystemRoots?: readonly string[];
+}
+
+export function isWithinRoot(targetPath: string, rootPath: string): boolean {
   if (rootPath === path.sep) {
     return targetPath.startsWith(path.sep);
   }
@@ -155,10 +194,9 @@ function safeLstat(targetPath: string): ReturnType<typeof lstatSync> | null {
   }
 }
 
-function canonicalizePathPreservingMissingSuffix(rawAbsolutePath: string): {
-  canonicalPath: string;
-  hasDanglingSymlink: boolean;
-} {
+export function canonicalizePathPreservingMissingSuffix(
+  rawAbsolutePath: string,
+): CanonicalPathResult {
   const normalized = path.resolve(rawAbsolutePath);
 
   // Check if the leaf itself is a dangling symlink
@@ -166,9 +204,17 @@ function canonicalizePathPreservingMissingSuffix(rawAbsolutePath: string): {
   if (leafLstat?.isSymbolicLink()) {
     try {
       const realLeaf = realpathSync(normalized);
-      return { canonicalPath: realLeaf, hasDanglingSymlink: false };
+      return {
+        canonicalPath: realLeaf,
+        hasDanglingSymlink: false,
+        symlinkResolvedToRoot: realLeaf === path.sep,
+      };
     } catch {
-      return { canonicalPath: normalized, hasDanglingSymlink: true };
+      return {
+        canonicalPath: normalized,
+        hasDanglingSymlink: true,
+        symlinkResolvedToRoot: false,
+      };
     }
   }
 
@@ -187,9 +233,14 @@ function canonicalizePathPreservingMissingSuffix(rawAbsolutePath: string): {
                 ? path.join(realAncestor, ...missingSegments.reverse())
                 : realAncestor,
             hasDanglingSymlink: false,
+            symlinkResolvedToRoot: realAncestor === path.sep,
           };
         } catch {
-          return { canonicalPath: normalized, hasDanglingSymlink: true };
+          return {
+            canonicalPath: normalized,
+            hasDanglingSymlink: true,
+            symlinkResolvedToRoot: false,
+          };
         }
       }
       try {
@@ -200,9 +251,14 @@ function canonicalizePathPreservingMissingSuffix(rawAbsolutePath: string): {
               ? path.join(realAncestor, ...missingSegments.reverse())
               : realAncestor,
           hasDanglingSymlink: false,
+          symlinkResolvedToRoot: false,
         };
       } catch {
-        return { canonicalPath: normalized, hasDanglingSymlink: true };
+        return {
+          canonicalPath: normalized,
+          hasDanglingSymlink: true,
+          symlinkResolvedToRoot: false,
+        };
       }
     }
 
@@ -214,10 +270,249 @@ function canonicalizePathPreservingMissingSuffix(rawAbsolutePath: string): {
             ? path.join(current, ...missingSegments.reverse())
             : current,
         hasDanglingSymlink: false,
+        symlinkResolvedToRoot: false,
       };
     }
     missingSegments.push(path.basename(current));
     current = parent;
+  }
+}
+
+function buildNormalizedDenylist(
+  configDir?: string,
+  denylistedRoots: readonly string[] = DENYLISTED_SYSTEM_ROOTS,
+): string[] {
+  const blocked = new Set<string>();
+  const rawEntries = [
+    ...denylistedRoots,
+    ...(configDir && configDir.trim().length > 0 ? [configDir] : []),
+  ];
+
+  for (const rawEntry of rawEntries) {
+    const trimmed = rawEntry.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (resolved !== path.sep) {
+      blocked.add(resolved);
+    }
+    const { canonicalPath } = canonicalizePathPreservingMissingSuffix(resolved);
+    if (canonicalPath !== path.sep) {
+      blocked.add(canonicalPath);
+    }
+  }
+
+  return Array.from(blocked);
+}
+
+export function isDenylistedSystemPath(
+  targetPath: string,
+  configDir?: string,
+  denylistedRoots: readonly string[] = DENYLISTED_SYSTEM_ROOTS,
+): boolean {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+    return false;
+  }
+  const normalized = path.resolve(targetPath);
+  const { canonicalPath } = canonicalizePathPreservingMissingSuffix(normalized);
+  const blockedRoots = buildNormalizedDenylist(configDir, denylistedRoots);
+
+  return blockedRoots.some(
+    (blockedRoot) =>
+      isWithinRoot(normalized, blockedRoot) || isWithinRoot(canonicalPath, blockedRoot),
+  );
+}
+
+export function validateLibraryRootPath(options: ValidateLibraryRootOptions): string {
+  const { containerPath, config, denylistedSystemRoots } = options;
+
+  if (typeof containerPath !== 'string' || containerPath.trim().length === 0) {
+    throw new FilesystemError('INVALID_PATH', 'Library root path must be a non-empty string', 400);
+  }
+  const trimmed = containerPath.trim();
+  if (trimmed.includes('\0') || trimmed.includes('\\')) {
+    throw new FilesystemError('INVALID_PATH', 'Library root path contains forbidden characters', 400);
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new FilesystemError('INVALID_PATH', 'Library root path must be absolute', 400);
+  }
+
+  const rawSegments = trimmed.split('/');
+  if (rawSegments.some((segment) => segment === '..')) {
+    throw new FilesystemError('PATH_TRAVERSAL', 'Path traversal segments are not allowed', 400);
+  }
+  if (rawSegments.some((segment) => segment.toLowerCase() === INCOMPLETE_DIR_NAME)) {
+    throw new FilesystemError(
+      'INCOMPLETE_DIR_FORBIDDEN',
+      'Library root cannot target the .incomplete staging directory',
+      400,
+    );
+  }
+
+  const normalized = path.resolve(trimmed);
+  if (normalized === path.sep) {
+    throw new FilesystemError(
+      'SYSTEM_PATH_FORBIDDEN',
+      'Filesystem root "/" cannot be used as a library root',
+      400,
+    );
+  }
+
+  const { canonicalPath, hasDanglingSymlink, symlinkResolvedToRoot } =
+    canonicalizePathPreservingMissingSuffix(normalized);
+  if (hasDanglingSymlink) {
+    throw new FilesystemError('SYMLINK_ESCAPE', 'Dangling symbolic links are not allowed', 400);
+  }
+  if (symlinkResolvedToRoot || canonicalPath === path.sep) {
+    throw new FilesystemError(
+      'SYSTEM_PATH_FORBIDDEN',
+      'Library root cannot resolve to filesystem root "/"',
+      400,
+    );
+  }
+  if (containsIncompleteSegment(canonicalPath)) {
+    throw new FilesystemError(
+      'INCOMPLETE_DIR_FORBIDDEN',
+      'Library root cannot target the .incomplete staging directory',
+      400,
+    );
+  }
+
+  if (config?.configDir && isDenylistedSystemPath(trimmed, config.configDir, [])) {
+    throw new FilesystemError(
+      'SYSTEM_PATH_FORBIDDEN',
+      'Configuration directory cannot be used as a library root',
+      400,
+    );
+  }
+
+  if (config?.mediaRootsExplicit) {
+    const canonicalExplicitRoots = getCanonicalMediaRoots(config.mediaRoots);
+    if (!findMostSpecificRoot(canonicalPath, canonicalExplicitRoots)) {
+      throw new FilesystemError(
+        'PATH_OUTSIDE_MEDIA_ROOTS',
+        'Library root path must be inside configured MEDIA_ROOTS',
+        400,
+      );
+    }
+  } else {
+    const denylist = denylistedSystemRoots ?? DENYLISTED_SYSTEM_ROOTS;
+    if (isDenylistedSystemPath(trimmed, config?.configDir, denylist)) {
+      throw new FilesystemError(
+        'SYSTEM_PATH_FORBIDDEN',
+        'System directory cannot be used as a library root',
+        400,
+      );
+    }
+  }
+
+  return canonicalPath;
+}
+
+function readStoredLibraryRootPaths(db: Database): string[] {
+  try {
+    const row = db
+      .query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'libraryRoots'")
+      .get();
+    if (!row) return [];
+    const parsed: unknown = JSON.parse(row.value_json);
+    if (!Array.isArray(parsed)) return [];
+    const paths: string[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        'containerPath' in item &&
+        typeof (item as { containerPath?: unknown }).containerPath === 'string'
+      ) {
+        const trimmed = (item as { containerPath: string }).containerPath.trim();
+        if (trimmed.length > 0) {
+          paths.push(trimmed);
+        }
+      }
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+export function getEffectiveMediaRoots(
+  db: Database | undefined,
+  config: AppConfig,
+  denylistedSystemRoots?: readonly string[],
+): string[] {
+  if (config.mediaRootsExplicit) {
+    return getCanonicalMediaRoots(config.mediaRoots);
+  }
+
+  if (db) {
+    const storedPaths = readStoredLibraryRootPaths(db);
+    if (storedPaths.length > 0) {
+      const seen = new Set<string>();
+      const validRoots: string[] = [];
+      for (const candidate of storedPaths) {
+        try {
+          const canonical = validateLibraryRootPath({
+            containerPath: candidate,
+            config,
+            denylistedSystemRoots,
+          });
+          if (!seen.has(canonical)) {
+            seen.add(canonical);
+            validRoots.push(canonical);
+          }
+        } catch {
+          // Skip invalid or denylisted stored entries
+        }
+      }
+      if (validRoots.length > 0) {
+        return validRoots;
+      }
+    }
+  }
+
+  // Fallback to MEDIA_DIR when no Library Roots are configured yet, only if it exists and is writable
+  if (config.mediaDir && config.mediaDir.trim().length > 0) {
+    try {
+      const fallbackCanonical = validateLibraryRootPath({
+        containerPath: path.resolve(config.mediaDir),
+        config,
+        denylistedSystemRoots,
+      });
+      if (existsSync(fallbackCanonical) && statSync(fallbackCanonical).isDirectory()) {
+        accessSync(fallbackCanonical, fsConstants.R_OK | fsConstants.W_OK);
+        return [fallbackCanonical];
+      }
+    } catch {
+      // Fallback MEDIA_DIR is absent, unwritable, or denylisted — start with empty roots
+    }
+  }
+
+  return [];
+}
+
+export function getEffectiveMediaRootsWithRowRoot(
+  db: Database | undefined,
+  config: AppConfig,
+  rowDestinationRoot: string | null | undefined,
+  denylistedSystemRoots?: readonly string[],
+): string[] {
+  const baseRoots = getEffectiveMediaRoots(db, config, denylistedSystemRoots);
+  if (typeof rowDestinationRoot !== 'string' || rowDestinationRoot.trim().length === 0) {
+    return baseRoots;
+  }
+  try {
+    const canonicalRowRoot = validateLibraryRootPath({
+      containerPath: rowDestinationRoot,
+      config,
+      denylistedSystemRoots,
+    });
+    if (baseRoots.includes(canonicalRowRoot)) {
+      return baseRoots;
+    }
+    return [...baseRoots, canonicalRowRoot];
+  } catch {
+    return baseRoots;
   }
 }
 
@@ -937,6 +1232,149 @@ export function browseMediaDir(
     parentPath,
     directories,
     files,
+  };
+}
+
+export function browseFilesystemDir(
+  targetPath: string | undefined,
+  options: BrowseFilesystemOptions,
+): BrowseMediaResult {
+  const rawPath = targetPath && targetPath.trim().length > 0 ? targetPath.trim() : path.sep;
+
+  if (rawPath.includes('\0') || rawPath.includes('\\')) {
+    throw new FilesystemError('INVALID_PATH', 'Path contains forbidden characters', 400);
+  }
+  const rawSegments = rawPath.split('/');
+  if (rawSegments.some((segment) => segment === '..')) {
+    throw new FilesystemError('PATH_TRAVERSAL', 'Path traversal segments are not allowed', 403);
+  }
+  if (!path.isAbsolute(rawPath)) {
+    throw new FilesystemError('INVALID_PATH', 'Path must be absolute', 400);
+  }
+  if (rawSegments.some((segment) => segment.toLowerCase() === INCOMPLETE_DIR_NAME)) {
+    throw new FilesystemError(
+      'INCOMPLETE_DIR_FORBIDDEN',
+      'Access to .incomplete staging directory is forbidden',
+      403,
+    );
+  }
+
+  const denylist = options.denylistedSystemRoots ?? DENYLISTED_SYSTEM_ROOTS;
+  const normalized = path.resolve(rawPath);
+  const { canonicalPath, hasDanglingSymlink, symlinkResolvedToRoot } =
+    canonicalizePathPreservingMissingSuffix(normalized);
+
+  if (hasDanglingSymlink) {
+    throw new FilesystemError('SYMLINK_ESCAPE', 'Dangling symbolic links are not allowed', 403);
+  }
+  if (symlinkResolvedToRoot || (normalized !== path.sep && canonicalPath === path.sep)) {
+    throw new FilesystemError(
+      'SYSTEM_PATH_FORBIDDEN',
+      'Symlinks resolving to filesystem root are forbidden',
+      403,
+    );
+  }
+  if (isDenylistedSystemPath(normalized, options.configDir, denylist)) {
+    throw new FilesystemError(
+      'SYSTEM_PATH_FORBIDDEN',
+      'Access to system directory is forbidden',
+      403,
+    );
+  }
+  if (containsIncompleteSegment(canonicalPath)) {
+    throw new FilesystemError(
+      'INCOMPLETE_DIR_FORBIDDEN',
+      'Access to .incomplete staging directory is forbidden',
+      403,
+    );
+  }
+
+  if (!existsSync(canonicalPath)) {
+    throw new FilesystemError('NOT_FOUND', 'Directory does not exist', 404);
+  }
+
+  let dirStat;
+  try {
+    dirStat = statSync(canonicalPath);
+  } catch {
+    throw new FilesystemError('PERMISSION_DENIED', 'Directory is not accessible', 403);
+  }
+  if (!dirStat.isDirectory()) {
+    throw new FilesystemError('NOT_A_DIRECTORY', 'Requested path is not a directory', 400);
+  }
+
+  let rawEntries;
+  try {
+    rawEntries = readdirSync(canonicalPath, { withFileTypes: true });
+  } catch {
+    throw new FilesystemError('PERMISSION_DENIED', 'Directory is not readable', 403);
+  }
+
+  const directories: MediaDirEntry[] = [];
+  for (const entry of rawEntries) {
+    if (
+      entry.name.toLowerCase() === INCOMPLETE_DIR_NAME ||
+      entry.name.startsWith('.bro-watch-tmp-')
+    ) {
+      continue;
+    }
+
+    const entryPath = path.join(canonicalPath, entry.name);
+    let realEntryPath: string;
+    try {
+      realEntryPath = realpathSync(entryPath);
+    } catch {
+      continue;
+    }
+
+    if (realEntryPath === path.sep) {
+      continue;
+    }
+    if (
+      isDenylistedSystemPath(entryPath, options.configDir, denylist) ||
+      isDenylistedSystemPath(realEntryPath, options.configDir, denylist)
+    ) {
+      continue;
+    }
+    if (containsIncompleteSegment(realEntryPath)) {
+      continue;
+    }
+
+    let targetStat;
+    try {
+      targetStat = statSync(realEntryPath);
+    } catch {
+      continue;
+    }
+
+    if (targetStat.isDirectory()) {
+      directories.push({
+        name: entry.name,
+        path: realEntryPath,
+        type: 'directory',
+      });
+    }
+  }
+
+  directories.sort((a, b) => a.name.localeCompare(b.name));
+
+  let parentPath: string | null = null;
+  if (canonicalPath !== path.sep) {
+    const parentCandidate = path.dirname(canonicalPath);
+    if (
+      parentCandidate === path.sep ||
+      !isDenylistedSystemPath(parentCandidate, options.configDir, denylist)
+    ) {
+      parentPath = parentCandidate;
+    }
+  }
+
+  return {
+    path: canonicalPath,
+    mountRoot: path.sep,
+    parentPath,
+    directories,
+    files: [],
   };
 }
 

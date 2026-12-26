@@ -1,9 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import path from 'node:path';
+import type { AppConfig } from '../config';
 import type { EventJobRow } from '../db';
 import type { DomainEventBus } from '../events/bus';
 import { enqueueOutboxJob, type OutboxWorker } from '../events/outbox';
 import { getRawSettings } from '../routes/settings';
+import { getEffectiveMediaRoots } from '../services/filesystem';
 import {
   mapContainerToJellyfinPath,
   notifyJellyfinLibrary,
@@ -29,6 +31,8 @@ export interface JellyfinRefreshJobPayload {
 
 export interface RegisterJellyfinListenerDeps extends JellyfinFetchOptions {
   db: Database;
+  config?: AppConfig;
+  denylistedSystemRoots?: readonly string[];
   eventBus: DomainEventBus;
   outboxWorker: OutboxWorker;
   availabilityCache?: JellyfinAvailabilityCache;
@@ -133,7 +137,17 @@ export function enqueueJellyfinRefresh(
 }
 
 export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): () => void {
-  const { db, eventBus, outboxWorker, availabilityCache, fetchFn, timeoutMs, debounceMs } = deps;
+  const {
+    db,
+    config,
+    denylistedSystemRoots,
+    eventBus,
+    outboxWorker,
+    availabilityCache,
+    fetchFn,
+    timeoutMs,
+    debounceMs,
+  } = deps;
 
   outboxWorker.registerHandler(JELLYFIN_REFRESH_EVENT, async (_job, payload) => {
     const parsed = (payload ?? {}) as Partial<JellyfinRefreshJobPayload>;
@@ -157,7 +171,13 @@ export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): ()
     if (!settings.jellyfinEnabled) {
       return;
     }
-    const defaultRoot = settings.libraryRoots[0]?.containerPath ?? '/';
+    const effectiveRoots = config
+      ? getEffectiveMediaRoots(db, config, denylistedSystemRoots)
+      : [];
+    const defaultRoot = settings.libraryRoots[0]?.containerPath ?? effectiveRoots[0];
+    if (!defaultRoot) {
+      return;
+    }
     enqueueJellyfinRefresh(db, {
       containerPath: defaultRoot,
       mountRoot: defaultRoot,

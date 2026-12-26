@@ -9,16 +9,19 @@ import {
 import type { AppConfig } from '../config';
 import {
   FilesystemError,
+  browseFilesystemDir,
   browseMediaDir,
   buildDestinationPath,
   checkDestinationCollision,
   createMediaDir,
+  getEffectiveMediaRoots,
   listMediaRoots,
 } from '../services/filesystem';
 
 export interface FilesRouterDeps {
   db: Database;
   config: AppConfig;
+  denylistedSystemRoots?: readonly string[];
 }
 
 const mkdirSchema = z.object({
@@ -56,22 +59,61 @@ function handleFsError(err: unknown): { body: Record<string, unknown>; status: 4
 }
 
 export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: AuthVariables }> {
-  const { db, config } = deps;
+  const { db, config, denylistedSystemRoots } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
 
+  const resolveEffectiveRoots = () =>
+    getEffectiveMediaRoots(db, config, denylistedSystemRoots);
+
   router.use('*', requireAuth, requireAdmin);
 
   router.get('/roots', (c) => {
-    const roots = listMediaRoots(config.mediaRoots);
-    return c.json({ roots }, 200);
+    const roots = listMediaRoots(resolveEffectiveRoots());
+    const mode = config.mediaRootsExplicit ? 'explicit' : 'dynamic';
+    const browseFilesystemAllowed = !config.mediaRootsExplicit;
+    return c.json({ roots, mode, browseFilesystemAllowed }, 200);
   });
 
   router.get('/browse', (c) => {
     const requestedPath = c.req.query('path');
+    const rawScope = c.req.query('scope')?.trim() || 'roots';
+    if (rawScope !== 'roots' && rawScope !== 'filesystem') {
+      return c.json(
+        {
+          error: 'Invalid browse scope; expected "roots" or "filesystem"',
+          code: 'INVALID_SCOPE',
+        },
+        400,
+      );
+    }
+
+    if (rawScope === 'filesystem') {
+      if (config.mediaRootsExplicit) {
+        return c.json(
+          {
+            error: 'Filesystem browsing is disabled when MEDIA_ROOTS is explicitly configured',
+            code: 'FILESYSTEM_BROWSE_DISABLED',
+          },
+          403,
+        );
+      }
+      try {
+        const result = browseFilesystemDir(requestedPath, {
+          configDir: config.configDir,
+          denylistedSystemRoots,
+        });
+        return c.json(result, 200);
+      } catch (err) {
+        const mapped = handleFsError(err);
+        if (mapped) return c.json(mapped.body, mapped.status);
+        throw err;
+      }
+    }
+
     try {
-      const result = browseMediaDir(requestedPath, config.mediaRoots);
+      const result = browseMediaDir(requestedPath, resolveEffectiveRoots());
       return c.json(result, 200);
     } catch (err) {
       const mapped = handleFsError(err);
@@ -97,7 +139,11 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
     }
 
     try {
-      const created = createMediaDir(parsed.data.parentPath, parsed.data.name, config.mediaRoots);
+      const created = createMediaDir(
+        parsed.data.parentPath,
+        parsed.data.name,
+        resolveEffectiveRoots(),
+      );
       return c.json(created, 201);
     } catch (err) {
       const mapped = handleFsError(err);
@@ -125,7 +171,7 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
     try {
       const built = buildDestinationPath({
         baseDir: parsed.data.baseDir,
-        mediaRoots: config.mediaRoots,
+        mediaRoots: resolveEffectiveRoots(),
         mediaType: parsed.data.mediaType,
         title: parsed.data.title,
         year: parsed.data.year,

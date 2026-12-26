@@ -149,13 +149,8 @@ if [ -n "$MEDIA_ROOTS" ]; then
 fi
 
 if [ "$configured_count" -eq 0 ]; then
-  configured_count=1
-  if validate_media_root "$MEDIA_DIR"; then
-    writable_count=$((writable_count + 1))
-  fi
-fi
-
-if [ "$writable_count" -eq 0 ]; then
+  log "MEDIA_ROOTS is unset; starting in dynamic Library Roots mode (configure media folders in Settings)."
+elif [ "$writable_count" -eq 0 ]; then
   warn "No configured media roots are currently writable by ${PUID}:${PGID}; starting server anyway (/api/ready will report storage unhealthy until mounts recover)."
 fi
 
