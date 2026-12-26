@@ -265,6 +265,9 @@ export interface EmailTestResult {
   error?: string;
 }
 
+export type MediaRootsMode = 'explicit' | 'dynamic';
+export type FolderBrowseScope = 'roots' | 'filesystem';
+
 export interface MediaRootInfo {
   path: string;
   exists: boolean;
@@ -273,6 +276,8 @@ export interface MediaRootInfo {
 
 export interface MediaRootsResponse {
   roots: MediaRootInfo[];
+  mode?: MediaRootsMode;
+  browseFilesystemAllowed?: boolean;
 }
 
 export interface ManifestTestResult {

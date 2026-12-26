@@ -9,6 +9,8 @@ import type {
 
 export const MAX_ADMIN_EMAIL_RECIPIENTS = 50;
 export const MAX_SUBTITLE_PREFERRED_LANGUAGES = 20;
+export const MIN_DOWNLOADER_CONCURRENCY = 1;
+export const MAX_DOWNLOADER_CONCURRENCY = 16;
 export const DEFAULT_SUBTITLE_PREFERRED_LANGUAGES: readonly string[] = ['en', 'zh-cn', 'zh-tw'];
 export const SUBTITLE_LANGUAGE_PATTERN = /^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/;
 export const DAILY_TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -130,6 +132,25 @@ export function speedLimitToKbps(value: number, unit: SpeedLimitUnit): number {
   const clean = Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
   if (clean <= 0) return 0;
   return unit === 'M' ? clean * 1024 : clean;
+}
+
+export function clampDownloaderConcurrency(raw: number | string, fallback: number): number {
+  const safeFallback = Number.isFinite(fallback)
+    ? Math.max(MIN_DOWNLOADER_CONCURRENCY, Math.min(MAX_DOWNLOADER_CONCURRENCY, Math.trunc(fallback)))
+    : MIN_DOWNLOADER_CONCURRENCY;
+  const parsed =
+    typeof raw === 'number'
+      ? raw
+      : raw.trim().length > 0
+        ? Number.parseInt(raw.trim(), 10)
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) {
+    return safeFallback;
+  }
+  return Math.max(
+    MIN_DOWNLOADER_CONCURRENCY,
+    Math.min(MAX_DOWNLOADER_CONCURRENCY, Math.trunc(parsed)),
+  );
 }
 
 export interface DownloaderDraft {
@@ -577,6 +598,71 @@ export function slugifyRootId(labelOrPath: string, existingIds: readonly string[
     index += 1;
   }
   return `${base}-${index}`;
+}
+
+export type LibraryRootFolderTarget = { kind: 'add' } | { kind: 'row'; index: number };
+
+export function deriveLibraryRootLabelFromPath(containerPath: string): string {
+  const segment = containerPath.split('/').filter(Boolean).at(-1) ?? 'Media';
+  return segment.charAt(0).toUpperCase() + segment.slice(1);
+}
+
+export function applyPickedLibraryRootPath(
+  roots: readonly LibraryRootDraft[],
+  target: LibraryRootFolderTarget,
+  pickedPath: string,
+): LibraryRootDraft[] {
+  const trimmedPath = pickedPath.trim();
+  if (!trimmedPath) {
+    return [...roots];
+  }
+
+  if (target.kind === 'add') {
+    const label = deriveLibraryRootLabelFromPath(trimmedPath);
+    const id = slugifyRootId(
+      label,
+      roots.map((r) => r.id.trim()).filter((idValue) => idValue.length > 0),
+    );
+    return [
+      ...roots,
+      {
+        id,
+        label,
+        containerPath: trimmedPath,
+        jellyfinPath: '',
+      },
+    ];
+  }
+
+  if (target.index < 0 || target.index >= roots.length) {
+    return [...roots];
+  }
+
+  return roots.map((row, i) => {
+    if (i !== target.index) return row;
+    const labelWasBlank = row.label.trim().length === 0;
+    const nextLabel = labelWasBlank ? deriveLibraryRootLabelFromPath(trimmedPath) : row.label;
+    const otherIds = roots
+      .filter((_, otherIndex) => otherIndex !== target.index)
+      .map((other) => other.id.trim())
+      .filter((idValue) => idValue.length > 0);
+    const trimmedId = row.id.trim();
+    const idIsAutoPlaceholder =
+      labelWasBlank &&
+      row.containerPath.trim().length === 0 &&
+      /^library(?:-\d+)?$/.test(trimmedId);
+    const nextId =
+      trimmedId.length === 0 || idIsAutoPlaceholder
+        ? slugifyRootId(nextLabel, otherIds)
+        : row.id;
+
+    return {
+      ...row,
+      id: nextId,
+      label: nextLabel,
+      containerPath: trimmedPath,
+    };
+  });
 }
 
 export interface OpenSubtitlesDraft {

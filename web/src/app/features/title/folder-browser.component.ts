@@ -26,16 +26,20 @@ import { ApiError, ApiService } from '../../core/api.service';
 import type {
   BrowseMediaResult,
   CreatedMediaDirResult,
+  FolderBrowseScope,
   LibraryRootSetting,
   MediaRootInfo,
   MediaRootsResponse,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
-
-interface BreadcrumbSegment {
-  label: string;
-  path: string;
-}
+import {
+  type FolderBreadcrumbSegment,
+  buildFolderBreadcrumbs,
+  buildFolderBrowseParams,
+  buildFolderRootChoices,
+  canConfirmFolderSelection,
+  isFolderRootChipActive,
+} from './folder-browser.utils';
 
 @Component({
   selector: 'app-folder-browser',
@@ -64,17 +68,25 @@ interface BreadcrumbSegment {
           class="flex max-h-[88dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
           role="dialog"
           aria-modal="true"
-          aria-label="Browse Destination Folder"
+          [attr.aria-label]="title()"
           (click)="$event.stopPropagation()"
         >
           <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
 
           <div class="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
             <div class="min-w-0">
-              <h2 class="truncate text-base font-semibold text-foreground">Browse Destination Folder</h2>
-              <p class="text-xs text-muted-foreground">
-                Confined to mounted media roots · <code class="font-mono">.incomplete</code> staging directories are hidden
-              </p>
+              <h2 class="truncate text-base font-semibold text-foreground">{{ title() }}</h2>
+              @if (subtitle(); as customSubtitle) {
+                <p class="text-xs text-muted-foreground">{{ customSubtitle }}</p>
+              } @else if (isFilesystemScope()) {
+                <p class="text-xs text-muted-foreground">
+                  Browse mounted container folders from <code class="font-mono">/</code> · System directories and <code class="font-mono">.incomplete</code> are hidden
+                </p>
+              } @else {
+                <p class="text-xs text-muted-foreground">
+                  Confined to mounted media roots · <code class="font-mono">.incomplete</code> staging directories are hidden
+                </p>
+              }
             </div>
             <button
               hlmBtn
@@ -89,11 +101,11 @@ interface BreadcrumbSegment {
           </div>
 
           <div class="flex-1 space-y-4 overflow-y-auto p-5">
-            <!-- Mounted Roots Chips -->
+            <!-- Mounted Roots / Quick Location Chips -->
             @if (rootChoices().length > 0) {
               <div class="space-y-1.5">
                 <div class="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Media Roots
+                  {{ isFilesystemScope() ? 'Quick Locations' : 'Media Roots' }}
                 </div>
                 <div class="flex flex-wrap gap-1.5">
                   @for (root of rootChoices(); track root.path) {
@@ -102,7 +114,7 @@ interface BreadcrumbSegment {
                       type="button"
                       size="sm"
                       class="rounded-full"
-                      [variant]="browseResult()?.mountRoot === root.path ? 'default' : 'outline'"
+                      [variant]="isRootChipActive(root.path) ? 'default' : 'outline'"
                       (click)="browse(root.path)"
                     >
                       <ng-icon name="lucideHardDrive" size="13" />
@@ -172,15 +184,23 @@ interface BreadcrumbSegment {
                     </button>
                   } @empty {
                     <div class="px-4 py-6 text-center text-xs text-muted-foreground">
-                      No subdirectories in this folder. You can select this directory or create a new folder below.
+                      @if (isFilesystemScope()) {
+                        @if (current.path === '/') {
+                          No mount directories found at <code class="font-mono">/</code>. Mount a volume into the container to browse it here.
+                        } @else {
+                          No subdirectories in this folder. You can select this directory.
+                        }
+                      } @else {
+                        No subdirectories in this folder. You can select this directory or create a new folder below.
+                      }
                     </div>
                   }
                 </div>
               }
             </div>
 
-            <!-- Inline Create New Folder -->
-            @if (browseResult(); as current) {
+            <!-- Inline Create New Folder (roots scope only; mkdir stays confined to effective roots) -->
+            @if (!isFilesystemScope() && browseResult(); as current) {
               <div class="space-y-1.5">
                 <label for="new-folder-name" class="text-xs font-medium text-muted-foreground">
                   Create subfolder in <code class="font-mono text-foreground">{{ current.path }}</code>
@@ -212,14 +232,18 @@ interface BreadcrumbSegment {
 
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card px-5 py-3">
             <div class="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-              {{ browseResult()?.path ?? '' }}
+              @if (isFilesystemScope() && browseResult()?.path === '/') {
+                <span>/ · Select a subfolder</span>
+              } @else {
+                <span>{{ browseResult()?.path ?? '' }}</span>
+              }
             </div>
             <div class="flex shrink-0 gap-2">
               <button hlmBtn type="button" variant="outline" (click)="close()">Cancel</button>
               <button
                 hlmBtn
                 type="button"
-                [disabled]="!browseResult()"
+                [disabled]="!canConfirmSelection()"
                 (click)="confirmSelection()"
               >
                 <ng-icon name="lucideCheck" size="15" />
@@ -239,6 +263,9 @@ export class FolderBrowserComponent {
   readonly open = input.required<boolean>();
   readonly initialPath = input<string | null>(null);
   readonly presetRoots = input<readonly LibraryRootSetting[]>([]);
+  readonly browseScope = input<FolderBrowseScope>('roots');
+  readonly title = input<string>('Browse Destination Folder');
+  readonly subtitle = input<string | null>(null);
 
   readonly closed = output<void>();
   readonly selected = output<string>();
@@ -250,46 +277,23 @@ export class FolderBrowserComponent {
   protected readonly errorMessage = signal<string | null>(null);
   protected readonly newFolderName = signal<string>('');
 
-  protected readonly rootChoices = computed(() => {
-    const map = new Map<string, { label: string; path: string }>();
-    for (const preset of this.presetRoots()) {
-      map.set(preset.containerPath, {
-        label: `${preset.label} (${preset.containerPath})`,
-        path: preset.containerPath,
-      });
-    }
-    for (const root of this.roots()) {
-      if (!map.has(root.path)) {
-        map.set(root.path, { label: root.path, path: root.path });
-      }
-    }
-    return [...map.values()];
-  });
+  protected readonly isFilesystemScope = computed(() => this.browseScope() === 'filesystem');
+
+  protected readonly rootChoices = computed(() =>
+    buildFolderRootChoices(this.presetRoots(), this.roots(), this.browseScope()),
+  );
 
   protected readonly visibleDirectories = computed(() =>
     (this.browseResult()?.directories ?? []).filter((d) => d.name !== '.incomplete'),
   );
 
-  protected readonly breadcrumbs = computed<BreadcrumbSegment[]>(() => {
-    const current = this.browseResult();
-    if (!current) return [];
-    const root = current.mountRoot;
-    const segments: BreadcrumbSegment[] = [{ label: root, path: root }];
-    if (current.path === root) {
-      return segments;
-    }
-    const rel = current.path.startsWith(root)
-      ? current.path.slice(root.length).replace(/^\/+/, '')
-      : '';
-    if (!rel) return segments;
+  protected readonly breadcrumbs = computed<FolderBreadcrumbSegment[]>(() =>
+    buildFolderBreadcrumbs(this.browseResult()),
+  );
 
-    let acc = root.replace(/\/+$/, '');
-    for (const part of rel.split('/').filter(Boolean)) {
-      acc = `${acc}/${part}`;
-      segments.push({ label: part, path: acc });
-    }
-    return segments;
-  });
+  protected readonly canConfirmSelection = computed(
+    () => !this.loading() && canConfirmFolderSelection(this.browseResult(), this.browseScope()),
+  );
 
   constructor() {
     effect(() => {
@@ -301,6 +305,10 @@ export class FolderBrowserComponent {
     });
   }
 
+  protected isRootChipActive(chipPath: string): boolean {
+    return isFolderRootChipActive(this.browseResult(), chipPath, this.browseScope());
+  }
+
   protected close(): void {
     this.closed.emit();
   }
@@ -309,7 +317,7 @@ export class FolderBrowserComponent {
     this.loading.set(true);
     this.errorMessage.set(null);
     try {
-      const params = targetPath ? { path: targetPath } : undefined;
+      const params = buildFolderBrowseParams(targetPath, this.browseScope());
       const result = await this.api.get<BrowseMediaResult>('/api/files/browse', params);
       this.browseResult.set(result);
     } catch (err) {
@@ -322,6 +330,7 @@ export class FolderBrowserComponent {
   }
 
   protected async createFolder(): Promise<void> {
+    if (this.isFilesystemScope()) return;
     const current = this.browseResult();
     const name = this.newFolderName().trim();
     if (!current || !name || this.creating()) return;
@@ -347,7 +356,7 @@ export class FolderBrowserComponent {
 
   protected confirmSelection(): void {
     const current = this.browseResult();
-    if (!current) return;
+    if (!canConfirmFolderSelection(current, this.browseScope()) || !current) return;
     this.selected.emit(current.path);
     this.closed.emit();
   }
@@ -355,6 +364,8 @@ export class FolderBrowserComponent {
   private async initialize(): Promise<void> {
     this.loading.set(true);
     this.errorMessage.set(null);
+    this.browseResult.set(null);
+    const scope = this.browseScope();
     try {
       const rootsRes = await this.api.get<MediaRootsResponse>('/api/files/roots');
       this.roots.set(rootsRes.roots);
@@ -362,20 +373,30 @@ export class FolderBrowserComponent {
       const preferred = this.initialPath()?.trim();
       if (preferred) {
         try {
-          const result = await this.api.get<BrowseMediaResult>('/api/files/browse', {
-            path: preferred,
-          });
+          const result = await this.api.get<BrowseMediaResult>(
+            '/api/files/browse',
+            buildFolderBrowseParams(preferred, scope),
+          );
           this.browseResult.set(result);
           return;
         } catch {
-          // Fall back to default root if initial path does not exist yet
+          // Fall back to default root (or "/" in filesystem mode) if initial path does not exist yet
         }
+      }
+
+      if (scope === 'filesystem') {
+        const result = await this.api.get<BrowseMediaResult>(
+          '/api/files/browse',
+          buildFolderBrowseParams('/', 'filesystem'),
+        );
+        this.browseResult.set(result);
+        return;
       }
 
       const fallbackRoot = rootsRes.roots.find((r) => r.exists)?.path ?? rootsRes.roots[0]?.path;
       const result = await this.api.get<BrowseMediaResult>(
         '/api/files/browse',
-        fallbackRoot ? { path: fallbackRoot } : undefined,
+        buildFolderBrowseParams(fallbackRoot, 'roots'),
       );
       this.browseResult.set(result);
     } catch (err) {
