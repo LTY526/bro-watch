@@ -71,6 +71,15 @@ export interface UpdateUserCreditsResponse {
   creditSummary: CreditSummaryDTO;
 }
 
+export interface UserEmailDTO {
+  id: number;
+  email: string;
+  label: string | null;
+  isDefault: boolean;
+  receiveAdminAlerts: boolean;
+  createdAt: number;
+}
+
 export interface UserDTO {
   id: number;
   username: string;
@@ -78,6 +87,7 @@ export interface UserDTO {
   createdAt: number;
   updatedAt: number;
   credits?: CreditSummaryDTO;
+  emails?: UserEmailDTO[];
 }
 
 export interface AuthStatusResponse {

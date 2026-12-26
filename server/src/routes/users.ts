@@ -23,6 +23,71 @@ export interface UsersRouterDeps {
   creditsService?: CreditsService;
 }
 
+export interface UserEmailDTO {
+  id: number;
+  email: string;
+  label: string | null;
+  isDefault: boolean;
+  receiveAdminAlerts: boolean;
+  createdAt: number;
+}
+
+interface UserEmailRow {
+  id: number;
+  user_id: number;
+  target: string;
+  label: string | null;
+  is_default: number;
+  receive_admin_alerts: number;
+  created_at: number;
+}
+
+function toUserEmailDTO(row: UserEmailRow): UserEmailDTO {
+  return {
+    id: row.id,
+    email: row.target,
+    label: row.label,
+    isDefault: row.is_default === 1,
+    receiveAdminAlerts: row.receive_admin_alerts === 1,
+    createdAt: row.created_at,
+  };
+}
+
+function loadUserEmailsMap(db: Database): Map<number, UserEmailDTO[]> {
+  const rows = db
+    .query<UserEmailRow, []>(
+      `SELECT id, user_id, target, label, is_default, receive_admin_alerts, created_at
+       FROM user_notification_targets
+       WHERE channel = 'email'
+       ORDER BY user_id ASC, is_default DESC, created_at ASC, id ASC`,
+    )
+    .all();
+
+  const byUser = new Map<number, UserEmailDTO[]>();
+  for (const row of rows) {
+    const existing = byUser.get(row.user_id);
+    const dto = toUserEmailDTO(row);
+    if (existing) {
+      existing.push(dto);
+    } else {
+      byUser.set(row.user_id, [dto]);
+    }
+  }
+  return byUser;
+}
+
+function loadUserEmailsForUser(db: Database, userId: number): UserEmailDTO[] {
+  const rows = db
+    .query<UserEmailRow, [number]>(
+      `SELECT id, user_id, target, label, is_default, receive_admin_alerts, created_at
+       FROM user_notification_targets
+       WHERE user_id = ? AND channel = 'email'
+       ORDER BY is_default DESC, created_at ASC, id ASC`,
+    )
+    .all(userId);
+  return rows.map(toUserEmailDTO);
+}
+
 const createUserSchema = z.object({
   username: z
     .string()
@@ -107,11 +172,13 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
       )
       .all();
     const summaries = creditsService.getSummariesForUsers(rows);
+    const emailsByUser = loadUserEmailsMap(db);
     return c.json(
       {
         users: rows.map((row) => ({
           ...toPublicUser(row),
           credits: summaries.get(row.id)!,
+          emails: emailsByUser.get(row.id) ?? [],
         })),
       },
       200,
@@ -158,6 +225,7 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
           user: {
             ...toPublicUser(created),
             credits: creditsService.getUserCreditSummary(created),
+            emails: [],
           },
         },
         201,
@@ -267,6 +335,7 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
         user: {
           ...toPublicUser(outcome.user),
           credits: creditsService.getUserCreditSummary(outcome.user),
+          emails: loadUserEmailsForUser(db, outcome.user.id),
         },
       },
       200,
