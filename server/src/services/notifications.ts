@@ -716,6 +716,7 @@ export class NotificationsService {
     interface CreatedRequestDetailRow {
       id: number;
       user_id: number;
+      origin: 'request' | 'direct';
       title: string;
       media_type: MediaType;
       year: string | null;
@@ -729,14 +730,14 @@ export class NotificationsService {
     const txOutcome = withImmediateTx(this.db, () => {
       const req = this.db
         .query<CreatedRequestDetailRow, [number]>(
-          `SELECT r.id, r.user_id, r.title, r.media_type, r.year, r.poster_url, r.imdb_id, r.note, u.username,
+          `SELECT r.id, r.user_id, r.origin, r.title, r.media_type, r.year, r.poster_url, r.imdb_id, r.note, u.username,
                   (SELECT COUNT(*) FROM request_items ri WHERE ri.request_id = r.id) AS item_count
            FROM requests r
            INNER JOIN users u ON u.id = r.user_id
            WHERE r.id = ?`,
         )
         .get(payload.requestId);
-      if (!req) {
+      if (!req || req.origin === 'direct') {
         return {
           createdEvents: [] as Array<{
             userId: number;
@@ -962,10 +963,30 @@ export class NotificationsService {
 
       const reqRow = this.db
         .query<
-          { id: number; year: string | null; poster_url: string | null; imdb_id: string },
+          {
+            id: number;
+            origin: 'request' | 'direct';
+            year: string | null;
+            poster_url: string | null;
+            imdb_id: string;
+          },
           [number]
-        >('SELECT id, year, poster_url, imdb_id FROM requests WHERE id = ?')
+        >('SELECT id, origin, year, poster_url, imdb_id FROM requests WHERE id = ?')
         .get(payload.requestId);
+      if (reqRow?.origin === 'direct') {
+        return {
+          createdEvent: null as {
+            userId: number;
+            notification: NotificationDTO;
+            unreadCount: number;
+          } | null,
+          queuedBuckets: [] as Array<{
+            channel: string;
+            bucketKey: string;
+            audience: NotificationAudience;
+          }>,
+        };
+      }
       const linkedRequestId = reqRow ? payload.requestId : null;
 
       const metadata = {

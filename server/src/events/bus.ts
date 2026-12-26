@@ -19,6 +19,7 @@ export interface AppEventMap {
   'request.visibility_updated': {
     userId: number;
     requestId: number;
+    requestIds?: number[];
     hidden: boolean;
     hiddenCount: number;
   };

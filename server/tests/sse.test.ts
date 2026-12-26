@@ -884,4 +884,120 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
       bobReader.cancel(),
     ]);
   });
+
+  test('T21: bulk-hide and bulk-unhide emit request.visibility_updated with requestIds strictly to acting user and only when rows change', async () => {
+    const runtime = createAppRuntime({
+      config: loadConfig({}),
+      dbPath: ':memory:',
+      sseOptions: { heartbeatIntervalMs: 60_000, revalidateIntervalMs: 60_000 },
+    });
+    runtimes.push(runtime);
+    const { app } = runtime;
+    const { adminCookie, aliceCookie, bobCookie, aliceId } = await setupUsers(runtime);
+
+    const req1 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt7000001', title: 'SSE Bulk 1' }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request.id;
+    const req2 = (
+      (await (
+        await app.request('/api/requests', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt7000002', title: 'SSE Bulk 2' }),
+        })
+      ).json()) as { request: { id: number } }
+    ).request.id;
+
+    for (const id of [req1, req2]) {
+      await app.request(`/api/requests/${id}/fulfill-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({}),
+      });
+    }
+
+    const aliceStream = await app.request('/api/requests/events', {
+      headers: { Cookie: aliceCookie },
+    });
+    const bobStream = await app.request('/api/requests/events', {
+      headers: { Cookie: bobCookie },
+    });
+    const aliceReader = aliceStream.body!.getReader();
+    const bobReader = bobStream.body!.getReader();
+    await readChunksUntil(aliceReader, (s) => s.includes(': connected\n\n'));
+    await readChunksUntil(bobReader, (s) => s.includes(': connected\n\n'));
+
+    expect(
+      (
+        await app.request('/api/requests/bulk-hide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ requestIds: [req1, req2] }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/requests/bulk-unhide', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+          body: JSON.stringify({ requestIds: [req1, req2] }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const [aliceVis, bobVis] = await Promise.all([
+      readChunksUntil(
+        aliceReader,
+        (s) => s.includes('event: request.visibility_updated') && s.includes('"hidden":false'),
+      ),
+      readChunksUntil(bobReader, () => false, 150),
+    ]);
+
+    const parseVis = (raw: string) =>
+      raw
+        .split('\n\n')
+        .map((frame) => {
+          const eventMatch = frame.match(/^event: (.+)$/m);
+          const dataMatch = frame.match(/^data: (.+)$/m);
+          if (!eventMatch || !dataMatch || eventMatch[1]!.trim() !== 'request.visibility_updated') {
+            return null;
+          }
+          return JSON.parse(dataMatch[1]!) as {
+            userId: number;
+            requestId: number;
+            requestIds?: number[];
+            hidden: boolean;
+            hiddenCount: number;
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => v !== null);
+
+    expect(parseVis(aliceVis.text)).toEqual([
+      {
+        userId: aliceId,
+        requestId: req1,
+        requestIds: [req1, req2],
+        hidden: true,
+        hiddenCount: 2,
+      },
+      {
+        userId: aliceId,
+        requestId: req1,
+        requestIds: [req1, req2],
+        hidden: false,
+        hiddenCount: 0,
+      },
+    ]);
+    expect(parseVis(bobVis.text)).toEqual([]);
+
+    await Promise.all([aliceReader.cancel(), bobReader.cancel()]);
+  });
 });

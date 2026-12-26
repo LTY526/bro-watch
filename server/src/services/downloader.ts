@@ -9,6 +9,7 @@ import {
   type DownloadStatus,
   type MediaType,
   type RequestItemRow,
+  type RequestOrigin,
   type TitleDownloadPreferenceRow,
 } from '../db';
 import { isSeasonFolderName } from './naming-detector';
@@ -129,6 +130,7 @@ export interface EnqueueDownloadInput {
   imdbId: string;
   title: string;
   year?: string | number | null;
+  posterUrl?: string | null;
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
@@ -192,7 +194,15 @@ export type LinkedRequestRollup = RequestRollup;
 export interface LinkedRequestUpdate {
   rollup: LinkedRequestRollup;
   itemIds: number[];
+  emitFulfilled?: boolean;
 }
+
+export interface DirectRequestBatchGroup {
+  requestId: number;
+  usedKeys: Set<string>;
+}
+
+export type DirectRequestGroupTracker = Map<string, DirectRequestBatchGroup[]>;
 
 export interface LastDestinationInfo {
   destinationBaseDir: string;
@@ -419,6 +429,7 @@ export class DownloadManager {
            INNER JOIN requests r ON r.id = ri.request_id
            WHERE LOWER(r.imdb_id) = LOWER(?)
              AND r.media_type = ?
+             AND r.origin = 'request'
              AND ri.season_key = ?
              AND ri.episode_key = ?
              AND ri.status IN ('pending', 'failed')
@@ -436,6 +447,7 @@ export class DownloadManager {
          INNER JOIN requests r ON r.id = ri.request_id
          WHERE LOWER(r.imdb_id) = LOWER(?)
            AND r.media_type = ?
+           AND r.origin = 'request'
            AND ri.season_key = ?
            AND ri.episode_key = ?
            AND ri.status IN ('pending', 'failed')
@@ -443,6 +455,23 @@ export class DownloadManager {
          ORDER BY r.created_at ASC, r.id ASC, ri.id ASC`,
       )
       .all(imdbId, mediaType, seasonKey, episodeKey);
+  }
+
+  private getRequestOriginsInTx(requestIds: Iterable<number>): Map<number, RequestOrigin> {
+    const uniqueIds = Array.from(new Set(requestIds));
+    const map = new Map<number, RequestOrigin>();
+    if (uniqueIds.length === 0) return map;
+
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const rows = this.db
+      .query<{ id: number; origin: RequestOrigin }, number[]>(
+        `SELECT id, origin FROM requests WHERE id IN (${placeholders})`,
+      )
+      .all(...uniqueIds);
+    for (const row of rows) {
+      map.set(row.id, row.origin);
+    }
+    return map;
   }
 
   private getLinkedRequestItemsInTx(
@@ -538,12 +567,14 @@ export class DownloadManager {
 
     const aggregated = new Map<
       number,
-      { rollup: LinkedRequestRollup; itemIds: Set<number> }
+      { rollup: LinkedRequestRollup; itemIds: Set<number>; emitFulfilled: boolean }
     >();
     for (const update of updates) {
+      const shouldEmitFulfilled = update.emitFulfilled !== false;
       const existing = aggregated.get(update.rollup.requestId);
       if (existing) {
         existing.rollup = update.rollup;
+        existing.emitFulfilled = existing.emitFulfilled || shouldEmitFulfilled;
         for (const itemId of update.itemIds) {
           existing.itemIds.add(itemId);
         }
@@ -551,13 +582,14 @@ export class DownloadManager {
         aggregated.set(update.rollup.requestId, {
           rollup: update.rollup,
           itemIds: new Set(update.itemIds),
+          emitFulfilled: shouldEmitFulfilled,
         });
       }
     }
 
     for (const entry of aggregated.values()) {
       const itemIds = Array.from(entry.itemIds);
-      if (itemIds.length > 0) {
+      if (entry.emitFulfilled && itemIds.length > 0) {
         this.eventBus.emit('request.fulfilled', {
           requestId: entry.rollup.requestId,
           userId: entry.rollup.userId,
@@ -603,7 +635,10 @@ export class DownloadManager {
    * (or starts one). Useful for T05 atomic request fulfillment; call
    * `dispatchPreparedDownload()` after the transaction commits.
    */
-  createDownloadRecordInTx(input: EnqueueDownloadInput): {
+  createDownloadRecordInTx(
+    input: EnqueueDownloadInput,
+    options?: { directGroupTracker?: DirectRequestGroupTracker },
+  ): {
     download: DownloadDTO;
     sourceUrl: string;
     headers: Record<string, string>;
@@ -691,6 +726,98 @@ export class DownloadManager {
       if (effectiveRequestItemId == null && autoMatchedItems.length > 0) {
         effectiveRequestId = autoMatchedItems[0]!.request_id;
         effectiveRequestItemId = autoMatchedItems[0]!.id;
+      }
+
+      let createdDirectRequestId: number | null = null;
+      let createdDirectItemId: number | null = null;
+
+      if (
+        effectiveRequestId == null &&
+        effectiveRequestItemId == null &&
+        input.createdBy != null
+      ) {
+        const normalizedImdbId = input.imdbId.trim().toLowerCase();
+        const groupKey = `${input.mediaType}:${normalizedImdbId}`;
+        const itemKey = `${seasonKey}:${episodeKey}`;
+        const safeYear =
+          input.year !== undefined &&
+          input.year !== null &&
+          String(input.year).trim().length > 0
+            ? String(input.year).trim()
+            : null;
+        const safePoster =
+          input.posterUrl && input.posterUrl.trim().length > 0 ? input.posterUrl.trim() : null;
+        const safeEpisodeTitle =
+          input.mediaType === 'series' &&
+          input.episodeTitle &&
+          input.episodeTitle.trim().length > 0
+            ? redactSecrets(input.episodeTitle.trim(), this.collectSecrets())
+            : null;
+
+        let targetGroup: DirectRequestBatchGroup | undefined;
+        if (options?.directGroupTracker) {
+          const existingGroups = options.directGroupTracker.get(groupKey) ?? [];
+          targetGroup = existingGroups.find((g) => !g.usedKeys.has(itemKey));
+        }
+
+        if (targetGroup) {
+          createdDirectRequestId = targetGroup.requestId;
+          targetGroup.usedKeys.add(itemKey);
+          if (safePoster !== null) {
+            this.db
+              .query('UPDATE requests SET poster_url = COALESCE(poster_url, ?) WHERE id = ?')
+              .run(safePoster, createdDirectRequestId);
+          }
+        } else {
+          const insertedReq = this.db
+            .query(
+              `INSERT INTO requests (
+                user_id, media_type, imdb_id, title, year, poster_url,
+                status, version, origin, note, fulfillment_mode, fulfillment_note, decline_reason,
+                created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'downloading', 1, 'direct', NULL, NULL, NULL, NULL, ?, ?)`,
+            )
+            .run(
+              input.createdBy,
+              input.mediaType,
+              normalizedImdbId,
+              input.title.trim(),
+              safeYear,
+              safePoster,
+              now,
+              now,
+            );
+          createdDirectRequestId = Number(insertedReq.lastInsertRowid);
+          if (options?.directGroupTracker) {
+            const existingGroups = options.directGroupTracker.get(groupKey) ?? [];
+            existingGroups.push({
+              requestId: createdDirectRequestId,
+              usedKeys: new Set([itemKey]),
+            });
+            options.directGroupTracker.set(groupKey, existingGroups);
+          }
+        }
+
+        const insertedItem = this.db
+          .query(
+            `INSERT INTO request_items (
+              request_id, season_key, episode_key, episode_title,
+              status, download_id, fulfillment_method, fulfillment_note, decline_reason,
+              resolved_by, resolved_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'queued', NULL, 'download', NULL, NULL, ?, NULL, ?, ?)`,
+          )
+          .run(
+            createdDirectRequestId,
+            seasonKey,
+            episodeKey,
+            safeEpisodeTitle,
+            input.createdBy,
+            now,
+            now,
+          );
+        createdDirectItemId = Number(insertedItem.lastInsertRowid);
+        effectiveRequestId = createdDirectRequestId;
+        effectiveRequestItemId = createdDirectItemId;
       }
 
       const result = this.db
@@ -799,6 +926,22 @@ export class DownloadManager {
         }
       }
 
+      if (createdDirectRequestId !== null && createdDirectItemId !== null) {
+        this.db
+          .query('UPDATE request_items SET download_id = ? WHERE id = ?')
+          .run(downloadId, createdDirectItemId);
+        const directRollup = recomputeRequestSummary(this.db, createdDirectRequestId, now, {
+          onlyIfChanged: true,
+        });
+        if (directRollup) {
+          linkedRequestUpdates.push({
+            rollup: directRollup,
+            itemIds: [createdDirectItemId],
+            emitFulfilled: false,
+          });
+        }
+      }
+
       const inserted = this.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId)!;
@@ -889,9 +1032,12 @@ export class DownloadManager {
   }
 
   async enqueueBatch(inputs: EnqueueDownloadInput[]): Promise<DownloadDTO[]> {
-    const preparedList = withImmediateTx(this.db, () =>
-      inputs.map((input) => this.createDownloadRecordInTx(input)),
-    );
+    const preparedList = withImmediateTx(this.db, () => {
+      const directGroupTracker: DirectRequestGroupTracker = new Map();
+      return inputs.map((input) =>
+        this.createDownloadRecordInTx(input, { directGroupTracker }),
+      );
+    });
     emitAutoUnhideEvents(
       this.db,
       this.eventBus,
@@ -1238,16 +1384,21 @@ export class DownloadManager {
       let requestRollups: LinkedRequestRollup[] = [];
       if (!options?.skipRequestItemUpdate) {
         const linkedItems = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id);
+        const originByReqId = this.getRequestOriginsInTx(
+          linkedItems.map((item) => item.request_id),
+        );
         const affectedRequestIds = new Set<number>();
         for (const item of linkedItems) {
           if (item.status === 'queued' || item.status === 'downloading') {
+            const nextItemStatus =
+              originByReqId.get(item.request_id) === 'direct' ? 'cancelled' : 'pending';
             this.db
               .query(
                 `UPDATE request_items
-                 SET status = 'pending', download_id = NULL, updated_at = ?
+                 SET status = ?, download_id = NULL, updated_at = ?
                  WHERE id = ?`,
               )
-              .run(now, item.id);
+              .run(nextItemStatus, now, item.id);
             affectedRequestIds.add(item.request_id);
           }
         }
@@ -1354,8 +1505,13 @@ export class DownloadManager {
         : row.source_fingerprint_json;
 
     const retryLinkedRollups = withImmediateTx(this.db, () => {
-      const existingLinked = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id).filter(
-        (item) => item.status === 'pending' || item.status === 'failed',
+      const allLinked = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id);
+      const originByReqId = this.getRequestOriginsInTx(allLinked.map((item) => item.request_id));
+      const existingLinked = allLinked.filter(
+        (item) =>
+          item.status === 'pending' ||
+          item.status === 'failed' ||
+          (item.status === 'cancelled' && originByReqId.get(item.request_id) === 'direct'),
       );
       const matchingItems = this.findMatchingActionableRequestItemsInTx(
         row.media_type,
@@ -1533,14 +1689,19 @@ export class DownloadManager {
             .run(row.id);
 
           const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
+          const originByReqId = this.getRequestOriginsInTx(
+            linkedItems.map((item) => item.request_id),
+          );
           const affectedRequestIds = new Set<number>();
           for (const item of linkedItems) {
             if (item.status === 'queued' || item.status === 'downloading') {
+              const nextItemStatus =
+                originByReqId.get(item.request_id) === 'direct' ? 'cancelled' : 'pending';
               this.db
                 .query(
-                  "UPDATE request_items SET status = 'pending', download_id = NULL, updated_at = ? WHERE id = ?",
+                  'UPDATE request_items SET status = ?, download_id = NULL, updated_at = ? WHERE id = ?',
                 )
-                .run(now, item.id);
+                .run(nextItemStatus, now, item.id);
               affectedRequestIds.add(item.request_id);
             }
           }

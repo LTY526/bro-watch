@@ -313,10 +313,14 @@ export function buildRequestResolvedEventInTx(
   }
 
   const reqMeta = db
-    .query<Pick<RequestRow, 'decline_reason' | 'fulfillment_note'>, [number]>(
-      'SELECT decline_reason, fulfillment_note FROM requests WHERE id = ?',
+    .query<Pick<RequestRow, 'origin' | 'decline_reason' | 'fulfillment_note'>, [number]>(
+      'SELECT origin, decline_reason, fulfillment_note FROM requests WHERE id = ?',
     )
     .get(next.requestId);
+
+  if (reqMeta?.origin === 'direct') {
+    return null;
+  }
 
   let declineReason = reqMeta?.decline_reason ?? null;
   if (declineReason === null && next.counts.declined > 0) {

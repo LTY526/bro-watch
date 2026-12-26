@@ -1770,4 +1770,398 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       db.close();
     }
   });
+
+  test('T21: admin direct POST /api/downloads tracks single/batch direct requests, spills duplicates, cancels to cancelled, retries back to queued, scopes auto-link to origin=request, and rolls back on 409', async () => {
+    const adapter = new MockDownloaderAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        MEDIA_ROOTS: `${moviesRoot},${tvRoot}`,
+        COOKIE_SECURE: 'false',
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, db, eventBus, downloadManager } = runtime;
+
+    const createdEvents: unknown[] = [];
+    const resolvedEvents: unknown[] = [];
+    const updatedEvents: Array<{ requestId: number; status: string }> = [];
+    eventBus.on('request.created', (e) => {
+      createdEvents.push(e);
+    });
+    eventBus.on('request.resolved', (e) => {
+      resolvedEvents.push(e);
+    });
+    eventBus.on('request.updated', (e) => {
+      updatedEvents.push({ requestId: e.requestId, status: e.status });
+    });
+
+    const setupRes = await app.request('/api/auth/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    const adminCookie = extractCookie(setupRes);
+
+    await app.request('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!', role: 'user' }),
+    });
+    const aliceCookie = extractCookie(
+      await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'AlicePassword123!' }),
+      }),
+    );
+
+    // 1) Single direct download with posterUrl creates origin='direct' request in 'downloading'/'queued', 0 credits, no request.created
+    const singleRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt5000001',
+        title: 'Direct Movie',
+        year: '2024',
+        posterUrl: 'https://images.example.com/direct-movie.jpg',
+        sourceUrl: 'https://cdn.example.invalid/direct-movie.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'direct-movie.mkv',
+        expectedBytes: 1024,
+      }),
+    });
+    expect(singleRes.status).toBe(201);
+    const singleBody = (await singleRes.json()) as {
+      download: { id: number; requestId: number | null; requestItemId: number | null; aria2Gid: string; stagingDir: string; destinationPath: string };
+      request?: {
+        id: number;
+        origin?: string;
+        status: string;
+        posterUrl: string | null;
+        fulfilledAt?: number | null;
+        items: Array<{ id: number; status: string }>;
+      };
+    };
+    expect(singleBody.request).toBeDefined();
+    expect(singleBody.request!.origin).toBe('direct');
+    expect(singleBody.request!.status).toBe('downloading');
+    expect(singleBody.request!.posterUrl).toBe('https://images.example.com/direct-movie.jpg');
+    expect(singleBody.request!.fulfilledAt).toBeNull();
+    expect(singleBody.request!.items).toHaveLength(1);
+    expect(singleBody.request!.items[0]!.status).toBe('queued');
+    expect(singleBody.download.requestId).toBe(singleBody.request!.id);
+    expect(createdEvents).toHaveLength(0);
+    expect(
+      db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM credit_ledger WHERE reason = 'request_spend'").get()!.c,
+    ).toBe(0);
+
+    // Invisible to normal users
+    const aliceList = (await (
+      await app.request('/api/requests', { headers: { Cookie: aliceCookie } })
+    ).json()) as { requests: Array<{ id: number }> };
+    expect(aliceList.requests).toHaveLength(0);
+    expect(
+      (await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: aliceCookie } })).status,
+    ).toBe(403);
+
+    // 2) Cancel direct download -> item becomes 'cancelled' (not 'pending'), parent 'cancelled'
+    const cancelRes = await app.request(`/api/downloads/${singleBody.download.id}/cancel`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    expect(cancelRes.status).toBe(200);
+    const afterCancel = (
+      (await (
+        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
+      ).json()) as { request: { status: string; items: Array<{ status: string }> } }
+    ).request;
+    expect(afterCancel.status).toBe('cancelled');
+    expect(afterCancel.items[0]!.status).toBe('cancelled');
+
+    // Hide cancelled direct request, then retry the cancelled download -> transitions cancelled -> queued, auto-unhides, completes to available (with no request.resolved!)
+    expect(
+      (
+        await app.request(`/api/requests/${singleBody.request!.id}/hide`, {
+          method: 'POST',
+          headers: { Cookie: adminCookie },
+        })
+      ).status,
+    ).toBe(200);
+    const retryRes = await app.request(`/api/downloads/${singleBody.download.id}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ url: 'https://cdn.example.invalid/direct-movie-v2.mkv' }),
+    });
+    expect(retryRes.status).toBe(200);
+    const retriedDl = ((await retryRes.json()) as { download: { aria2Gid: string; stagingDir: string; destinationPath: string } }).download;
+    const afterRetry = (
+      (await (
+        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
+      ).json()) as { request: { status: string; hidden: boolean; items: Array<{ status: string }> } }
+    ).request;
+    expect(afterRetry.status).toBe('downloading');
+    expect(afterRetry.hidden).toBe(false);
+    expect(afterRetry.items[0]!.status).toBe('queued');
+
+    mkdirSync(retriedDl.stagingDir, { recursive: true });
+    writeFileSync(path.join(retriedDl.stagingDir, path.basename(retriedDl.destinationPath)), makeMkvBuffer(1024));
+    adapter.tasks.get(retriedDl.aria2Gid)!.status = 'complete';
+    await downloadManager.pollOnce();
+    const afterComplete = (
+      (await (
+        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
+      ).json()) as { request: { status: string; fulfilledAt?: number | null } }
+    ).request;
+    expect(afterComplete.status).toBe('available');
+    expect(typeof afterComplete.fulfilledAt).toBe('number');
+    expect(resolvedEvents).toHaveLength(0);
+
+    // 3) Failed direct download is NOT auto-linked by a subsequent direct download (findMatchingActionableRequestItemsInTx scoped to origin='request')
+    const failDirectRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt5000002',
+        title: 'Failed Direct',
+        year: '2024',
+        sourceUrl: 'https://cdn.example.invalid/fail-direct.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'fail-direct.mkv',
+      }),
+    });
+    const failDirectBody = (await failDirectRes.json()) as {
+      download: { id: number; aria2Gid: string };
+      request: { id: number };
+    };
+    adapter.tasks.get(failDirectBody.download.aria2Gid)!.status = 'error';
+    adapter.tasks.get(failDirectBody.download.aria2Gid)!.errorMessage = 'Broken link';
+    await downloadManager.pollOnce();
+
+    const secondDirectRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt5000002',
+        title: 'Failed Direct',
+        year: '2024',
+        sourceUrl: 'https://cdn.example.invalid/fail-direct-retry-new.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'fail-direct-retry-new.mkv',
+      }),
+    });
+    expect(secondDirectRes.status).toBe(201);
+    const secondDirectBody = (await secondDirectRes.json()) as { request: { id: number; origin: string } };
+    expect(secondDirectBody.request.origin).toBe('direct');
+    expect(secondDirectBody.request.id).not.toBe(failDirectBody.request.id);
+
+    // 4) 3-episode batch: Ep1 overlaps Alice's user request, Ep2+Ep3 group into ONE direct request
+    const aliceSeriesRes = await app.request('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        mediaType: 'series',
+        imdbId: 'tt5000010',
+        title: 'Batch Show',
+        episodes: [{ season: 1, episode: 1 }],
+      }),
+    });
+    const aliceSeriesReq = ((await aliceSeriesRes.json()) as { request: { id: number } }).request;
+
+    const batchRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        items: [
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000010',
+            title: 'Batch Show',
+            season: 1,
+            episode: 1,
+            posterUrl: 'https://images.example.com/batch-show.jpg',
+            sourceUrl: 'https://cdn.example.invalid/bs-e01.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'bs-e01.mkv',
+          },
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000010',
+            title: 'Batch Show',
+            season: 1,
+            episode: 2,
+            posterUrl: 'https://images.example.com/batch-show.jpg',
+            sourceUrl: 'https://cdn.example.invalid/bs-e02.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'bs-e02.mkv',
+          },
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000010',
+            title: 'Batch Show',
+            season: 1,
+            episode: 3,
+            posterUrl: 'https://images.example.com/batch-show.jpg',
+            sourceUrl: 'https://cdn.example.invalid/bs-e03.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'bs-e03.mkv',
+          },
+        ],
+      }),
+    });
+    expect(batchRes.status).toBe(201);
+    const batchBody = (await batchRes.json()) as {
+      downloads: Array<{ id: number; requestId: number | null }>;
+      requests?: Array<{
+        id: number;
+        origin?: string;
+        status: string;
+        items: Array<{ season: number; episode: number; status: string }>;
+      }>;
+    };
+    expect(batchBody.downloads).toHaveLength(3);
+    expect(batchBody.requests).toHaveLength(2);
+    expect(batchBody.downloads[0]!.requestId).toBe(aliceSeriesReq.id);
+    expect(batchBody.downloads[1]!.requestId).toBe(batchBody.downloads[2]!.requestId);
+    expect(batchBody.downloads[1]!.requestId).not.toBe(aliceSeriesReq.id);
+    const directBatchReq = batchBody.requests!.find((r) => r.origin === 'direct')!;
+    expect(directBatchReq.status).toBe('downloading');
+    expect(directBatchReq.items.map((i) => `${i.season}:${i.episode}`)).toEqual(['1:2', '1:3']);
+
+    // 5) Duplicate (season, episode) batch with collisionPolicy='suffix' spills into separate direct requests without UNIQUE failure
+    const dupBatchRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        items: [
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000020',
+            title: 'Dup Ep Show',
+            season: 1,
+            episode: 1,
+            collisionPolicy: 'suffix',
+            sourceUrl: 'https://cdn.example.invalid/dup-1080p.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'dup-1080p.mkv',
+          },
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000020',
+            title: 'Dup Ep Show',
+            season: 1,
+            episode: 1,
+            collisionPolicy: 'suffix',
+            sourceUrl: 'https://cdn.example.invalid/dup-4k.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'dup-4k.mkv',
+          },
+        ],
+      }),
+    });
+    expect(dupBatchRes.status).toBe(201);
+    const dupBatchBody = (await dupBatchRes.json()) as {
+      downloads: Array<{ requestId: number | null }>;
+      requests?: Array<{ id: number; origin?: string }>;
+    };
+    expect(dupBatchBody.requests).toHaveLength(2);
+    expect(dupBatchBody.downloads[0]!.requestId).not.toBe(dupBatchBody.downloads[1]!.requestId);
+    expect(dupBatchBody.requests!.every((r) => r.origin === 'direct')).toBe(true);
+
+    // 6) Mid-batch 409 collision rolls back entire transaction leaving zero orphan direct requests/downloads
+    const reqCountBefore409 = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests').get()!.c;
+    const dlCountBefore409 = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM downloads').get()!.c;
+    const conflictBatchRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        items: [
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000030',
+            title: 'Rollback Show',
+            season: 1,
+            episode: 1,
+            collisionPolicy: 'error',
+            sourceUrl: 'https://cdn.example.invalid/rb-e01.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'rb-e01.mkv',
+          },
+          {
+            mediaType: 'series',
+            imdbId: 'tt5000030',
+            title: 'Rollback Show',
+            season: 1,
+            episode: 1,
+            collisionPolicy: 'error',
+            sourceUrl: 'https://cdn.example.invalid/rb-e01-dup.mkv',
+            destinationBaseDir: tvRoot,
+            originalFilename: 'rb-e01-dup.mkv',
+          },
+        ],
+      }),
+    });
+    expect(conflictBatchRes.status).toBe(409);
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests').get()!.c).toBe(
+      reqCountBefore409,
+    );
+    expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM downloads').get()!.c).toBe(
+      dlCountBefore409,
+    );
+    // Invalid posterUrl is rejected with 400
+    expect(
+      (
+        await app.request('/api/downloads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt5000099',
+            title: 'Bad Poster',
+            posterUrl: 'javascript:alert(1)',
+            sourceUrl: 'https://cdn.example.invalid/bad-poster.mkv',
+            destinationBaseDir: moviesRoot,
+          }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // pollOnce() 'removed' transitions direct download item to 'cancelled' (not 'pending')
+    const removedDirectRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt5000040',
+        title: 'Removed Direct',
+        year: '2024',
+        sourceUrl: 'https://cdn.example.invalid/removed-direct.mkv',
+        destinationBaseDir: moviesRoot,
+        originalFilename: 'removed-direct.mkv',
+      }),
+    });
+    expect(removedDirectRes.status).toBe(201);
+    const removedDirectBody = (await removedDirectRes.json()) as {
+      download: { aria2Gid: string };
+      request: { id: number };
+    };
+    adapter.tasks.get(removedDirectBody.download.aria2Gid)!.status = 'removed';
+    await downloadManager.pollOnce();
+    const afterRemovedDirect = (
+      (await (
+        await app.request(`/api/requests/${removedDirectBody.request.id}`, {
+          headers: { Cookie: adminCookie },
+        })
+      ).json()) as { request: { status: string; items: Array<{ status: string }> } }
+    ).request;
+    expect(afterRemovedDirect.status).toBe('cancelled');
+    expect(afterRemovedDirect.items[0]!.status).toBe('cancelled');
+
+    expect(updatedEvents.length).toBeGreaterThan(0);
+  });
 });

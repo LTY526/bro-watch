@@ -897,4 +897,54 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
     ).json()) as { notifications: NotificationDTO[]; unreadCount: number };
     expect(bobList.unreadCount).toBe(1);
   });
+
+  test('T21: suppresses request.created and request.resolved notifications for origin=direct requests including multi-admin cancellation', async () => {
+    const { runtime, app, mediaRoot, adminId, adminCookie, admin2Cookie } = await setupEnv({
+      enabledChannels: new Set(['email']),
+      staticAdminTargets: { email: ['ops@example.com'] },
+    });
+    const { db, eventBus } = runtime;
+    const resolvedEvents: unknown[] = [];
+    eventBus.on('request.resolved', (evt) => {
+      resolvedEvents.push(evt);
+    });
+
+    // Create a direct download as admin1
+    const dlRes = await app.request('/api/downloads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        mediaType: 'movie',
+        imdbId: 'tt6000001',
+        title: 'Direct Quiet Film',
+        year: '2025',
+        sourceUrl: 'https://cdn.example.invalid/quiet.mkv',
+        destinationBaseDir: mediaRoot,
+        originalFilename: 'quiet.mkv',
+      }),
+    });
+    expect(dlRes.status).toBe(201);
+    const { request: directReq } = (await dlRes.json()) as {
+      request?: { id: number; origin?: string };
+    };
+    expect(directReq).toBeDefined();
+    expect(directReq!.origin).toBe('direct');
+
+    // Admin 2 cancels Admin 1's direct request -> MUST suppress request.resolved notification!
+    const cancelRes = await app.request(`/api/requests/${directReq!.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: admin2Cookie },
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(resolvedEvents).toHaveLength(0);
+
+    const admin1Notifs = db
+      .query<{ id: number }, [number]>('SELECT id FROM notifications WHERE user_id = ?')
+      .all(adminId);
+    expect(admin1Notifs).toHaveLength(0);
+    const deliveries = db
+      .query<{ id: number }, []>('SELECT id FROM notification_deliveries')
+      .all();
+    expect(deliveries).toHaveLength(0);
+  });
 });

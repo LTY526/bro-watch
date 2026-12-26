@@ -860,6 +860,108 @@ describe('SQLite database initialization and migrations', () => {
       db.close();
     }
   });
+
+  test('migration 009 adds origin with CHECK constraint, backfills pre-existing requests to request, and creates pre-v9 backup on v8 upgrade', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v8-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const v8Db = new Database(dbPath, { create: true });
+    v8Db.run('PRAGMA foreign_keys = ON;');
+    v8Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 8)) {
+      migration.up(v8Db);
+      v8Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+    const aliceId = Number(
+      v8Db
+        .query(
+          'INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run('alice', 'hash', 'user', now, now).lastInsertRowid,
+    );
+    const legacyReqId = Number(
+      v8Db
+        .query(
+          `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, created_at, updated_at)
+           VALUES (?, 'movie', 'tt1375666', 'Inception', 'pending', 1, ?, ?)`,
+        )
+        .run(aliceId, now, now).lastInsertRowid,
+    );
+    v8Db.close();
+
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const migrationNames = db
+        .query<{ version: number; name: string }, []>(
+          'SELECT version, name FROM schema_migrations ORDER BY version',
+        )
+        .all();
+      expect(migrationNames).toContainEqual({
+        version: 9,
+        name: '009_request_origin',
+      });
+
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+      expect(backups[0]).toContain(`pre-v${latestVersion}`);
+
+      const backupDb = new Database(path.join(backupDir, backups[0]!), { readonly: true });
+      try {
+        const backupColumns = backupDb
+          .query<{ name: string }, []>('PRAGMA table_info(requests)')
+          .all()
+          .map((c) => c.name);
+        expect(backupColumns).not.toContain('origin');
+      } finally {
+        backupDb.close();
+      }
+
+      const backfilled = db
+        .query<{ origin: string }, [number]>('SELECT origin FROM requests WHERE id = ?')
+        .get(legacyReqId);
+      expect(backfilled?.origin).toBe('request');
+
+      const directReqId = Number(
+        db
+          .query(
+            `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, origin, created_at, updated_at)
+             VALUES (?, 'movie', 'tt0816692', 'Interstellar', 'downloading', 1, 'direct', ?, ?)`,
+          )
+          .run(aliceId, now, now).lastInsertRowid,
+      );
+      expect(
+        db.query<{ origin: string }, [number]>('SELECT origin FROM requests WHERE id = ?').get(directReqId)
+          ?.origin,
+      ).toBe('direct');
+
+      expect(() => {
+        db.query(
+          `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, origin, created_at, updated_at)
+           VALUES (?, 'movie', 'tt0133093', 'Matrix', 'pending', 1, 'manual', ?, ?)`,
+        ).run(aliceId, now, now);
+      }).toThrow();
+
+      expect(() => {
+        db.query(
+          `INSERT INTO requests (user_id, media_type, imdb_id, title, status, version, origin, created_at, updated_at)
+           VALUES (?, 'movie', 'tt0133093', 'Matrix', 'pending', 1, NULL, ?, ?)`,
+        ).run(aliceId, now, now);
+      }).toThrow();
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe('Secret redaction and host masking', () => {
