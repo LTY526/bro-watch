@@ -726,9 +726,7 @@ export class DownloadsStoreService {
           }
           this.scheduleDownloadsRefresh();
           this.scheduleRequestsRefresh();
-          if (eventName !== 'download.queued') {
-            this.scheduleDownloadsHistoryRefresh();
-          }
+          this.scheduleDownloadsHistoryRefresh();
         });
       }
     }

@@ -7,6 +7,7 @@ import {
   input,
   output,
   signal,
+  untracked,
 } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
@@ -20,9 +21,12 @@ import {
   lucideFile,
   lucideFilm,
   lucideFolder,
+  lucideGlobe,
+  lucideLink,
   lucideRefreshCw,
   lucideSearch,
   lucideSettings,
+  lucideSparkles,
   lucideSubtitles,
 } from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
@@ -31,13 +35,18 @@ import { HlmButton } from '@spartan-ng/helm/button';
 import { HlmCheckbox } from '@spartan-ng/helm/checkbox';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { ApiError, ApiService } from '../../core/api.service';
-import type { OpenListEntryDTO, OpenListListResponse } from '../../core/models';
+import type {
+  FulfillmentProviderDTO,
+  OpenListEntryDTO,
+  OpenListListResponse,
+} from '../../core/models';
 import { formatBytes } from '../requests/requests.utils';
 import {
   type ExternalSourceCandidate,
   type OpenListBreadcrumb,
   buildOpenListBreadcrumbs,
   buildOpenListCandidates,
+  resolveProviderIconName,
 } from './external-fulfillment.utils';
 
 @Component({
@@ -65,9 +74,12 @@ import {
       lucideFile,
       lucideFilm,
       lucideFolder,
+      lucideGlobe,
+      lucideLink,
       lucideRefreshCw,
       lucideSearch,
       lucideSettings,
+      lucideSparkles,
       lucideSubtitles,
     }),
   ],
@@ -75,16 +87,16 @@ import {
   template: `
     @if (!isConfigured()) {
       <div hlmAlert class="border-amber-500/40 bg-amber-500/10">
-        <ng-icon name="lucideCloud" size="16" class="text-amber-500" />
-        <h4 hlmAlertTitle>OpenList is not configured</h4>
+        <ng-icon [name]="providerIconName()" size="16" class="text-amber-500" />
+        <h4 hlmAlertTitle>{{ providerName() }} is not configured</h4>
         <div hlmAlertDescription class="space-y-2.5 text-xs">
           <p>
-            Enable OpenList and save your OpenList Base URL and Admin Token under
-            <strong>Settings → OpenList</strong> to browse mounted Baidu, Quark, and other cloud drives.
+            Enable {{ providerName() }} and complete its required configuration under
+            <strong>Settings → Providers</strong> to browse remote files.
           </p>
           <a hlmBtn routerLink="/settings" size="sm" variant="secondary">
             <ng-icon name="lucideSettings" size="14" />
-            Configure OpenList in Settings
+            Configure {{ providerName() }} in Settings
           </a>
         </div>
       </div>
@@ -200,7 +212,7 @@ import {
           @if (loading()) {
             <div class="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
               <ng-icon name="lucideRefreshCw" size="15" class="animate-spin" />
-              Loading OpenList directory...
+              Loading {{ providerName() }} directory...
             </div>
           } @else {
             <div class="divide-y divide-border">
@@ -311,7 +323,7 @@ import {
             @if (selectedCount() > 0) {
               <strong class="text-foreground">{{ selectedCount() }}</strong>
               file{{ selectedCount() === 1 ? '' : 's' }} selected for Episode Mapper
-              <span class="hidden sm:inline">(OpenList stays strictly read-only)</span>
+              <span class="hidden sm:inline">({{ providerName() }} stays strictly read-only)</span>
             } @else {
               Select video, subtitle, or extra files from one or more folders to continue.
             }
@@ -334,8 +346,7 @@ import {
 export class OpenListBrowserComponent {
   private readonly api = inject(ApiService);
 
-  readonly openlistEnabled = input<boolean>(false);
-  readonly openlistUrl = input<string | null>(null);
+  readonly provider = input.required<FulfillmentProviderDTO>();
 
   readonly proceedToMapper = output<ExternalSourceCandidate[]>();
 
@@ -356,10 +367,23 @@ export class OpenListBrowserComponent {
 
   private browseSeq = 0;
   private loadMoreSeq = 0;
-  private initializedForConfigured = false;
+  private activeProviderId: string | null = null;
+  private initializedForKey: string | null = null;
+
+  protected readonly providerName = computed(
+    () => this.provider().displayName || this.provider().shortLabel || this.provider().id,
+  );
+
+  protected readonly providerIconName = computed(() =>
+    resolveProviderIconName(this.provider().icon),
+  );
+
+  protected readonly browseEndpoint = computed(
+    () => this.provider().endpoints.browse?.trim() || null,
+  );
 
   protected readonly isConfigured = computed(
-    () => this.openlistEnabled() && Boolean(this.openlistUrl()?.trim()),
+    () => this.provider().enabled && this.provider().configured && Boolean(this.browseEndpoint()),
   );
 
   protected readonly breadcrumbs = computed<OpenListBreadcrumb[]>(() =>
@@ -381,14 +405,41 @@ export class OpenListBrowserComponent {
 
   constructor() {
     effect(() => {
+      const currentProvider = this.provider();
+      const id = currentProvider.id;
       const configured = this.isConfigured();
-      if (configured && !this.initializedForConfigured) {
-        this.initializedForConfigured = true;
-        void this.browse('/', false);
-      } else if (!configured) {
-        this.initializedForConfigured = false;
-      }
+      const endpoint = this.browseEndpoint();
+      const initKey = configured && endpoint ? `${id}::${endpoint}` : null;
+
+      untracked(() => {
+        if (this.activeProviderId !== null && this.activeProviderId !== id) {
+          this.resetStateForProviderSwitch();
+        }
+        this.activeProviderId = id;
+
+        if (initKey && this.initializedForKey !== initKey) {
+          this.initializedForKey = initKey;
+          void this.browse('/', false);
+        } else if (!initKey) {
+          this.initializedForKey = null;
+        }
+      });
     });
+  }
+
+  private resetStateForProviderSwitch(): void {
+    this.browseSeq += 1;
+    this.loadMoreSeq += 1;
+    this.currentPath.set('/');
+    this.parentPath.set(null);
+    this.entries.set([]);
+    this.totalEntries.set(0);
+    this.currentPage.set(1);
+    this.loading.set(false);
+    this.loadingMore.set(false);
+    this.errorMessage.set(null);
+    this.filterQuery.set('');
+    this.selectedByPath.set(new Map());
   }
 
   protected formatSize(bytes: number): string {
@@ -444,7 +495,10 @@ export class OpenListBrowserComponent {
   }
 
   protected async browse(path: string, refresh: boolean): Promise<void> {
-    if (!this.isConfigured()) return;
+    const endpoint = this.browseEndpoint();
+    if (!this.isConfigured() || !endpoint) return;
+    const providerIdAtStart = this.provider().id;
+    const providerNameAtStart = this.providerName();
     const seq = ++this.browseSeq;
     this.loadMoreSeq += 1;
     const targetPath = path.trim() || '/';
@@ -453,13 +507,13 @@ export class OpenListBrowserComponent {
     this.errorMessage.set(null);
 
     try {
-      const res = await this.api.post<OpenListListResponse>('/api/openlist/list', {
+      const res = await this.api.post<OpenListListResponse>(endpoint, {
         path: targetPath,
         refresh,
         page: 1,
         perPage: 200,
       });
-      if (seq !== this.browseSeq) return;
+      if (seq !== this.browseSeq || this.provider().id !== providerIdAtStart) return;
       this.currentPath.set(res.path);
       this.parentPath.set(res.parentPath);
       this.entries.set(res.entries);
@@ -467,21 +521,30 @@ export class OpenListBrowserComponent {
       this.currentPage.set(1);
       this.filterQuery.set('');
     } catch (err) {
-      if (seq !== this.browseSeq) return;
+      if (seq !== this.browseSeq || this.provider().id !== providerIdAtStart) return;
       this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Unable to list OpenList directory.',
+        err instanceof ApiError ? err.message : `Unable to list ${providerNameAtStart} directory.`,
       );
     } finally {
-      if (seq === this.browseSeq) {
+      if (seq === this.browseSeq && this.provider().id === providerIdAtStart) {
         this.loading.set(false);
       }
     }
   }
 
   protected async loadMore(): Promise<void> {
-    if (!this.isConfigured() || this.loading() || this.loadingMore() || !this.hasMoreEntries()) {
+    const endpoint = this.browseEndpoint();
+    if (
+      !this.isConfigured() ||
+      !endpoint ||
+      this.loading() ||
+      this.loadingMore() ||
+      !this.hasMoreEntries()
+    ) {
       return;
     }
+    const providerIdAtStart = this.provider().id;
+    const providerNameAtStart = this.providerName();
     const seq = this.browseSeq;
     const moreSeq = ++this.loadMoreSeq;
     const nextPage = this.currentPage() + 1;
@@ -489,13 +552,19 @@ export class OpenListBrowserComponent {
     this.errorMessage.set(null);
 
     try {
-      const res = await this.api.post<OpenListListResponse>('/api/openlist/list', {
+      const res = await this.api.post<OpenListListResponse>(endpoint, {
         path: this.currentPath(),
         refresh: false,
         page: nextPage,
         perPage: 200,
       });
-      if (seq !== this.browseSeq || moreSeq !== this.loadMoreSeq) return;
+      if (
+        seq !== this.browseSeq ||
+        moreSeq !== this.loadMoreSeq ||
+        this.provider().id !== providerIdAtStart
+      ) {
+        return;
+      }
       this.entries.update((prev) => {
         const seen = new Set(prev.map((e) => e.path));
         const appended = res.entries.filter((e) => !seen.has(e.path));
@@ -504,12 +573,20 @@ export class OpenListBrowserComponent {
       this.totalEntries.set(res.total);
       this.currentPage.set(nextPage);
     } catch (err) {
-      if (seq !== this.browseSeq || moreSeq !== this.loadMoreSeq) return;
+      if (
+        seq !== this.browseSeq ||
+        moreSeq !== this.loadMoreSeq ||
+        this.provider().id !== providerIdAtStart
+      ) {
+        return;
+      }
       this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Unable to load additional OpenList entries.',
+        err instanceof ApiError
+          ? err.message
+          : `Unable to load additional ${providerNameAtStart} entries.`,
       );
     } finally {
-      if (moreSeq === this.loadMoreSeq) {
+      if (moreSeq === this.loadMoreSeq && this.provider().id === providerIdAtStart) {
         this.loadingMore.set(false);
       }
     }
@@ -518,6 +595,6 @@ export class OpenListBrowserComponent {
   protected proceed(): void {
     const selected = [...this.selectedByPath().values()];
     if (selected.length === 0) return;
-    this.proceedToMapper.emit(buildOpenListCandidates(selected));
+    this.proceedToMapper.emit(buildOpenListCandidates(selected, this.provider().id));
   }
 }

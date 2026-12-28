@@ -2,10 +2,12 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
+  effect,
   inject,
   input,
   output,
   signal,
+  untracked,
 } from '@angular/core';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
@@ -25,7 +27,12 @@ import { HlmButton } from '@spartan-ng/helm/button';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { ApiError, ApiService } from '../../core/api.service';
-import type { CatalogMediaType, UrlProbeItemResult, UrlProbeResponse } from '../../core/models';
+import type {
+  CatalogMediaType,
+  FulfillmentProviderDTO,
+  UrlProbeItemResult,
+  UrlProbeResponse,
+} from '../../core/models';
 import { formatBytes } from '../requests/requests.utils';
 import {
   DIRECT_URL_VIDEO_EXTENSION_CHOICES,
@@ -73,7 +80,7 @@ import {
       <div class="space-y-1.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label for="direct-urls-textarea" class="text-xs font-semibold text-foreground">
-            Direct HTTP(S) URLs
+            {{ providerName() }}
           </label>
           <span class="text-[11px] text-muted-foreground">
             One per line: <code class="font-mono">https://...</code> or <code class="font-mono">filename.mp4 | https://...</code>
@@ -184,18 +191,20 @@ import {
           <span>Skip redirect pre-probe (recommended for signed / single-use links)</span>
         </label>
 
-        <button
-          hlmBtn
-          type="button"
-          variant="outline"
-          size="sm"
-          class="h-8"
-          [disabled]="probing() || entries().length === 0 || parsedHeaders().errors.length > 0"
-          (click)="probeUrls()"
-        >
-          <ng-icon name="lucideRefreshCw" size="13" [class.animate-spin]="probing()" />
-          {{ probing() ? 'Probing...' : 'Probe URLs' }}
-        </button>
+        @if (supportsProbe()) {
+          <button
+            hlmBtn
+            type="button"
+            variant="outline"
+            size="sm"
+            class="h-8"
+            [disabled]="probing() || entries().length === 0 || parsedHeaders().errors.length > 0"
+            (click)="probeUrls()"
+          >
+            <ng-icon name="lucideRefreshCw" size="13" [class.animate-spin]="probing()" />
+            {{ probing() ? 'Probing...' : 'Probe URLs' }}
+          </button>
+        }
       </div>
 
       @if (parseErrors().length > 0 || parsedHeaders().errors.length > 0 || probeError()) {
@@ -325,10 +334,19 @@ import {
 export class DirectUrlsInputComponent {
   private readonly api = inject(ApiService);
 
+  readonly provider = input.required<FulfillmentProviderDTO>();
   readonly mediaType = input<CatalogMediaType>('series');
   readonly proceedToMapper = output<ExternalSourceCandidate[]>();
 
   protected readonly videoExtensionChoices = DIRECT_URL_VIDEO_EXTENSION_CHOICES;
+
+  protected readonly providerName = computed(
+    () => this.provider().displayName || this.provider().shortLabel || 'Direct HTTP(S) URLs',
+  );
+  protected readonly probeEndpoint = computed(
+    () => this.provider().endpoints.probe?.trim() || null,
+  );
+  protected readonly supportsProbe = computed(() => Boolean(this.probeEndpoint()));
 
   protected readonly rawUrlsText = signal<string>('');
   protected readonly headersOpen = signal<boolean>(false);
@@ -342,6 +360,26 @@ export class DirectUrlsInputComponent {
   protected readonly parseErrors = signal<string[]>([]);
   protected readonly probing = signal<boolean>(false);
   protected readonly probeError = signal<string | null>(null);
+
+  private activeProviderId: string | null = null;
+  private probeSeq = 0;
+
+  constructor() {
+    effect(() => {
+      const id = this.provider().id;
+      untracked(() => {
+        if (this.activeProviderId !== null && this.activeProviderId !== id) {
+          this.probeSeq += 1;
+          this.rawUrlsText.set('');
+          this.entries.set([]);
+          this.parseErrors.set([]);
+          this.probeError.set(null);
+          this.probing.set(false);
+        }
+        this.activeProviderId = id;
+      });
+    });
+  }
 
   protected readonly parsedHeaders = computed(() =>
     parseHeaderLines({
@@ -416,10 +454,13 @@ export class DirectUrlsInputComponent {
   }
 
   protected async probeUrls(): Promise<void> {
+    const endpoint = this.probeEndpoint();
     const current = this.entries();
     const headerRes = this.parsedHeaders();
-    if (current.length === 0 || headerRes.errors.length > 0 || this.probing()) return;
+    if (!endpoint || current.length === 0 || headerRes.errors.length > 0 || this.probing()) return;
 
+    const seq = ++this.probeSeq;
+    const providerIdAtStart = this.provider().id;
     this.probing.set(true);
     this.probeError.set(null);
 
@@ -427,14 +468,18 @@ export class DirectUrlsInputComponent {
       const chunks = chunkProbeUrlItems(current, headerRes.headers);
       const allResults: UrlProbeItemResult[] = [];
       for (const items of chunks) {
-        const res = await this.api.post<UrlProbeResponse>('/api/external/probe-urls', { items });
+        const res = await this.api.post<UrlProbeResponse>(endpoint, { items });
+        if (seq !== this.probeSeq || this.provider().id !== providerIdAtStart) return;
         allResults.push(...res.results);
       }
       this.entries.update((list) => applyProbeResultsToDirectEntries(list, allResults));
     } catch (err) {
+      if (seq !== this.probeSeq || this.provider().id !== providerIdAtStart) return;
       this.probeError.set(err instanceof ApiError ? err.message : 'Unable to probe URLs.');
     } finally {
-      this.probing.set(false);
+      if (seq === this.probeSeq && this.provider().id === providerIdAtStart) {
+        this.probing.set(false);
+      }
     }
   }
 
@@ -443,6 +488,7 @@ export class DirectUrlsInputComponent {
     const candidates = buildDirectUrlCandidates(this.entries(), {
       headers: this.parsedHeaders().headers,
       skipRedirectResolve: this.skipRedirectResolve(),
+      providerId: this.provider().id,
     });
     this.proceedToMapper.emit(candidates);
   }

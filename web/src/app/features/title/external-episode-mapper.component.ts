@@ -439,7 +439,7 @@ const SUBTITLE_EXTENSION_CHOICES: readonly string[] = ['.srt', '.ass', '.ssa', '
                 }
               } @else if (row.role === 'uncategorized') {
                 <div class="text-[11px] text-muted-foreground">
-                  Removed from batch — OpenList cloud files are never modified or deleted.
+                  Removed from batch — remote source files are never modified or deleted.
                 </div>
               }
             </div>

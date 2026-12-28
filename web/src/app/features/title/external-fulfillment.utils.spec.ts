@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import type { EpisodeMapResponse, OpenListEntryDTO } from '../../core/models';
+import type {
+  EpisodeMapResponse,
+  FulfillmentProviderDTO,
+  OpenListEntryDTO,
+} from '../../core/models';
 import {
   type EditableExternalMapperRow,
   type ExternalMapperContextInfo,
@@ -7,6 +11,7 @@ import {
   applyProbeResultsToDirectEntries,
   buildDirectUrlCandidates,
   buildDirectUrlRetryPayload,
+  buildDownloadsProviderFilterOptions,
   buildEpisodeMapRequest,
   buildOpenListBreadcrumbs,
   buildOpenListCandidates,
@@ -17,7 +22,10 @@ import {
   parseDirectUrlLines,
   parseHeaderLines,
   partitionExternalMapperSubmission,
+  resolveDownloadProviderBadge,
   resolveDownloadProviderBadgeLabel,
+  resolveDownloadRetryButtonLabel,
+  resolveDownloadRetryStrategy,
   resolveSubtitlePairingStatus,
   toPositiveExpectedBytes,
 } from './external-fulfillment.utils';
@@ -665,12 +673,255 @@ describe('external-fulfillment.utils', () => {
     });
   });
 
-  describe('Downloads badges & Direct URL Retry payload builder', () => {
-    it('returns provider labels and builds strict RetryDownloadPayload', () => {
+  describe('Synthetic 4th remote_browser provider end-to-end mapping & submission', () => {
+    it('preserves synthetic webdav sourceProvider and sourceRef.kind across candidates, mapping, paired/standalone subtitles, and extras', () => {
+      const webdavEntries: OpenListEntryDTO[] = [
+        {
+          name: 'Show.S01E01.mkv',
+          path: '/dav/Show/Show.S01E01.mkv',
+          isDir: false,
+          sizeBytes: 2_000_000_000,
+          modifiedAt: null,
+          extension: '.mkv',
+          detectedRole: 'video',
+        },
+        {
+          name: 'Show.S01E01.en.srt',
+          path: '/dav/Show/Show.S01E01.en.srt',
+          isDir: false,
+          sizeBytes: 60_000,
+          modifiedAt: null,
+          extension: '.srt',
+          detectedRole: 'subtitle',
+        },
+        {
+          name: 'Show.S01E02.zh.ass',
+          path: '/dav/Show/Show.S01E02.zh.ass',
+          isDir: false,
+          sizeBytes: 75_000,
+          modifiedAt: null,
+          extension: '.ass',
+          detectedRole: 'subtitle',
+        },
+        {
+          name: 'notes.txt',
+          path: '/dav/Show/notes.txt',
+          isDir: false,
+          sizeBytes: 512,
+          modifiedAt: null,
+          extension: '.txt',
+          detectedRole: 'uncategorized',
+        },
+      ];
+
+      const candidates = buildOpenListCandidates(webdavEntries, 'webdav');
+      expect(candidates.every((c) => c.sourceProvider === 'webdav')).toBe(true);
+      expect(candidates.every((c) => c.sourceRef?.kind === 'webdav')).toBe(true);
+
+      const ctx: ExternalMapperContextInfo = {
+        mediaType: 'series',
+        imdbId: 'tt1234567',
+        title: 'Show',
+        year: '2025',
+        episodes: [{ season: 1, episode: 1, episodeTitle: 'Pilot', requestItemId: 401 }],
+        requestId: 40,
+        expectedVersion: 1,
+      };
+
+      const mapReq = buildEpisodeMapRequest(ctx, candidates, { seasonHint: 1 });
+      expect(mapReq.files.length).toBe(4);
+
+      const mappedRows = mergeMappedEpisodeRows(candidates, {
+        mediaType: 'series',
+        imdbId: 'tt1234567',
+        seasonHint: 1,
+        episodeOffset: 0,
+        items: [
+          {
+            id: candidates[0].id,
+            filename: 'Show.S01E01.mkv',
+            sizeBytes: 2_000_000_000,
+            extension: '.mkv',
+            role: 'video',
+            season: 1,
+            episode: 1,
+            rawParsedEpisode: 1,
+            subtitleLanguage: null,
+            requestItemId: 401,
+            confidence: 'high',
+            inLibrary: false,
+            alreadyDownloaded: false,
+            skipReason: null,
+            action: 'download',
+          },
+          {
+            id: candidates[1].id,
+            filename: 'Show.S01E01.en.srt',
+            sizeBytes: 60_000,
+            extension: '.srt',
+            role: 'subtitle',
+            season: 1,
+            episode: 1,
+            rawParsedEpisode: 1,
+            subtitleLanguage: 'en',
+            requestItemId: 401,
+            confidence: 'high',
+            inLibrary: false,
+            alreadyDownloaded: false,
+            skipReason: null,
+            action: 'download',
+          },
+          {
+            id: candidates[2].id,
+            filename: 'Show.S01E02.zh.ass',
+            sizeBytes: 75_000,
+            extension: '.ass',
+            role: 'subtitle',
+            season: 1,
+            episode: 2,
+            rawParsedEpisode: 2,
+            subtitleLanguage: 'zh-cn',
+            requestItemId: null,
+            confidence: 'high',
+            inLibrary: true,
+            alreadyDownloaded: false,
+            skipReason: null,
+            action: 'download',
+          },
+          {
+            id: candidates[3].id,
+            filename: 'notes.txt',
+            sizeBytes: 512,
+            extension: '.txt',
+            role: 'uncategorized',
+            season: null,
+            episode: null,
+            rawParsedEpisode: null,
+            subtitleLanguage: null,
+            requestItemId: null,
+            confidence: 'none',
+            inLibrary: false,
+            alreadyDownloaded: false,
+            skipReason: 'uncategorized',
+            action: 'download',
+          },
+        ],
+      });
+
+      const plan = partitionExternalMapperSubmission(mappedRows, ctx, {
+        destinationDir: '/media/tv',
+        useJellyfinNaming: true,
+        smartNaming: true,
+        collisionPolicy: 'error',
+      });
+
+      expect(plan.errors).toEqual([]);
+      expect(plan.fulfillPayload?.dispositions[0].stream?.sourceProvider).toBe('webdav');
+      expect(plan.fulfillPayload?.dispositions[0].stream?.sourceRef).toEqual({
+        kind: 'webdav',
+        path: '/dav/Show/Show.S01E01.mkv',
+      });
+      expect(plan.fulfillPayload?.dispositions[0].externalSubtitles?.[0].sourceRef).toEqual({
+        kind: 'webdav',
+        path: '/dav/Show/Show.S01E01.en.srt',
+      });
+      expect(plan.standaloneSubtitlesRequest?.items[0].sourceRef).toEqual({
+        kind: 'webdav',
+        path: '/dav/Show/Show.S01E02.zh.ass',
+      });
+      expect(plan.directDownloads[0].sourceProvider).toBe('webdav');
+      expect(plan.directDownloads[0].sourceRef).toEqual({
+        kind: 'webdav',
+        path: '/dav/Show/notes.txt',
+      });
+    });
+  });
+
+  describe('Downloads badges, filter options, retry strategies & Direct URL Retry payload builder', () => {
+    it('resolves uniform provider badges, fallback formatting, metadata retry strategies, and filter options (V16)', () => {
+      const makeProvider = (overrides: Partial<FulfillmentProviderDTO>): FulfillmentProviderDTO => ({
+        id: 'aiostreams',
+        displayName: 'AIOStreams',
+        shortLabel: 'AIOStreams',
+        description: '',
+        icon: 'sparkles',
+        accentToken: 'cyan',
+        showBadge: true,
+        order: 10,
+        enabled: true,
+        configured: true,
+        uiKind: 'stream_search',
+        retryStrategy: 'auto_refetch_stream',
+        supportsTest: true,
+        endpoints: {},
+        configSchema: [],
+        config: {},
+        secretFields: {},
+        downloadLimits: {
+          maxConcurrentDownloads: null,
+          maxSpeedLimit: null,
+          perFileSpeedLimit: null,
+          split: null,
+        },
+        ...overrides,
+      });
+
       expect(resolveDownloadProviderBadgeLabel('openlist')).toBe('OpenList');
       expect(resolveDownloadProviderBadgeLabel('direct_url')).toBe('Direct URL');
-      expect(resolveDownloadProviderBadgeLabel('aiostreams')).toBeNull();
+      expect(resolveDownloadProviderBadgeLabel('aiostreams')).toBe('AIOStreams');
+      expect(resolveDownloadProviderBadgeLabel('legacy_ftp')).toBe('Legacy Ftp');
       expect(resolveDownloadProviderBadgeLabel(undefined)).toBeNull();
+
+      const customProviders = [
+        makeProvider({ id: 'aiostreams', order: 10 }),
+        makeProvider({
+          id: 'webdav',
+          displayName: 'NAS WebDAV',
+          shortLabel: 'WebDAV',
+          icon: 'folder',
+          accentToken: 'indigo',
+          order: 40,
+          uiKind: 'remote_browser',
+          retryStrategy: 'auto_resolve_ref',
+        }),
+        makeProvider({
+          id: 'hidden_badge',
+          shortLabel: 'Hidden',
+          showBadge: false,
+          order: 50,
+          retryStrategy: 'fresh_url_required',
+        }),
+      ];
+      const map = new Map(customProviders.map((p) => [p.id, p]));
+
+      const webdavBadge = resolveDownloadProviderBadge('webdav', map);
+      expect(webdavBadge).toEqual({
+        providerId: 'webdav',
+        label: 'WebDAV',
+        iconName: 'lucideFolder',
+        badgeClasses: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400',
+      });
+      expect(resolveDownloadProviderBadge('hidden_badge', map)).toBeNull();
+      expect(resolveDownloadRetryStrategy({ sourceProvider: 'hidden_badge' }, map)).toBe(
+        'fresh_url_required',
+      );
+      expect(resolveDownloadRetryStrategy({ sourceProvider: 'webdav' }, map)).toBe(
+        'auto_resolve_ref',
+      );
+      expect(resolveDownloadRetryButtonLabel('fresh_url_required')).toBe('Retry with Fresh URL');
+      expect(resolveDownloadRetryButtonLabel('auto_resolve_ref')).toBe('Retry (Re-resolve)');
+      expect(resolveDownloadRetryButtonLabel('auto_refetch_stream')).toBe('Retry (Re-fetch URL)');
+
+      const filterOptions = buildDownloadsProviderFilterOptions(customProviders, [
+        { sourceProvider: 'aiostreams' },
+        { sourceProvider: 'legacy_cloud' },
+      ]);
+      expect(filterOptions.map((o) => ({ id: o.id, count: o.activeCount }))).toEqual([
+        { id: 'aiostreams', count: 1 },
+        { id: 'webdav', count: 0 },
+        { id: 'hidden_badge', count: 0 },
+        { id: 'legacy_cloud', count: 1 },
+      ]);
 
       const invalid = buildDirectUrlRetryPayload({
         url: 'not-a-url',
