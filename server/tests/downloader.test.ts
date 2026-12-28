@@ -174,7 +174,7 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         expectedBytes: 4096,
       });
 
-      expect(dl.status).toBe('queued');
+      expect(dl.status).toBe('downloading');
       expect(dl.sourceUrlRedacted).not.toContain('sig=abc');
       expect(dl.stagingDir).toBe(getStagingDir(moviesRoot, dl.id));
       expect(dl.aria2Gid).toBe('gid-1');
@@ -421,7 +421,7 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
 
       // Retry without explicit URL invokes resolveFreshStreamUrl cleanly
       const retried = await manager.retryDownload(dl.id);
-      expect(retried.status).toBe('queued');
+      expect(retried.status).toBe('downloading');
       expect(retried.aria2Gid).toBe('gid-2');
       expect(adapter.addedInputs[1]!.input.url).toContain('fresh.example.invalid/refetched/');
       expect(retried.sourceUrlRedacted).not.toContain('fresh999');
@@ -1177,14 +1177,13 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(adapter.globalOptionsHistory).toEqual([
       { maxConcurrentDownloads: 1, maxOverallDownloadLimit: '5M', maxDownloadLimit: '2M' },
     ]);
-    // Per-task individual speed limit applied live to both active GIDs
+    // Per-task individual speed limit rebalanced live on remaining active GID after trimming excess
     expect(adapter.taskOptionsHistory).toEqual([
       { gid: dl1.aria2Gid, options: { maxDownloadLimit: '2M' } },
-      { gid: dl2.aria2Gid, options: { maxDownloadLimit: '2M' } },
     ]);
-    // Excess active download (2nd) was paused & unpaused to re-enter aria2 waiting queue
+    // Excess active download (2nd) was paused ONLY (never immediately unpaused; V01/D09) and marked queued
     expect(adapter.pausedGids).toEqual([dl2.aria2Gid]);
-    expect(adapter.unpausedGids).toEqual([dl2.aria2Gid]);
+    expect(adapter.unpausedGids).toEqual([]);
     expect(downloadManager.getDownload(dl1.id)!.status).toBe('downloading');
     expect(downloadManager.getDownload(dl2.id)!.status).toBe('queued');
   });

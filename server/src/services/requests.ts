@@ -46,6 +46,7 @@ import {
 } from './downloader';
 import type { ExternalSubtitleInput } from './download-provenance';
 import type { OpenListService } from './openlist';
+import type { FulfillmentProviderRegistry } from './providers/registry';
 import { attachExternalSubtitlesToDownload } from './subtitles/external';
 import { getEffectiveMediaRoots } from './filesystem';
 import {
@@ -325,6 +326,7 @@ export interface RequestsServiceOptions {
   creditsService?: CreditsService;
   subtitlesService?: SubtitlesService;
   openlistService?: OpenListService;
+  providerRegistry?: FulfillmentProviderRegistry;
   externalSubtitleFetch?: typeof fetch;
   jellyfinFetch?: typeof fetch;
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
@@ -492,6 +494,7 @@ export class RequestsService {
   private readonly creditsService: CreditsService;
   private readonly subtitlesService?: SubtitlesService;
   private readonly openlistService?: OpenListService;
+  private readonly providerRegistry?: FulfillmentProviderRegistry;
   private readonly externalSubtitleFetch?: typeof fetch;
   private readonly jellyfinFetch?: typeof fetch;
   private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
@@ -515,6 +518,7 @@ export class RequestsService {
       });
     this.subtitlesService = options.subtitlesService;
     this.openlistService = options.openlistService;
+    this.providerRegistry = options.providerRegistry;
     this.externalSubtitleFetch = options.externalSubtitleFetch;
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
@@ -2091,6 +2095,7 @@ export class RequestsService {
               db: this.db,
               config: this.config,
               openlistService: this.openlistService,
+              providerRegistry: this.providerRegistry,
               fetchFn: this.externalSubtitleFetch,
               jellyfinDebounceMs: this.jellyfinDebounceMs,
               denylistedSystemRoots: this.denylistedSystemRoots,

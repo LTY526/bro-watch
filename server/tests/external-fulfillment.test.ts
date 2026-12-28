@@ -573,7 +573,7 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
     expect(d1?.sourceProvider).toBe('openlist');
     expect(d1?.sourceUrlRedacted).toBe('openlist:/quark/Lazy/fail-item.mkv');
 
-    expect(d2?.status).toBe('queued');
+    expect(d2?.status).toBe('downloading');
     expect(d2?.aria2Gid).not.toBeNull();
     expect(d2?.sourceUrlRedacted).toBe('openlist:/quark/Lazy/EP02.mkv');
 

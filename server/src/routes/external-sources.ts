@@ -11,6 +11,10 @@ import { getKnownSecrets } from '../routes/settings';
 import type { EpisodeMapperService } from '../services/episode-mapper';
 import type { OpenListService } from '../services/openlist';
 import {
+  PROVIDER_ID_PATTERN,
+  type FulfillmentProviderRegistry,
+} from '../services/providers/registry';
+import {
   installStandaloneExternalSubtitles,
 } from '../services/subtitles/external';
 import { MAX_PROBE_URLS, probeUrls } from '../services/url-probe';
@@ -20,6 +24,7 @@ export interface ExternalSourcesRouterDeps {
   config: AppConfig;
   episodeMapperService: EpisodeMapperService;
   openlistService?: OpenListService;
+  providerRegistry?: FulfillmentProviderRegistry;
   probeFetch?: typeof fetch;
   externalSubtitleFetch?: typeof fetch;
   jellyfinDebounceMs?: number;
@@ -28,7 +33,12 @@ export interface ExternalSourcesRouterDeps {
 
 export const downloadSourceRefSchema = z
   .object({
-    kind: z.literal('openlist'),
+    kind: z
+      .string()
+      .trim()
+      .min(1, 'sourceRef.kind is required')
+      .max(64, 'sourceRef.kind is too long')
+      .regex(PROVIDER_ID_PATTERN, 'Invalid sourceRef.kind'),
     path: z.string().min(1, 'sourceRef.path is required').max(2048),
   })
   .strict();
@@ -155,6 +165,7 @@ export function createExternalSourcesRouter(
     config,
     episodeMapperService,
     openlistService,
+    providerRegistry,
     probeFetch,
     externalSubtitleFetch,
     jellyfinDebounceMs,
@@ -187,6 +198,13 @@ export function createExternalSourcesRouter(
   });
 
   router.post('/probe-urls', async (c) => {
+    if (providerRegistry && !providerRegistry.isEnabled(db, 'direct_url')) {
+      return c.json(
+        { error: 'Direct URLs provider is disabled', code: 'PROVIDER_DISABLED' },
+        400,
+      );
+    }
+
     let body: unknown;
     try {
       body = await c.req.json();
@@ -225,10 +243,33 @@ export function createExternalSourcesRouter(
       );
     }
 
+    if (providerRegistry) {
+      for (const item of parsed.data.items) {
+        const targetProviderId = item.sourceRef ? item.sourceRef.kind : 'direct_url';
+        const def = providerRegistry.get(targetProviderId);
+        if (!def) {
+          return c.json(
+            { error: `Unknown provider "${targetProviderId}"`, code: 'UNKNOWN_PROVIDER' },
+            400,
+          );
+        }
+        if (!providerRegistry.isEnabled(db, def.id)) {
+          return c.json(
+            {
+              error: `Provider "${def.displayName}" is disabled`,
+              code: 'PROVIDER_DISABLED',
+            },
+            400,
+          );
+        }
+      }
+    }
+
     const outcome = await installStandaloneExternalSubtitles(parsed.data, {
       db,
       config,
       openlistService,
+      providerRegistry,
       fetchFn: externalSubtitleFetch,
       jellyfinDebounceMs,
       denylistedSystemRoots,

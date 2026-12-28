@@ -962,6 +962,121 @@ describe('SQLite database initialization and migrations', () => {
       db.close();
     }
   });
+
+  test('migration 010 adds indexed source_provider, safely backfills NULL/corrupt/non-string fingerprints to aiostreams, and creates pre-v10 backup (V04)', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'v9-upgrade.db');
+    const backupDir = path.join(dir, 'backups');
+
+    const v9Db = new Database(dbPath, { create: true });
+    v9Db.run('PRAGMA foreign_keys = ON;');
+    v9Db.run(`
+      CREATE TABLE schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    for (const migration of MIGRATIONS.filter((m) => m.version <= 9)) {
+      migration.up(v9Db);
+      v9Db
+        .query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(migration.version, migration.name, now);
+    }
+
+    const insertLegacyDownload = v9Db.query(
+      `INSERT INTO downloads (
+        media_type, imdb_id, title, season_key, episode_key, status,
+        source_fingerprint_json, destination_root, destination_path, staging_dir,
+        collision_policy, jellyfin_naming, created_at, updated_at
+      ) VALUES ('movie', ?, ?, -1, -1, 'completed', ?, '/media', '/media/x.mkv', '/media/.incomplete/1', 'error', 1, ?, ?)`,
+    );
+
+    const nullFpId = Number(insertLegacyDownload.run('tt0000001', 'Null FP', null, now, now).lastInsertRowid);
+    const noProvId = Number(
+      insertLegacyDownload.run('tt0000002', 'No Provider Key', '{"resolution":"1080p"}', now, now)
+        .lastInsertRowid,
+    );
+    const corruptJsonId = Number(
+      insertLegacyDownload.run('tt0000003', 'Corrupt JSON', '{not valid json', now, now)
+        .lastInsertRowid,
+    );
+    const numericProvId = Number(
+      insertLegacyDownload.run('tt0000004', 'Numeric Provider', '{"provider":123}', now, now)
+        .lastInsertRowid,
+    );
+    const emptyProvId = Number(
+      insertLegacyDownload.run('tt0000005', 'Whitespace Provider', '{"provider":"   "}', now, now)
+        .lastInsertRowid,
+    );
+    const openlistId = Number(
+      insertLegacyDownload.run('tt0000006', 'OpenList', '{"provider":"openlist"}', now, now)
+        .lastInsertRowid,
+    );
+    const directId = Number(
+      insertLegacyDownload.run('tt0000007', 'Direct', '{"provider":"direct_url"}', now, now)
+        .lastInsertRowid,
+    );
+    const customId = Number(
+      insertLegacyDownload.run('tt0000008', 'Custom', '{"provider":" webdav "}', now, now)
+        .lastInsertRowid,
+    );
+    v9Db.close();
+
+    const db = openDatabase(dbPath, { backupDir });
+    try {
+      const migrationNames = db
+        .query<{ version: number; name: string }, []>(
+          'SELECT version, name FROM schema_migrations ORDER BY version',
+        )
+        .all();
+      expect(migrationNames).toContainEqual({
+        version: 10,
+        name: '010_download_source_provider',
+      });
+
+      const backups = readdirSync(backupDir).filter((file) => file.endsWith('.db'));
+      expect(backups.length).toBe(1);
+      expect(backups[0]).toContain('pre-v10');
+
+      const backupDb = new Database(path.join(backupDir, backups[0]!), { readonly: true });
+      try {
+        const backupColumns = backupDb
+          .query<{ name: string }, []>('PRAGMA table_info(downloads)')
+          .all()
+          .map((c) => c.name);
+        expect(backupColumns).not.toContain('source_provider');
+      } finally {
+        backupDb.close();
+      }
+
+      const indexRow = db
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_downloads_provider_status_created'",
+        )
+        .get();
+      expect(indexRow?.name).toBe('idx_downloads_provider_status_created');
+
+      const getProvider = (id: number) =>
+        db
+          .query<{ source_provider: string }, [number]>(
+            'SELECT source_provider FROM downloads WHERE id = ?',
+          )
+          .get(id)?.source_provider;
+
+      expect(getProvider(nullFpId)).toBe('aiostreams');
+      expect(getProvider(noProvId)).toBe('aiostreams');
+      expect(getProvider(corruptJsonId)).toBe('aiostreams');
+      expect(getProvider(numericProvId)).toBe('aiostreams');
+      expect(getProvider(emptyProvId)).toBe('aiostreams');
+      expect(getProvider(openlistId)).toBe('openlist');
+      expect(getProvider(directId)).toBe('direct_url');
+      expect(getProvider(customId)).toBe('webdav');
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe('Secret redaction and host masking', () => {

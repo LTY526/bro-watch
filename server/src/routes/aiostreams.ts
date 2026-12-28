@@ -10,12 +10,14 @@ import {
   MOVIE_STREMIO_ID_PATTERN,
   validateStreamRequest,
 } from '../services/aiostreams';
+import type { FulfillmentProviderRegistry } from '../services/providers/registry';
 import { getKnownSecrets, getRawSettings } from './settings';
 
 export interface AioStreamsRouterDeps {
   db: Database;
   config?: AppConfig;
   aiostreamsService?: AioStreamsService;
+  providerRegistry?: FulfillmentProviderRegistry;
 }
 
 const testAioStreamsSchema = z
@@ -51,7 +53,7 @@ const batchMatchSchema = z
 export function createAioStreamsRouter(
   deps: AioStreamsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, config } = deps;
+  const { db, config, providerRegistry } = deps;
   const service = deps.aiostreamsService ?? new AioStreamsService();
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
@@ -126,6 +128,13 @@ export function createAioStreamsRouter(
       return c.json({ error: 'Invalid stream request' }, 400);
     }
 
+    if (providerRegistry && !providerRegistry.isEnabled(db, 'aiostreams')) {
+      return c.json(
+        { error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' },
+        400,
+      );
+    }
+
     const manifestUrl = getRawSettings(db).aiostreamsManifestUrl;
     if (!manifestUrl) {
       return c.json(
@@ -165,6 +174,13 @@ export function createAioStreamsRouter(
     if (!parsed.success) {
       return c.json(
         { error: parsed.error.issues[0]?.message ?? 'Invalid batch match payload' },
+        400,
+      );
+    }
+
+    if (providerRegistry && !providerRegistry.isEnabled(db, 'aiostreams')) {
+      return c.json(
+        { error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' },
         400,
       );
     }

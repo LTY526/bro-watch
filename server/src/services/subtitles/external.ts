@@ -21,7 +21,10 @@ import {
 import { getKnownSecrets, getRawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
 import { validateProxyHeaders } from '../aria2';
-import type { ExternalSubtitleInput } from '../download-provenance';
+import type {
+  DownloadSourceRef,
+  ExternalSubtitleInput,
+} from '../download-provenance';
 import { parseEpisodeFromFilename } from '../episode-mapper';
 import {
   FilesystemError,
@@ -38,6 +41,8 @@ import {
   normalizeOpenListPath,
   type OpenListService,
 } from '../openlist';
+import type { FulfillmentProviderRegistry } from '../providers/registry';
+import { ProviderError } from '../providers/types';
 import {
   buildSubtitleFilename,
   extractSubtitleExtensionFromFilename,
@@ -91,6 +96,7 @@ export interface ExternalSubtitlesDeps {
   db: Database;
   config: AppConfig;
   openlistService?: OpenListService;
+  providerRegistry?: FulfillmentProviderRegistry;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   jellyfinDebounceMs?: number;
@@ -142,15 +148,16 @@ function isWithinRoot(targetPath: string, rootPath: string): boolean {
  * Avoids ASCII stripping collisions on CJK filenames and never leaks raw URLs in `StagedSubtitleDTO`.
  */
 export function deriveExternalSubtitleProviderFileId(input: {
-  sourceRef?: { kind: 'openlist'; path: string } | null;
+  sourceRef?: DownloadSourceRef | null;
   sourceUrl?: string | null;
   language: string;
   extension: string;
 }): string {
-  const canonicalSource =
-    input.sourceRef?.kind === 'openlist'
+  const canonicalSource = input.sourceRef
+    ? input.sourceRef.kind === 'openlist'
       ? `openlist:${normalizeOpenListPath(input.sourceRef.path)}`
-      : `url:${(input.sourceUrl ?? '').trim()}`;
+      : `${input.sourceRef.kind}:${input.sourceRef.path.trim()}`
+    : `url:${(input.sourceUrl ?? '').trim()}`;
   return crypto
     .createHash('sha256')
     .update(`${canonicalSource}\0${input.language}\0${input.extension}`)
@@ -297,7 +304,7 @@ async function fetchExternalSubtitleBytes(
   deps: ExternalSubtitlesDeps,
 ): Promise<{
   bytes: Buffer;
-  provider: 'openlist' | 'direct_url';
+  provider: string;
   providerFileId: string;
   language: string;
   extension: string;
@@ -308,31 +315,80 @@ async function fetchExternalSubtitleBytes(
     throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${item.language}"`, 400);
   }
 
-  let provider: 'openlist' | 'direct_url';
+  let provider: string;
   let resolvedUrl: string;
   let headers: Record<string, string>;
   let resolvedFilename: string | null = item.originalFilename?.trim() || null;
 
-  if (item.sourceRef?.kind === 'openlist') {
-    if (!deps.openlistService) {
-      throw new SubtitleError('OPENLIST_NOT_CONFIGURED', 'OpenList service is not available', 400);
-    }
-    provider = 'openlist';
-    try {
-      const target = await deps.openlistService.resolveDownloadTarget(item.sourceRef.path);
-      resolvedUrl = target.url;
-      headers = target.headers;
-      if (!resolvedFilename) {
-        resolvedFilename = target.filename;
+  if (item.sourceRef) {
+    provider = item.sourceRef.kind;
+    if (deps.providerRegistry) {
+      const def = deps.providerRegistry.get(provider);
+      if (!def) {
+        throw new SubtitleError('UNKNOWN_PROVIDER', `Unknown provider "${provider}"`, 400);
       }
-    } catch (err) {
-      if (err instanceof OpenListError) {
-        throw new SubtitleError(err.code, err.message, err.statusCode);
+      if (!deps.providerRegistry.isEnabled(deps.db, def.id)) {
+        throw new SubtitleError(
+          'PROVIDER_DISABLED',
+          `Provider "${def.displayName}" is disabled`,
+          400,
+        );
       }
-      throw err;
+      if (!def.resolveRef) {
+        throw new SubtitleError(
+          'SOURCE_RESOLVER_UNAVAILABLE',
+          `Provider "${def.displayName}" cannot resolve external subtitle references`,
+          400,
+        );
+      }
+      try {
+        const normalizedRef = def.normalizeSourceRef
+          ? def.normalizeSourceRef(item.sourceRef).sourceRef
+          : item.sourceRef;
+        const target = await def.resolveRef(normalizedRef);
+        resolvedUrl = target.url;
+        headers = validateProxyHeaders(target.headers);
+        if (!resolvedFilename && target.filename) {
+          resolvedFilename = target.filename;
+        }
+      } catch (err) {
+        if (err instanceof ProviderError) {
+          throw new SubtitleError(err.code, err.message, err.statusCode);
+        }
+        if (err instanceof OpenListError) {
+          throw new SubtitleError(err.code, err.message, err.statusCode);
+        }
+        throw err;
+      }
+    } else if (item.sourceRef.kind === 'openlist') {
+      if (!deps.openlistService) {
+        throw new SubtitleError('OPENLIST_NOT_CONFIGURED', 'OpenList service is not available', 400);
+      }
+      try {
+        const target = await deps.openlistService.resolveDownloadTarget(item.sourceRef.path);
+        resolvedUrl = target.url;
+        headers = target.headers;
+        if (!resolvedFilename) {
+          resolvedFilename = target.filename;
+        }
+      } catch (err) {
+        if (err instanceof OpenListError) {
+          throw new SubtitleError(err.code, err.message, err.statusCode);
+        }
+        throw err;
+      }
+    } else {
+      throw new SubtitleError(
+        'SOURCE_RESOLVER_UNAVAILABLE',
+        `No resolver configured for provider "${provider}"`,
+        400,
+      );
     }
   } else if (typeof item.sourceUrl === 'string' && item.sourceUrl.trim().length > 0) {
     provider = 'direct_url';
+    if (deps.providerRegistry && !deps.providerRegistry.isEnabled(deps.db, 'direct_url')) {
+      throw new SubtitleError('PROVIDER_DISABLED', 'Direct URLs provider is disabled', 400);
+    }
     const trimmed = item.sourceUrl.trim();
     let parsed: URL;
     try {
@@ -725,7 +781,7 @@ export async function attachExternalSubtitlesToDownload(
   const nowFn = deps.now ?? (() => Date.now());
 
   for (const sub of externalSubtitles) {
-    const providerHint = sub.sourceRef?.kind === 'openlist' ? 'openlist' : 'direct_url';
+    const providerHint = sub.sourceRef ? sub.sourceRef.kind : 'direct_url';
     const rawLang = (sub.language ?? '').trim().toLowerCase();
     const extraSecrets = [
       ...(sub.sourceUrl ? [sub.sourceUrl] : []),
@@ -878,8 +934,8 @@ export async function attachExternalSubtitlesToDownload(
       const safeFileId = crypto
         .createHash('sha256')
         .update(
-          sub.sourceRef?.kind === 'openlist'
-            ? `openlist:${sub.sourceRef.path}`
+          sub.sourceRef
+            ? `${sub.sourceRef.kind}:${sub.sourceRef.path}`
             : `url:${sub.sourceUrl ?? ''}`,
         )
         .digest('hex');
@@ -915,7 +971,7 @@ export async function installStandaloneExternalSubtitles(
   const warnings: SubtitleWarningDTO[] = [];
 
   for (const item of input.items) {
-    const providerHint = item.sourceRef?.kind === 'openlist' ? 'openlist' : 'direct_url';
+    const providerHint = item.sourceRef ? item.sourceRef.kind : 'direct_url';
     const rawLang = (item.language ?? '').trim().toLowerCase();
     const season = input.mediaType === 'series' ? (item.season ?? 1) : null;
     const episode = input.mediaType === 'series' ? (item.episode ?? 1) : null;
@@ -1001,8 +1057,8 @@ export async function installStandaloneExternalSubtitles(
       const safeFileId = crypto
         .createHash('sha256')
         .update(
-          item.sourceRef?.kind === 'openlist'
-            ? `openlist:${item.sourceRef.path}`
+          item.sourceRef
+            ? `${item.sourceRef.kind}:${item.sourceRef.path}`
             : `url:${item.sourceUrl ?? ''}`,
         )
         .digest('hex');

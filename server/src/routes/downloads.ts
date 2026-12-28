@@ -14,6 +14,10 @@ import {
   type DownloadManager,
 } from '../services/downloader';
 import type { OpenListService } from '../services/openlist';
+import {
+  PROVIDER_ID_PATTERN,
+  type FulfillmentProviderRegistry,
+} from '../services/providers/registry';
 import type { RequestDTO, RequestsService } from '../services/requests';
 import { attachExternalSubtitlesToDownload } from '../services/subtitles/external';
 import type {
@@ -35,6 +39,7 @@ export interface DownloadsRouterDeps {
   subtitlesService?: SubtitlesService;
   requestsService?: RequestsService;
   openlistService?: OpenListService;
+  providerRegistry?: FulfillmentProviderRegistry;
   externalSubtitleFetch?: typeof fetch;
   jellyfinDebounceMs?: number;
   denylistedSystemRoots?: readonly string[];
@@ -82,7 +87,13 @@ const enqueueItemSchema = z
     episodeTitle: z.string().max(512).nullable().optional(),
     sourceUrl: z.string().trim().min(1).max(4096).nullable().optional(),
     sourceRef: downloadSourceRefSchema.nullable().optional(),
-    sourceProvider: z.enum(['aiostreams', 'openlist', 'direct_url']).optional(),
+    sourceProvider: z
+      .string()
+      .trim()
+      .min(1, 'sourceProvider cannot be empty')
+      .max(64, 'sourceProvider is too long')
+      .regex(PROVIDER_ID_PATTERN, 'Invalid sourceProvider')
+      .optional(),
     fileRole: z.enum(['video', 'uncategorized']).optional(),
     skipRedirectResolve: z.boolean().optional(),
     splitOverride: z.number().int().min(1).max(16).nullable().optional(),
@@ -168,6 +179,7 @@ export function createDownloadsRouter(
     subtitlesService,
     requestsService,
     openlistService,
+    providerRegistry,
     externalSubtitleFetch,
     jellyfinDebounceMs,
     denylistedSystemRoots,
@@ -212,6 +224,24 @@ export function createDownloadsRouter(
       statuses = requested as DownloadStatus[];
     }
 
+    const rawSourceProvider = c.req.query('sourceProvider');
+    let sourceProviders: string[] | undefined;
+
+    if (rawSourceProvider && rawSourceProvider.trim().length > 0) {
+      const requested = rawSourceProvider
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      for (const p of requested) {
+        if (!PROVIDER_ID_PATTERN.test(p)) {
+          return c.json({ error: `Invalid sourceProvider "${p}"` }, 400);
+        }
+      }
+      if (requested.length > 0) {
+        sourceProviders = Array.from(new Set(requested));
+      }
+    }
+
     const parsedPagination = parsePaginationQuery((name) => c.req.query(name));
     if (!parsedPagination.ok) {
       return c.json({ error: parsedPagination.error }, 400);
@@ -219,6 +249,7 @@ export function createDownloadsRouter(
 
     const result = downloadManager.listDownloadsPaginated({
       status: statuses,
+      sourceProviders,
       page: parsedPagination.value.page,
       pageSize: parsedPagination.value.pageSize,
       offset: parsedPagination.value.offset,
@@ -276,6 +307,7 @@ export function createDownloadsRouter(
                 db,
                 config,
                 openlistService,
+                providerRegistry,
                 fetchFn: externalSubtitleFetch,
                 jellyfinDebounceMs,
                 denylistedSystemRoots,
@@ -334,6 +366,7 @@ export function createDownloadsRouter(
             db,
             config,
             openlistService,
+            providerRegistry,
             fetchFn: externalSubtitleFetch,
             jellyfinDebounceMs,
             denylistedSystemRoots,
