@@ -13,22 +13,26 @@ import {
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildNotificationsSettingsUpdatePayload,
+  buildOpenListUpdatePayload,
   buildOpenSubtitlesUpdatePayload,
   buildStorageUpdatePayload,
   buildStreamAddonUpdatePayload,
   buildTestEmailPayload,
   buildTestJellyfinPayload,
   buildTestManifestPayload,
+  buildTestOpenListPayload,
   buildTestOpenSubtitlesPayload,
   clampDownloaderConcurrency,
   deriveLibraryRootLabelFromPath,
   formatSpeedLimitSetting,
   isValidDailyTime,
   isValidEmailAddress,
+  isValidHttpUrl,
   isValidSubtitleLanguageCode,
   normalizeAdminEmailRecipients,
   normalizeExcludedLibraryIds,
   normalizeExcludedTags,
+  normalizeOpenListBaseUrl,
   normalizeSubtitlePreferredLanguages,
   parseAdminEmailRecipientsInput,
   parseExcludedTagInput,
@@ -38,8 +42,10 @@ import {
   speedLimitToKbps,
   validateDigestSchedule,
   validateNotificationsSettingsDraft,
+  validateOpenListDraft,
   validateOpenSubtitlesDraft,
   validateTestEmailDraft,
+  validateTestOpenListDraft,
 } from './settings-payload';
 
 describe('Write-Only Settings Payload Builders', () => {
@@ -815,5 +821,203 @@ describe('OpenSubtitles Settings Validation and Payloads', () => {
     });
     expect('opensubtitlesApiKey' in withClears).toBe(false);
     expect('opensubtitlesPassword' in withClears).toBe(false);
+  });
+});
+
+describe('OpenList Settings Validation and Payloads', () => {
+  it('validates and normalizes HTTP(S) OpenList base URLs strictly', () => {
+    expect(isValidHttpUrl('http://192.168.1.50:5244')).toBe(true);
+    expect(isValidHttpUrl('https://openlist.example.com/sub/')).toBe(true);
+    expect(isValidHttpUrl('  http://localhost:5244  ')).toBe(true);
+    expect(isValidHttpUrl('')).toBe(false);
+    expect(isValidHttpUrl('   ')).toBe(false);
+    expect(isValidHttpUrl('ftp://192.168.1.50:5244')).toBe(false);
+    expect(isValidHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isValidHttpUrl('192.168.1.50:5244')).toBe(false);
+    expect(isValidHttpUrl('http://')).toBe(false);
+    expect(isValidHttpUrl('http://openlist.local\n/evil')).toBe(false);
+
+    expect(normalizeOpenListBaseUrl('  http://192.168.1.50:5244///  ')).toBe(
+      'http://192.168.1.50:5244',
+    );
+    expect(normalizeOpenListBaseUrl('   ')).toBeNull();
+  });
+
+  it('validates OpenList save drafts and test drafts before network requests', () => {
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: true,
+        openlistUrl: '   ',
+        tokenInput: '',
+        clearToken: false,
+        openlistDownloadMode: 'proxy',
+      }),
+    ).toContain('OpenList Base URL is required');
+
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: false,
+        openlistUrl: '   ',
+        tokenInput: '',
+        clearToken: false,
+        openlistDownloadMode: 'proxy',
+      }),
+    ).toBeNull();
+
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: false,
+        openlistUrl: 'ftp://nas.local:5244',
+        tokenInput: '',
+        clearToken: false,
+        openlistDownloadMode: 'proxy',
+      }),
+    ).toContain('http:// or https://');
+
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: true,
+        openlistUrl: 'http://192.168.1.50:5244',
+        tokenInput: 't'.repeat(513),
+        clearToken: false,
+        openlistDownloadMode: 'proxy',
+      }),
+    ).toContain('512 characters');
+
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: true,
+        openlistUrl: 'http://192.168.1.50:5244',
+        tokenInput: 't'.repeat(513),
+        clearToken: true,
+        openlistDownloadMode: 'direct',
+      }),
+    ).toBeNull();
+
+    expect(
+      validateOpenListDraft({
+        openlistEnabled: true,
+        openlistUrl: 'https://openlist.example.com',
+        tokenInput: 'valid-token',
+        clearToken: false,
+        openlistDownloadMode: 'invalid' as 'proxy',
+      }),
+    ).toContain('download mode');
+
+    expect(
+      validateTestOpenListDraft({
+        openlistUrl: '   ',
+        tokenInput: '',
+        clearToken: false,
+      }),
+    ).toContain('Enter an OpenList Base URL');
+
+    expect(
+      validateTestOpenListDraft({
+        openlistUrl: 'not-a-url',
+        tokenInput: '',
+        clearToken: false,
+      }),
+    ).toContain('http:// or https://');
+
+    expect(
+      validateTestOpenListDraft({
+        openlistUrl: 'http://192.168.1.50:5244',
+        tokenInput: 't'.repeat(513),
+        clearToken: false,
+      }),
+    ).toContain('512 characters');
+
+    expect(
+      validateTestOpenListDraft({
+        openlistUrl: 'http://192.168.1.50:5244',
+        tokenInput: '',
+        clearToken: false,
+      }),
+    ).toBeNull();
+  });
+
+  it('builds write-only OpenList PUT /api/settings payloads preserving blank tokens and enforcing clearOpenlistToken exclusivity', () => {
+    const unchangedToken = buildOpenListUpdatePayload({
+      openlistEnabled: true,
+      openlistUrl: '  http://192.168.1.50:5244/  ',
+      tokenInput: '   ',
+      clearToken: false,
+      openlistDownloadMode: 'proxy',
+    });
+    expect(unchangedToken).toEqual({
+      openlistEnabled: true,
+      openlistUrl: 'http://192.168.1.50:5244',
+      openlistDownloadMode: 'proxy',
+    });
+    expect('openlistToken' in unchangedToken).toBe(false);
+    expect('clearOpenlistToken' in unchangedToken).toBe(false);
+
+    const withNewToken = buildOpenListUpdatePayload({
+      openlistEnabled: true,
+      openlistUrl: 'https://openlist.example.com/',
+      tokenInput: '  alist-static-admin-token  ',
+      clearToken: false,
+      openlistDownloadMode: 'direct',
+    });
+    expect(withNewToken).toEqual({
+      openlistEnabled: true,
+      openlistUrl: 'https://openlist.example.com',
+      openlistToken: 'alist-static-admin-token',
+      openlistDownloadMode: 'direct',
+    });
+    expect('clearOpenlistToken' in withNewToken).toBe(false);
+
+    const cleared = buildOpenListUpdatePayload({
+      openlistEnabled: false,
+      openlistUrl: '   ',
+      tokenInput: 'must-not-be-sent',
+      clearToken: true,
+      openlistDownloadMode: 'proxy',
+    });
+    expect(cleared).toEqual({
+      openlistEnabled: false,
+      openlistUrl: null,
+      clearOpenlistToken: true,
+      openlistDownloadMode: 'proxy',
+    });
+    expect('openlistToken' in cleared).toBe(false);
+  });
+
+  it('builds strict POST /api/settings/test-openlist payloads with draft overrides and no extra keys', () => {
+    const withToken = buildTestOpenListPayload({
+      openlistUrl: '  http://192.168.1.50:5244/  ',
+      tokenInput: '  unsaved-token  ',
+      clearToken: false,
+    });
+    expect(withToken).toEqual({
+      openlistUrl: 'http://192.168.1.50:5244',
+      openlistToken: 'unsaved-token',
+    });
+    expect('openlistEnabled' in withToken).toBe(false);
+    expect('openlistDownloadMode' in withToken).toBe(false);
+    expect('clearOpenlistToken' in withToken).toBe(false);
+
+    const usingSavedToken = buildTestOpenListPayload({
+      openlistUrl: 'http://192.168.1.50:5244',
+      tokenInput: '   ',
+      clearToken: false,
+    });
+    expect(usingSavedToken).toEqual({
+      openlistUrl: 'http://192.168.1.50:5244',
+    });
+    expect('openlistToken' in usingSavedToken).toBe(false);
+    expect('clearOpenlistToken' in usingSavedToken).toBe(false);
+
+    const withClearToken = buildTestOpenListPayload({
+      openlistUrl: '   ',
+      tokenInput: 'ignored-when-cleared',
+      clearToken: true,
+    });
+    expect(withClearToken).toEqual({
+      openlistUrl: null,
+      clearOpenlistToken: true,
+    });
+    expect('openlistToken' in withClearToken).toBe(false);
   });
 });
