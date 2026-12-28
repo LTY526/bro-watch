@@ -424,6 +424,7 @@ export class DownloadManager {
   private polling = false;
   private drainingPending = false;
   private engineSettingsSynced = false;
+  private rebalanceChain: Promise<void> = Promise.resolve();
   private readonly finalizingIds = new Set<number>();
   private readonly dispatchingIds = new Set<number>();
   private readonly dispatchingProviders = new Map<number, string>();
@@ -610,6 +611,21 @@ export class DownloadManager {
   }
 
   async rebalanceProviderSpeedLimits(providerId?: string): Promise<void> {
+    if (typeof this.adapter.changeOption !== 'function') {
+      return;
+    }
+
+    // Serialize speed-limit rebalances so an older slow `changeOption` RPC can never
+    // complete out of order after a newer rebalance and restore a stale higher cap (R09).
+    const run = this.rebalanceChain.then(
+      () => this.executeRebalanceProviderSpeedLimits(providerId),
+      () => this.executeRebalanceProviderSpeedLimits(providerId),
+    );
+    this.rebalanceChain = run.catch(() => {});
+    await run;
+  }
+
+  private async executeRebalanceProviderSpeedLimits(providerId?: string): Promise<void> {
     if (typeof this.adapter.changeOption !== 'function') {
       return;
     }

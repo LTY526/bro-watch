@@ -793,4 +793,104 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
       expect(adapter.effectiveLimitByGid.get(res1.value.aria2Gid!)).toBe('20M');
     }
   });
+
+  test('serialized rebalanceProviderSpeedLimits prevents slow in-flight syncEngineSettings RPC from overwriting newer share (R09 Round 2 race fix)', async () => {
+    let releaseDelayedChangeOption!: () => void;
+    let delayedChangeOptionEntered!: () => void;
+    const delayedEnteredPromise = new Promise<void>((resolve) => {
+      delayedChangeOptionEntered = resolve;
+    });
+    const delayGate = new Promise<void>((resolve) => {
+      releaseDelayedChangeOption = resolve;
+    });
+    let delayNextChangeOption = false;
+
+    class ReorderTestAdapter extends TrackingAdapter {
+      public effectiveLimitByGid = new Map<string, string | undefined>();
+
+      override async addUri(input: AddDownloadTaskInput): Promise<string> {
+        const gid = await super.addUri(input);
+        this.effectiveLimitByGid.set(gid, input.maxDownloadLimit);
+        return gid;
+      }
+
+      override async changeOption(gid: string, options: DownloadTaskOptionUpdate): Promise<void> {
+        if (delayNextChangeOption) {
+          delayNextChangeOption = false;
+          delayedChangeOptionEntered();
+          await delayGate;
+        }
+        await super.changeOption(gid, options);
+        if (options.maxDownloadLimit !== undefined) {
+          this.effectiveLimitByGid.set(gid, options.maxDownloadLimit);
+        }
+      }
+    }
+
+    const adapter = new ReorderTestAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+    });
+    runtimes.push(runtime);
+    const { app, downloadManager } = runtime;
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        maxConcurrentDownloads: 4,
+        downloadSpeedLimit: '50M',
+        downloadPerFileSpeedLimit: '0',
+      }),
+    });
+    await app.request('/api/providers/aiostreams', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ downloadLimits: { maxSpeedLimit: '20M' } }),
+    });
+
+    // 1. Start Task A alone -> gets 20M
+    const a = await downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt7000001',
+      title: 'Overlap A',
+      sourceProvider: 'aiostreams',
+      sourceUrl: 'https://cdn.example/overlap-a.mkv',
+      destinationBaseDir: mediaRoot,
+    });
+    expect(adapter.effectiveLimitByGid.get(a.aria2Gid!)).toBe('20M');
+
+    // 2. Start syncEngineSettings() with its changeOption(A, '20M') stalled mid-flight
+    delayNextChangeOption = true;
+    const syncPromise = downloadManager.syncEngineSettings();
+    await delayedEnteredPromise;
+
+    // 3. Enqueue Task B while syncEngineSettings's stale 20M changeOption is in-flight
+    const enqueueBPromise = downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt7000002',
+      title: 'Overlap B',
+      sourceProvider: 'aiostreams',
+      sourceUrl: 'https://cdn.example/overlap-b.mkv',
+      destinationBaseDir: mediaRoot,
+    });
+
+    // Allow B's addUri & DB commit to complete and queue its rebalance behind syncEngineSettings
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // 4. Release the delayed stale 20M RPC and wait for both operations to settle
+    releaseDelayedChangeOption();
+    const [, b] = await Promise.all([syncPromise, enqueueBPromise]);
+
+    // Serialized rebalance guarantees final limits converge to 10M each (20M total <= 20M cap)
+    expect(adapter.effectiveLimitByGid.get(a.aria2Gid!)).toBe('10M');
+    expect(adapter.effectiveLimitByGid.get(b.aria2Gid!)).toBe('10M');
+  });
 });
