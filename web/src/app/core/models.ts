@@ -254,6 +254,119 @@ export interface OpenListTestResult {
   error?: string;
 }
 
+/* ---------- Dynamic Fulfillment Providers (server/src/routes/providers.ts) ---------- */
+
+export type ProviderUiKind = 'stream_search' | 'remote_browser' | 'url_paste';
+
+export type ProviderRetryStrategy =
+  | 'auto_refetch_stream'
+  | 'auto_resolve_ref'
+  | 'fresh_url_required';
+
+export type ProviderConfigFieldType =
+  | 'url'
+  | 'secret'
+  | 'text'
+  | 'boolean'
+  | 'select'
+  | 'number';
+
+export interface ProviderConfigFieldOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+export interface ProviderConfigFieldSchema {
+  key: string;
+  label: string;
+  type: ProviderConfigFieldType;
+  required?: boolean;
+  requiredWhenEnabled?: boolean;
+  requiredForTest?: boolean;
+  sensitive?: boolean;
+  maxLength?: number;
+  placeholder?: string;
+  helpText?: string;
+  defaultValue?: string | number | boolean | null;
+  options?: ProviderConfigFieldOption[];
+}
+
+export interface ProviderDownloadLimitsDTO {
+  maxConcurrentDownloads: number | null;
+  maxSpeedLimit: string | null;
+  perFileSpeedLimit: string | null;
+  split: number | null;
+}
+
+export interface ProviderSecretFieldState {
+  hasValue: boolean;
+  hint?: string | null;
+}
+
+export interface ProviderEndpointsDTO {
+  browse?: string | null;
+  probe?: string | null;
+  test?: string | null;
+}
+
+export interface FulfillmentProviderDTO {
+  id: string;
+  displayName: string;
+  shortLabel: string;
+  description: string;
+  icon: string;
+  accentToken: string;
+  showBadge: boolean;
+  order: number;
+  enabled: boolean;
+  configured: boolean;
+  uiKind: ProviderUiKind;
+  retryStrategy: ProviderRetryStrategy;
+  supportsTest: boolean;
+  endpoints: ProviderEndpointsDTO;
+  configSchema: ProviderConfigFieldSchema[];
+  config: Record<string, string | number | boolean | null>;
+  secretFields: Record<string, ProviderSecretFieldState>;
+  downloadLimits: ProviderDownloadLimitsDTO;
+}
+
+export interface ProviderGlobalLimitsDTO {
+  maxConcurrentDownloads: number;
+  downloadSpeedLimit: string;
+  downloadPerFileSpeedLimit: string;
+  downloadSplit: number;
+}
+
+export interface ProvidersResponse {
+  providers: FulfillmentProviderDTO[];
+  globalLimits: ProviderGlobalLimitsDTO;
+}
+
+export interface UpdateProviderPayload {
+  enabled?: boolean;
+  config?: Record<string, string | number | boolean | null>;
+  clearSecrets?: string[];
+  downloadLimits?: Partial<ProviderDownloadLimitsDTO>;
+}
+
+export interface UpdateProviderResponse {
+  provider: FulfillmentProviderDTO;
+}
+
+export interface TestProviderPayload {
+  config?: Record<string, string | number | boolean | null>;
+  clearSecrets?: string[];
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  message?: string;
+  details?: Array<{ label: string; value: string }>;
+  items?: Array<{ name: string; path: string }>;
+  error?: string;
+}
+
 export interface TestOpenSubtitlesPayload {
   opensubtitlesApiKey?: string | null;
   clearOpensubtitlesApiKey?: boolean;
@@ -686,11 +799,11 @@ export type DownloadStatus =
   | 'failed'
   | 'cancelled';
 
-export type DownloadSourceProvider = 'aiostreams' | 'openlist' | 'direct_url';
+export type DownloadSourceProvider = string;
 export type DownloadFileRole = 'video' | 'uncategorized';
 
 export interface DownloadSourceRef {
-  kind: 'openlist';
+  kind: string;
   path: string;
 }
 
