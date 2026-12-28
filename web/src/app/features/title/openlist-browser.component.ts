@@ -355,6 +355,7 @@ export class OpenListBrowserComponent {
   );
 
   private browseSeq = 0;
+  private loadMoreSeq = 0;
   private initializedForConfigured = false;
 
   protected readonly isConfigured = computed(
@@ -445,8 +446,10 @@ export class OpenListBrowserComponent {
   protected async browse(path: string, refresh: boolean): Promise<void> {
     if (!this.isConfigured()) return;
     const seq = ++this.browseSeq;
+    this.loadMoreSeq += 1;
     const targetPath = path.trim() || '/';
     this.loading.set(true);
+    this.loadingMore.set(false);
     this.errorMessage.set(null);
 
     try {
@@ -480,6 +483,7 @@ export class OpenListBrowserComponent {
       return;
     }
     const seq = this.browseSeq;
+    const moreSeq = ++this.loadMoreSeq;
     const nextPage = this.currentPage() + 1;
     this.loadingMore.set(true);
     this.errorMessage.set(null);
@@ -491,7 +495,7 @@ export class OpenListBrowserComponent {
         page: nextPage,
         perPage: 200,
       });
-      if (seq !== this.browseSeq) return;
+      if (seq !== this.browseSeq || moreSeq !== this.loadMoreSeq) return;
       this.entries.update((prev) => {
         const seen = new Set(prev.map((e) => e.path));
         const appended = res.entries.filter((e) => !seen.has(e.path));
@@ -500,12 +504,12 @@ export class OpenListBrowserComponent {
       this.totalEntries.set(res.total);
       this.currentPage.set(nextPage);
     } catch (err) {
-      if (seq !== this.browseSeq) return;
+      if (seq !== this.browseSeq || moreSeq !== this.loadMoreSeq) return;
       this.errorMessage.set(
         err instanceof ApiError ? err.message : 'Unable to load additional OpenList entries.',
       );
     } finally {
-      if (seq === this.browseSeq) {
+      if (moreSeq === this.loadMoreSeq) {
         this.loadingMore.set(false);
       }
     }
