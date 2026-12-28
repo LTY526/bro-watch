@@ -658,6 +658,7 @@ export interface PreviewPathPayload {
   useJellyfinNaming: boolean;
   smartNaming?: boolean;
   collisionPolicy?: CollisionPolicy;
+  fileRole?: DownloadFileRole;
 }
 
 export interface PreviewPathResponse {
@@ -685,6 +686,23 @@ export type DownloadStatus =
   | 'failed'
   | 'cancelled';
 
+export type DownloadSourceProvider = 'aiostreams' | 'openlist' | 'direct_url';
+export type DownloadFileRole = 'video' | 'uncategorized';
+
+export interface DownloadSourceRef {
+  kind: 'openlist';
+  path: string;
+}
+
+export interface ExternalSubtitleInput {
+  language: string;
+  extension?: string | null;
+  originalFilename?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  sourceUrl?: string | null;
+  sourceHeaders?: Record<string, string> | null;
+}
+
 export interface DownloadDTO {
   id: number;
   requestId: number | null;
@@ -698,7 +716,10 @@ export interface DownloadDTO {
   aria2Gid: string | null;
   sourceUrlRedacted: string | null;
   sourceFingerprint: Record<string, unknown> | null;
+  sourceProvider?: DownloadSourceProvider;
+  fileRole?: DownloadFileRole;
   destinationRoot: string;
+  destinationBaseDir?: string | null;
   destinationPath: string;
   stagingDir: string;
   collisionPolicy: CollisionPolicy;
@@ -770,7 +791,12 @@ export interface EnqueueDownloadPayload {
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
-  sourceUrl: string;
+  sourceUrl?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  sourceProvider?: DownloadSourceProvider;
+  fileRole?: DownloadFileRole;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
   sourceHeaders?: Record<string, string> | null;
   sourceFingerprint?: Record<string, unknown> | null;
   destinationBaseDir: string;
@@ -781,6 +807,7 @@ export interface EnqueueDownloadPayload {
   collisionPolicy?: CollisionPolicy;
   expectedBytes?: number | null;
   subtitles?: SubtitleSelectionInput[];
+  externalSubtitles?: ExternalSubtitleInput[];
 }
 
 export interface BatchEnqueueDownloadPayload {
@@ -793,6 +820,8 @@ export interface RetryDownloadPayload {
   expectedBytes?: number | null;
   collisionPolicy?: CollisionPolicy;
   sourceFingerprint?: Record<string, unknown> | null;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
 }
 
 /* ---------- Requests (server/src/routes/requests.ts) ---------- */
@@ -1037,7 +1066,11 @@ export interface CreateRequestResponse {
 export type FulfillAction = 'download' | 'external' | 'decline' | 'pending';
 
 export interface FulfillStreamPayload {
-  url: string;
+  url?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  sourceProvider?: DownloadSourceProvider;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
   headers?: Record<string, string> | null;
   sourceName?: string | null;
   expectedBytes?: number | null;
@@ -1059,6 +1092,7 @@ export interface FulfillDispositionPayload {
   stream?: FulfillStreamPayload;
   destination?: FulfillDestinationPayload;
   subtitles?: SubtitleSelectionInput[];
+  externalSubtitles?: ExternalSubtitleInput[];
   note?: string | null;
   reason?: string | null;
 }
@@ -1282,4 +1316,146 @@ export interface BatchSubtitleDownloadResponse {
   results: DownloadSubtitleItemResult[];
   warnings: SubtitleWarningDTO[];
   quota: SubtitleQuotaInfo;
+}
+
+/* ---------- External Sources: OpenList, Direct URLs & Episode Mapper ---------- */
+
+export type OpenListEntryRole = 'directory' | 'video' | 'subtitle' | 'uncategorized';
+
+export interface OpenListListRequest {
+  path?: string;
+  refresh?: boolean;
+  page?: number;
+  perPage?: number;
+}
+
+export interface OpenListEntryDTO {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  modifiedAt: string | null;
+  extension: string | null;
+  detectedRole: OpenListEntryRole;
+}
+
+export interface OpenListListResponse {
+  path: string;
+  parentPath: string | null;
+  total: number;
+  entries: OpenListEntryDTO[];
+}
+
+export type EpisodeMapperRole = 'video' | 'subtitle' | 'uncategorized';
+export type EpisodeMapperAction = 'download' | 'remove';
+export type EpisodeMapperConfidence = 'high' | 'medium' | 'low' | 'none';
+export type EpisodeMapperSkipReason = 'in_library' | 'already_downloaded' | 'uncategorized' | null;
+
+export interface EpisodeMapFileInput {
+  id: string;
+  filename: string;
+  sizeBytes?: number | null;
+  extension?: string | null;
+}
+
+export interface EpisodeMapTargetEpisode {
+  season: number;
+  episode: number;
+  title?: string | null;
+  requestItemId?: number | null;
+  inLibrary?: boolean;
+}
+
+export interface EpisodeMapRequest {
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  seasonHint?: number | null;
+  episodeOffset?: number;
+  files: EpisodeMapFileInput[];
+  targetEpisodes?: EpisodeMapTargetEpisode[];
+}
+
+export interface MappedEpisodeItem {
+  id: string;
+  filename: string;
+  sizeBytes: number | null;
+  extension: string | null;
+  role: EpisodeMapperRole;
+  season: number | null;
+  episode: number | null;
+  rawParsedEpisode: number | null;
+  subtitleLanguage: string | null;
+  requestItemId: number | null;
+  confidence: EpisodeMapperConfidence;
+  inLibrary: boolean;
+  alreadyDownloaded: boolean;
+  skipReason: EpisodeMapperSkipReason;
+  action: EpisodeMapperAction;
+}
+
+export interface EpisodeMapResponse {
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  seasonHint: number | null;
+  episodeOffset: number;
+  items: MappedEpisodeItem[];
+}
+
+export interface UrlProbeItemInput {
+  id: string;
+  url: string;
+  headers?: Record<string, string> | null;
+}
+
+export interface UrlProbeRequest {
+  items: UrlProbeItemInput[];
+}
+
+export interface UrlProbeItemResult {
+  id: string;
+  ok: boolean;
+  filename: string | null;
+  extension: string | null;
+  sizeBytes: number | null;
+  contentType: string | null;
+  error?: string;
+}
+
+export interface UrlProbeResponse {
+  results: UrlProbeItemResult[];
+}
+
+export interface StandaloneExternalSubtitleItemInput extends ExternalSubtitleInput {
+  season?: number | null;
+  episode?: number | null;
+  episodeTitle?: string | null;
+}
+
+export interface StandaloneExternalSubtitlesRequest {
+  mediaType: CatalogMediaType;
+  imdbId: string;
+  title: string;
+  year?: string | number | null;
+  destinationBaseDir: string;
+  useJellyfinNaming?: boolean;
+  smartNaming?: boolean;
+  items: StandaloneExternalSubtitleItemInput[];
+}
+
+export interface StandaloneExternalSubtitleItemResult {
+  status: 'saved' | 'failed';
+  season: number | null;
+  episode: number | null;
+  language: string;
+  extension?: string;
+  matchedExistingVideo?: boolean;
+  finalPath?: string;
+  filename?: string;
+  code?: string;
+  error?: string;
+}
+
+export interface StandaloneExternalSubtitlesResponse {
+  results: StandaloneExternalSubtitleItemResult[];
+  warnings: SubtitleWarningDTO[];
 }

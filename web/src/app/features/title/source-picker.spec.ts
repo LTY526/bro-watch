@@ -606,6 +606,8 @@ describe('source-picker.utils', () => {
       aria2Gid: null,
       sourceUrlRedacted: null,
       sourceFingerprint: null,
+      sourceProvider: 'aiostreams' as const,
+      fileRole: 'video' as const,
       destinationRoot: '/media/movies',
       destinationPath: '/media/movies/Inception (2010)/Inception (2010).mkv',
       stagingDir: '/media/movies/.incomplete/1',

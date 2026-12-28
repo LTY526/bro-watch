@@ -78,6 +78,8 @@ function makeDownload(overrides: Partial<DownloadDTO> = {}): DownloadDTO {
     aria2Gid: 'gid-1',
     sourceUrlRedacted: 'https://cdn.example/[REDACTED]',
     sourceFingerprint: null,
+    sourceProvider: 'aiostreams',
+    fileRole: 'video',
     destinationRoot: '/media/tv',
     destinationPath: '/media/tv/Severance (2022)/Season 01/Severance - S01E01.mkv',
     stagingDir: '/media/tv/.incomplete/1',

@@ -61,6 +61,13 @@ Normal users never receive stream manifest URLs, direct source URLs, host filesy
 
 Admins can initiate transfers directly from a title page (**Download**) or from **Requests → Fulfill**.
 
+### Multi-Source Fulfillment (AIOStreams, OpenList & Direct URLs)
+The Admin Source Picker supports three source tabs for both direct downloads from Title pages and Request fulfillment:
+- **AIOStreams:** Query configured stream manifests, filter by resolution/cache status, and run per-season auto-matching.
+- **OpenList:** Browse configured OpenList cloud drives (configured under **Settings → OpenList**) with breadcrumbs, refresh, role badges (`Video`, `Subtitle`, `Extra`), and multi-folder selection. OpenList access is strictly read-only.
+- **Direct URLs:** Paste one or more HTTP(S) links (`url` or `filename | url`) with optional shared headers (`User-Agent`, `Cookie`, `Referer`, or custom lines), toggle redirect pre-probing off for single-use/signed links, click **Probe URLs** on demand to inspect remote filenames/sizes, or select a container extension (`.mp4` / `.mkv`) for extensionless links.
+- **Shared Episode Mapper:** Selected OpenList or Direct URL files enter the Episode Mapper, where you can adjust `Season` and `Episode Offset`, switch any file between **Video**, **Subtitle** (with language tag; paired subtitles stage with their video, standalone subtitles install directly next to existing library videos), and **Uncategorized** (**Download to directory** with unrestricted file types or **Remove** from batch).
+
 ### Single Title or Episode Source Picker
 - Filter available HTTP streams by resolution, **Cached only** (enabled by default in Settings), or text search, and sort by addon order or file size.
 - Non-HTTP or informational entries are displayed clearly as **Unsupported / Info** without breaking the list.
@@ -85,7 +92,7 @@ Admins monitor transfers in **Downloads (`/downloads`)** or from the topbar **Qu
 
 - **Active Queue:** Live SSE progress bars, transfer speed, ETA, and destination path, with **Pause**, **Resume**, and **Cancel** controls. Cancelling an active transfer stops `aria2c`, deletes its `.incomplete/<id>/` staging directory, and reverts any linked request item back to `pending`.
 - **Pre-move validation:** Before moving a finished file into a media library, `bro-watch` verifies there is no remaining `.aria2` control file, checks container magic bytes (rejecting HTML/JSON/XML/text error pages), and validates file size. Failed validations stay quarantined and never enter your Jellyfin directories.
-- **History:** Displays completed, failed, and cancelled items. Use **Retry (Re-fetch URL)** on failed/cancelled transfers to fetch a fresh matching stream URL automatically. **Remove from History** deletes only the database history entry and never touches media files on disk.
+- **History:** Displays completed, failed, and cancelled items along with **OpenList**, **Direct URL**, and **Extra** badges when applicable. Use **Retry (Re-fetch URL)** for AIOStreams or **Retry (Re-resolve)** for OpenList one-click retries; failed/cancelled **Direct URL** downloads open **Retry with Fresh URL** so you can paste a replacement link and optional headers. **Remove from History** deletes only the database history entry and never touches media files on disk.
 
 ## Managing Users & Settings
 
