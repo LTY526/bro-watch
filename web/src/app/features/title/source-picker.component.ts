@@ -73,6 +73,9 @@ import { ExternalEpisodeMapperComponent } from './external-episode-mapper.compon
 import {
   type ExternalMapperSubmissionPlan,
   type ExternalSourceCandidate,
+  MAX_DIRECT_DOWNLOAD_BATCH,
+  MAX_STANDALONE_SUBTITLE_BATCH,
+  chunkArray,
 } from './external-fulfillment.utils';
 import { FolderBrowserComponent } from './folder-browser.component';
 import { OpenListBrowserComponent } from './openlist-browser.component';
@@ -2144,57 +2147,68 @@ export class SourcePickerComponent {
       }
 
       if (workingPlan.directDownloads.length > 0) {
-        if (workingPlan.directDownloads.length === 1) {
-          const singleRes = await this.api.post<DownloadResponse>(
-            '/api/downloads',
-            workingPlan.directDownloads[0],
-          );
-          workingPlan.directDownloads = [];
-          this.store.upsertDownload(singleRes.download);
-          queuedDownloadsCount += 1;
-          if (singleRes.request) {
-            this.store.upsertRequest(singleRes.request);
-            touchedRequests = true;
-          } else if (singleRes.download.requestId != null) {
-            touchedRequests = true;
-          }
-          if (singleRes.subtitleWarnings?.length) {
-            allWarnings.push(...singleRes.subtitleWarnings);
-          }
-        } else {
-          const batchRes = await this.api.post<BatchDownloadResponse>('/api/downloads', {
-            items: workingPlan.directDownloads,
-          });
-          workingPlan.directDownloads = [];
-          for (const dl of batchRes.downloads) {
-            this.store.upsertDownload(dl);
-          }
-          queuedDownloadsCount += batchRes.downloads.length;
-          for (const req of batchRes.requests ?? []) {
-            this.store.upsertRequest(req);
-            touchedRequests = true;
-          }
-          if (batchRes.downloads.some((d) => d.requestId != null)) {
-            touchedRequests = true;
-          }
-          if (batchRes.subtitleWarnings?.length) {
-            allWarnings.push(...batchRes.subtitleWarnings);
+        const chunks = chunkArray(workingPlan.directDownloads, MAX_DIRECT_DOWNLOAD_BATCH);
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i]!;
+          if (chunk.length === 1 && chunks.length === 1) {
+            const singleRes = await this.api.post<DownloadResponse>('/api/downloads', chunk[0]);
+            workingPlan.directDownloads = workingPlan.directDownloads.slice(chunk.length);
+            this.store.upsertDownload(singleRes.download);
+            queuedDownloadsCount += 1;
+            if (singleRes.request) {
+              this.store.upsertRequest(singleRes.request);
+              touchedRequests = true;
+            } else if (singleRes.download.requestId != null) {
+              touchedRequests = true;
+            }
+            if (singleRes.subtitleWarnings?.length) {
+              allWarnings.push(...singleRes.subtitleWarnings);
+            }
+          } else {
+            const batchRes = await this.api.post<BatchDownloadResponse>('/api/downloads', {
+              items: chunk,
+            });
+            workingPlan.directDownloads = workingPlan.directDownloads.slice(chunk.length);
+            for (const dl of batchRes.downloads) {
+              this.store.upsertDownload(dl);
+            }
+            queuedDownloadsCount += batchRes.downloads.length;
+            for (const req of batchRes.requests ?? []) {
+              this.store.upsertRequest(req);
+              touchedRequests = true;
+            }
+            if (batchRes.downloads.some((d) => d.requestId != null)) {
+              touchedRequests = true;
+            }
+            if (batchRes.subtitleWarnings?.length) {
+              allWarnings.push(...batchRes.subtitleWarnings);
+            }
           }
         }
       }
 
       if (workingPlan.standaloneSubtitlesRequest) {
-        const subRes = await this.api.post<StandaloneExternalSubtitlesResponse>(
-          '/api/external/subtitles',
-          workingPlan.standaloneSubtitlesRequest,
-        );
-        workingPlan.standaloneSubtitlesRequest = null;
-        for (const item of subRes.results) {
-          if (item.status === 'saved') savedStandaloneSubsCount += 1;
-          else failedStandaloneSubsCount += 1;
-        }
-        if (subRes.warnings?.length) {
-          allWarnings.push(...subRes.warnings);
+        const subReqBase = workingPlan.standaloneSubtitlesRequest;
+        const subChunks = chunkArray(subReqBase.items, MAX_STANDALONE_SUBTITLE_BATCH);
+        let remainingItems = [...subReqBase.items];
+        for (const subChunk of subChunks) {
+          const subRes = await this.api.post<StandaloneExternalSubtitlesResponse>(
+            '/api/external/subtitles',
+            {
+              ...subReqBase,
+              items: subChunk,
+            },
+          );
+          remainingItems = remainingItems.slice(subChunk.length);
+          workingPlan.standaloneSubtitlesRequest =
+            remainingItems.length > 0 ? { ...subReqBase, items: remainingItems } : null;
+          for (const item of subRes.results) {
+            if (item.status === 'saved') savedStandaloneSubsCount += 1;
+            else failedStandaloneSubsCount += 1;
+          }
+          if (subRes.warnings?.length) {
+            allWarnings.push(...subRes.warnings);
+          }
         }
       }
 

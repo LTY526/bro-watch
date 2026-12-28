@@ -60,6 +60,9 @@ export const DIRECT_URL_VIDEO_EXTENSION_CHOICES: readonly string[] = [
 ] as const;
 
 export const MAX_PROBE_URL_BATCH = 50;
+export const MAX_DIRECT_DOWNLOAD_BATCH = 100;
+export const MAX_STANDALONE_SUBTITLE_BATCH = 100;
+export const MAX_MAP_EPISODES_FILES = 500;
 export const MAX_EXTERNAL_SUBTITLES_PER_VIDEO = 20;
 
 export const EXTERNAL_SUBTITLE_LANGUAGE_CHOICES: readonly string[] = [
@@ -253,13 +256,24 @@ export function getEffectiveDirectUrlExtension(entry: Pick<DirectUrlDraftEntry, 
   );
 }
 
+export function chunkArray<T>(items: readonly T[], maxChunkSize: number): T[][] {
+  const size = Math.max(1, Math.floor(maxChunkSize));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+export function toPositiveExpectedBytes(sizeBytes: number | null | undefined): number | null {
+  if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes)) return null;
+  const floored = Math.floor(sizeBytes);
+  return floored > 0 ? floored : null;
+}
+
 export function directUrlNeedsVideoExtensionWarning(entry: Pick<DirectUrlDraftEntry, 'extension' | 'extensionOverride' | 'filename'>): boolean {
   const effectiveExt = getEffectiveDirectUrlExtension(entry);
-  if (!effectiveExt) return true;
-  if (isAllowedVideoExtension(effectiveExt) || isAllowedSubtitleExtension(effectiveExt)) {
-    return false;
-  }
-  return true;
+  return effectiveExt === null;
 }
 
 export function parseDirectUrlLines(rawText: string): DirectUrlParseResult {
@@ -420,7 +434,7 @@ export function applyProbeResultsToDirectEntries(
       ...entry,
       filename: nextFilename,
       extension: probedExt,
-      sizeBytes: typeof res.sizeBytes === 'number' && res.sizeBytes >= 0 ? res.sizeBytes : entry.sizeBytes,
+      sizeBytes: toPositiveExpectedBytes(res.sizeBytes) ?? entry.sizeBytes,
       contentType: res.contentType ?? entry.contentType,
       probeStatus: 'ok',
       probeError: null,
@@ -455,16 +469,22 @@ export function buildOpenListCandidates(
 ): ExternalSourceCandidate[] {
   return entries
     .filter((entry) => !entry.isDir)
-    .map((entry) => ({
-      id: `ol:${entry.path}`,
-      sourceProvider: 'openlist',
-      filename: entry.name,
-      sizeBytes: Number.isFinite(entry.sizeBytes) && entry.sizeBytes >= 0 ? entry.sizeBytes : null,
-      extension: normalizeExtensionWithDot(entry.extension) ?? extractDotExtension(entry.name),
-      sourceRef: { kind: 'openlist', path: entry.path },
-      skipRedirectResolve: true,
-      detectedRole: entry.detectedRole === 'directory' ? 'uncategorized' : entry.detectedRole,
-    }));
+    .map((entry, idx) => {
+      const compactLeaf = entry.name
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .slice(0, 64);
+      const id = `ol-${idx + 1}-${compactLeaf || 'file'}`;
+      return {
+        id,
+        sourceProvider: 'openlist' as const,
+        filename: entry.name,
+        sizeBytes: toPositiveExpectedBytes(entry.sizeBytes),
+        extension: normalizeExtensionWithDot(entry.extension) ?? extractDotExtension(entry.name),
+        sourceRef: { kind: 'openlist' as const, path: entry.path },
+        skipRedirectResolve: true,
+        detectedRole: entry.detectedRole === 'directory' ? 'uncategorized' : entry.detectedRole,
+      };
+    });
 }
 
 export function buildOpenListBreadcrumbs(currentPath: string): OpenListBreadcrumb[] {
@@ -889,7 +909,7 @@ export function partitionExternalMapperSubmission(
             ? { headers: row.sourceHeaders }
             : {}),
           sourceName: row.filename,
-          expectedBytes: row.sizeBytes ?? null,
+          expectedBytes: toPositiveExpectedBytes(row.sizeBytes),
           originalFilename: row.filename,
           extension: ext,
         },
@@ -932,7 +952,7 @@ export function partitionExternalMapperSubmission(
           ? { smartNaming: options.smartNaming }
           : {}),
         collisionPolicy: options.collisionPolicy,
-        expectedBytes: row.sizeBytes ?? null,
+        expectedBytes: toPositiveExpectedBytes(row.sizeBytes),
         ...(pairedSubs.length > 0 ? { externalSubtitles: pairedSubs } : {}),
       });
     }
@@ -969,7 +989,7 @@ export function partitionExternalMapperSubmission(
         ? { smartNaming: options.smartNaming }
         : {}),
       collisionPolicy: options.collisionPolicy,
-      expectedBytes: row.sizeBytes ?? null,
+      expectedBytes: toPositiveExpectedBytes(row.sizeBytes),
     });
   }
 

@@ -284,6 +284,23 @@ import {
                   No files or folders match in this directory.
                 </div>
               }
+
+              @if (hasMoreEntries()) {
+                <div class="flex items-center justify-center px-3.5 py-2.5">
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    class="h-7 text-xs"
+                    [disabled]="loadingMore()"
+                    (click)="loadMore()"
+                  >
+                    <ng-icon name="lucideRefreshCw" size="12" [class.animate-spin]="loadingMore()" />
+                    {{ loadingMore() ? 'Loading...' : 'Load More (' + entries().length + ' / ' + totalEntries() + ')' }}
+                  </button>
+                </div>
+              }
             </div>
           }
         </div>
@@ -325,10 +342,17 @@ export class OpenListBrowserComponent {
   protected readonly currentPath = signal<string>('/');
   protected readonly parentPath = signal<string | null>(null);
   protected readonly entries = signal<OpenListEntryDTO[]>([]);
+  protected readonly totalEntries = signal<number>(0);
+  protected readonly currentPage = signal<number>(1);
   protected readonly loading = signal<boolean>(false);
+  protected readonly loadingMore = signal<boolean>(false);
   protected readonly errorMessage = signal<string | null>(null);
   protected readonly filterQuery = signal<string>('');
   protected readonly selectedByPath = signal<Map<string, OpenListEntryDTO>>(new Map());
+
+  protected readonly hasMoreEntries = computed(
+    () => this.totalEntries() > this.entries().length && this.entries().length > 0,
+  );
 
   private browseSeq = 0;
   private initializedForConfigured = false;
@@ -436,6 +460,8 @@ export class OpenListBrowserComponent {
       this.currentPath.set(res.path);
       this.parentPath.set(res.parentPath);
       this.entries.set(res.entries);
+      this.totalEntries.set(res.total);
+      this.currentPage.set(1);
       this.filterQuery.set('');
     } catch (err) {
       if (seq !== this.browseSeq) return;
@@ -445,6 +471,42 @@ export class OpenListBrowserComponent {
     } finally {
       if (seq === this.browseSeq) {
         this.loading.set(false);
+      }
+    }
+  }
+
+  protected async loadMore(): Promise<void> {
+    if (!this.isConfigured() || this.loading() || this.loadingMore() || !this.hasMoreEntries()) {
+      return;
+    }
+    const seq = this.browseSeq;
+    const nextPage = this.currentPage() + 1;
+    this.loadingMore.set(true);
+    this.errorMessage.set(null);
+
+    try {
+      const res = await this.api.post<OpenListListResponse>('/api/openlist/list', {
+        path: this.currentPath(),
+        refresh: false,
+        page: nextPage,
+        perPage: 200,
+      });
+      if (seq !== this.browseSeq) return;
+      this.entries.update((prev) => {
+        const seen = new Set(prev.map((e) => e.path));
+        const appended = res.entries.filter((e) => !seen.has(e.path));
+        return [...prev, ...appended];
+      });
+      this.totalEntries.set(res.total);
+      this.currentPage.set(nextPage);
+    } catch (err) {
+      if (seq !== this.browseSeq) return;
+      this.errorMessage.set(
+        err instanceof ApiError ? err.message : 'Unable to load additional OpenList entries.',
+      );
+    } finally {
+      if (seq === this.browseSeq) {
+        this.loadingMore.set(false);
       }
     }
   }

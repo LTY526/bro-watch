@@ -640,4 +640,96 @@ describe('SourcePickerComponent external multi-source fulfillment (T03)', () => 
     expect(postCalls.length).toBe(2);
     expect((postCalls[1].body as Record<string, unknown>)['collisionPolicy']).toBe('suffix');
   });
+
+  it('chunks >100 directDownloads and >100 standaloneSubtitles into <=100 backend requests (B2)', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'LongShow',
+      year: '2025',
+      posterUrl: null,
+      episodes: [],
+    };
+
+    const videoRows: EditableExternalMapperRow[] = Array.from({ length: 125 }, (_, idx) => ({
+      id: `v-${idx + 1}`,
+      sourceProvider: 'openlist' as const,
+      sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/E${idx + 1}.mp4` },
+      filename: `E${idx + 1}.mp4`,
+      sizeBytes: 1_000_000,
+      extension: '.mp4',
+      role: 'video' as const,
+      season: 1,
+      episode: idx + 1,
+      rawParsedEpisode: idx + 1,
+      subtitleLanguage: null,
+      requestItemId: null,
+      confidence: 'high' as const,
+      inLibrary: false,
+      alreadyDownloaded: false,
+      skipReason: null,
+      action: 'download' as const,
+    }));
+
+    const standaloneSubRows: EditableExternalMapperRow[] = Array.from({ length: 125 }, (_, idx) => ({
+      id: `s-${idx + 1}`,
+      sourceProvider: 'openlist' as const,
+      sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/S02E${idx + 1}.srt` },
+      filename: `S02E${idx + 1}.srt`,
+      sizeBytes: 50_000,
+      extension: '.srt',
+      role: 'subtitle' as const,
+      season: 2,
+      episode: idx + 1,
+      rawParsedEpisode: idx + 1,
+      subtitleLanguage: 'zh-cn',
+      requestItemId: null,
+      confidence: 'high' as const,
+      inLibrary: true,
+      alreadyDownloaded: false,
+      skipReason: null,
+      action: 'download' as const,
+    }));
+
+    const plan = partitionExternalMapperSubmission([...videoRows, ...standaloneSubRows], ctx, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      smartNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    const { component, postCalls } = createSourcePickerHarness({
+      context: ctx,
+      postResponder: (path, body) => {
+        if (path === '/api/downloads') {
+          const items = (body as { items: unknown[] }).items;
+          const res: BatchDownloadResponse = {
+            downloads: items.map((_, i) => makeDownload({ id: i + 1, sourceProvider: 'openlist' })),
+          };
+          return res;
+        }
+        if (path === '/api/external/subtitles') {
+          const items = (body as { items: unknown[] }).items;
+          const res: StandaloneExternalSubtitlesResponse = {
+            results: items.map((_, i) => ({
+              status: 'saved',
+              season: 2,
+              episode: i + 1,
+              language: 'zh-cn',
+            })),
+            warnings: [],
+          };
+          return res;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    await component.submitExternalPlan(plan);
+
+    const downloadCalls = postCalls.filter((c) => c.path === '/api/downloads');
+    const subtitleCalls = postCalls.filter((c) => c.path === '/api/external/subtitles');
+    expect(downloadCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
+    expect(subtitleCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
+  });
 });

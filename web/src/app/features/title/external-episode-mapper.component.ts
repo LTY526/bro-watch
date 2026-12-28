@@ -41,12 +41,14 @@ import { formatBytes, formatEpisodeCode } from '../requests/requests.utils';
 import {
   DIRECT_URL_VIDEO_EXTENSION_CHOICES,
   EXTERNAL_SUBTITLE_LANGUAGE_CHOICES,
+  MAX_MAP_EPISODES_FILES,
   type EditableExternalMapperRow,
   type ExternalMapperContextInfo,
   type ExternalMapperSubmissionPlan,
   type ExternalSourceCandidate,
   applyMapperRowRoleChange,
   buildEpisodeMapRequest,
+  chunkArray,
   isAllowedSubtitleExtension,
   isAllowedVideoExtension,
   mergeMappedEpisodeRows,
@@ -869,13 +871,22 @@ export class ExternalEpisodeMapperComponent {
     this.mapError.set(null);
 
     try {
-      const payload = buildEpisodeMapRequest(ctx, cands, {
-        seasonHint: ctx.mediaType === 'series' ? this.seasonHint() : undefined,
-        episodeOffset: ctx.mediaType === 'series' ? this.episodeOffset() : 0,
-      });
-      const res = await this.api.post<EpisodeMapResponse>('/api/external/map-episodes', payload);
-      if (seq !== this.mapSeq) return;
-      this.rows.set(mergeMappedEpisodeRows(cands, res));
+      const candidateChunks = chunkArray(cands, MAX_MAP_EPISODES_FILES);
+      const mergedItems: EpisodeMapResponse['items'] = [];
+      let lastRes: EpisodeMapResponse | null = null;
+      for (const chunk of candidateChunks) {
+        const payload = buildEpisodeMapRequest(ctx, chunk, {
+          seasonHint: ctx.mediaType === 'series' ? this.seasonHint() : undefined,
+          episodeOffset: ctx.mediaType === 'series' ? this.episodeOffset() : 0,
+        });
+        const res = await this.api.post<EpisodeMapResponse>('/api/external/map-episodes', payload);
+        if (seq !== this.mapSeq) return;
+        lastRes = res;
+        mergedItems.push(...res.items);
+      }
+      if (lastRes) {
+        this.rows.set(mergeMappedEpisodeRows(cands, { ...lastRes, items: mergedItems }));
+      }
     } catch (err) {
       if (seq !== this.mapSeq) return;
       this.mapError.set(

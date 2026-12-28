@@ -10,6 +10,7 @@ import {
   buildEpisodeMapRequest,
   buildOpenListBreadcrumbs,
   buildOpenListCandidates,
+  chunkArray,
   chunkProbeUrlItems,
   directUrlNeedsVideoExtensionWarning,
   mergeMappedEpisodeRows,
@@ -18,6 +19,7 @@ import {
   partitionExternalMapperSubmission,
   resolveDownloadProviderBadgeLabel,
   resolveSubtitlePairingStatus,
+  toPositiveExpectedBytes,
 } from './external-fulfillment.utils';
 
 describe('external-fulfillment.utils', () => {
@@ -153,6 +155,108 @@ describe('external-fulfillment.utils', () => {
       expect(candidates[0].sourceRef).toEqual({ kind: 'openlist', path: '/quark/Show/Show.E01.mp4' });
       expect(candidates[0].sourceUrl).toBe(undefined);
       expect(candidates[0].sourceProvider).toBe('openlist');
+
+      // Zero-size OpenList entry and >300-char deep path produce null sizeBytes and compact <= 128-char ID
+      const deepPath = `/quark/${'nested-folder/'.repeat(25)}Show.E02.mp4`;
+      const deepCandidates = buildOpenListCandidates([
+        {
+          name: 'Show.E02.mp4',
+          path: deepPath,
+          isDir: false,
+          sizeBytes: 0,
+          modifiedAt: null,
+          extension: '.mp4',
+          detectedRole: 'video',
+        },
+      ]);
+      expect(deepCandidates[0].sizeBytes).toBeNull();
+      expect(deepCandidates[0].id.length <= 128).toBe(true);
+      expect(deepCandidates[0].sourceRef).toEqual({ kind: 'openlist', path: deepPath });
+    });
+
+    it('coerces zero/negative sizeBytes to null expectedBytes across fulfill, video, and uncategorized payloads (B1)', () => {
+      expect(toPositiveExpectedBytes(0)).toBeNull();
+      expect(toPositiveExpectedBytes(-5)).toBeNull();
+      expect(toPositiveExpectedBytes(1234)).toBe(1234);
+
+      const ctx: ExternalMapperContextInfo = {
+        mediaType: 'series',
+        imdbId: 'tt1234567',
+        title: 'Show',
+        episodes: [{ season: 1, episode: 1, requestItemId: 101 }],
+        requestId: 10,
+      };
+      const rows: EditableExternalMapperRow[] = [
+        {
+          id: 'v-zero',
+          sourceProvider: 'openlist',
+          sourceRef: { kind: 'openlist', path: '/baidu/E01.mp4' },
+          filename: 'E01.mp4',
+          sizeBytes: 0,
+          extension: '.mp4',
+          role: 'video',
+          season: 1,
+          episode: 1,
+          rawParsedEpisode: 1,
+          subtitleLanguage: null,
+          requestItemId: 101,
+          confidence: 'high',
+          inLibrary: false,
+          alreadyDownloaded: false,
+          skipReason: null,
+          action: 'download',
+        },
+        {
+          id: 'v-direct-zero',
+          sourceProvider: 'direct_url',
+          sourceUrl: 'https://cdn.example.com/E02.mp4',
+          filename: 'E02.mp4',
+          sizeBytes: 0,
+          extension: '.mp4',
+          role: 'video',
+          season: 1,
+          episode: 2,
+          rawParsedEpisode: 2,
+          subtitleLanguage: null,
+          requestItemId: null,
+          confidence: 'high',
+          inLibrary: false,
+          alreadyDownloaded: false,
+          skipReason: null,
+          action: 'download',
+        },
+        {
+          id: 'x-zero',
+          sourceProvider: 'openlist',
+          sourceRef: { kind: 'openlist', path: '/baidu/empty.txt' },
+          filename: 'empty.txt',
+          sizeBytes: 0,
+          extension: '.txt',
+          role: 'uncategorized',
+          season: null,
+          episode: null,
+          rawParsedEpisode: null,
+          subtitleLanguage: null,
+          requestItemId: null,
+          confidence: 'none',
+          inLibrary: false,
+          alreadyDownloaded: false,
+          skipReason: 'uncategorized',
+          action: 'download',
+        },
+      ];
+
+      const plan = partitionExternalMapperSubmission(rows, ctx, {
+        destinationDir: '/media/tv',
+        useJellyfinNaming: true,
+        smartNaming: true,
+        collisionPolicy: 'error',
+      });
+      expect(plan.errors).toEqual([]);
+      expect(plan.fulfillPayload?.dispositions[0]?.stream?.expectedBytes).toBeNull();
+      expect(plan.directDownloads[0]?.expectedBytes).toBeNull();
+      expect(plan.directDownloads[1]?.expectedBytes).toBeNull();
+      expect(chunkArray([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
     });
 
     it('clamps movie request targetEpisodes (-1/-1 -> 0/0) and maps episodeTitle -> title strictly', () => {
