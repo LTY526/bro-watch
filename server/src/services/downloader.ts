@@ -567,13 +567,24 @@ export class DownloadManager {
     providerId: string,
     excludeDownloadId: number,
     rawSettings: ReturnType<typeof getRawSettings>,
-  ): { addUriMaxDownloadLimit: string | undefined; existingActiveCount: number } {
-    const existingRow = this.db
-      .query<{ count: number }, [string, number]>(
-        "SELECT COUNT(*) AS count FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL AND source_provider = ? AND id != ?",
+  ): {
+    addUriMaxDownloadLimit: string | undefined;
+    existingActiveCount: number;
+    providerMaxSpeedBytes: number;
+  } {
+    const existingRows = this.db
+      .query<{ id: number }, [string, number]>(
+        "SELECT id FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL AND source_provider = ? AND id != ?",
       )
-      .get(providerId, excludeDownloadId);
-    const existingActiveCount = Number(existingRow?.count ?? 0);
+      .all(providerId, excludeDownloadId);
+
+    const occupiedIds = new Set<number>(existingRows.map((r) => r.id));
+    for (const [id, pid] of this.dispatchingProviders.entries()) {
+      if (id !== excludeDownloadId && (pid || 'aiostreams') === providerId) {
+        occupiedIds.add(id);
+      }
+    }
+    const existingActiveCount = occupiedIds.size;
 
     const providerLimits = this.getProviderLimits(providerId);
     const providerMaxSpeedBytes = parseSpeedLimitToBytesPerSec(providerLimits.maxSpeedLimit);
@@ -595,7 +606,7 @@ export class DownloadManager {
       addUriMaxDownloadLimit = '0';
     }
 
-    return { addUriMaxDownloadLimit, existingActiveCount };
+    return { addUriMaxDownloadLimit, existingActiveCount, providerMaxSpeedBytes };
   }
 
   async rebalanceProviderSpeedLimits(providerId?: string): Promise<void> {
@@ -1650,7 +1661,7 @@ export class DownloadManager {
           ? Math.max(1, Math.min(baseSplit, entry.splitOverride))
           : baseSplit;
 
-      const { addUriMaxDownloadLimit, existingActiveCount } =
+      const { addUriMaxDownloadLimit, existingActiveCount, providerMaxSpeedBytes } =
         this.computeInitialSpeedLimitForProvider(providerId, downloadId, rawSettings);
 
       const gid = await this.adapter.addUri({
@@ -1701,8 +1712,10 @@ export class DownloadManager {
         skipRedirectResolve: entry.skipRedirectResolve,
       });
 
-      // Rebalance peer active tasks of the same provider when this task joins (`D04`, `D10`)
-      if (existingActiveCount > 0) {
+      // Rebalance all active tasks of this provider after addUri commits (`D04`, `D10`, R09).
+      // Always rebalance when the provider has an aggregate cap or peer tasks are active so
+      // concurrent same-provider dispatches converge to the exact per-task share.
+      if (providerMaxSpeedBytes > 0 || existingActiveCount > 0) {
         await this.rebalanceProviderSpeedLimits(providerId);
       }
 
@@ -1713,6 +1726,9 @@ export class DownloadManager {
       this.cleanupStagingDir(row.staging_dir);
       const safeError = sanitizeErrorMessage(err, this.collectSecrets(dynamicSecrets));
       const markedFailed = this.markDownloadFailed(row, safeError);
+      if (markedFailed) {
+        await this.rebalanceProviderSpeedLimits(providerId);
+      }
       if (markedFailed && options.propagateFatalError) {
         if (err instanceof DownloadError) {
           throw new DownloadError(err.code, safeError, err.statusCode, err.details);

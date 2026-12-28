@@ -680,4 +680,117 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
     const rpcOptions = capturedRpcBody!.params![1] as Record<string, unknown>;
     expect(rpcOptions['max-download-limit']).toBe('0');
   });
+
+  test('concurrent same-provider enqueueDownload calls converge to exact aggregate speed share and recover on partial failure (R09 race fix)', async () => {
+    let failSecond = false;
+    let callIndex = 0;
+
+    class DelayedTrackingAdapter extends TrackingAdapter {
+      public effectiveLimitByGid = new Map<string, string | undefined>();
+
+      override async addUri(input: AddDownloadTaskInput): Promise<string> {
+        const myIndex = ++callIndex;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (failSecond && myIndex === 2) {
+          throw new Error('simulated transient addUri failure');
+        }
+        const gid = await super.addUri(input);
+        this.effectiveLimitByGid.set(gid, input.maxDownloadLimit);
+        return gid;
+      }
+
+      override async changeOption(gid: string, options: DownloadTaskOptionUpdate): Promise<void> {
+        await super.changeOption(gid, options);
+        if (options.maxDownloadLimit !== undefined) {
+          this.effectiveLimitByGid.set(gid, options.maxDownloadLimit);
+        }
+      }
+    }
+
+    const adapter = new DelayedTrackingAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+    });
+    runtimes.push(runtime);
+    const { app, downloadManager } = runtime;
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        maxConcurrentDownloads: 4,
+        downloadSpeedLimit: '50M',
+        downloadPerFileSpeedLimit: '0',
+      }),
+    });
+    await app.request('/api/providers/aiostreams', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ downloadLimits: { maxSpeedLimit: '20M' } }),
+    });
+
+    // 1. Concurrent starts both succeed -> final effective cap on BOTH must be '10M' (20M / 2)
+    const [c1, c2] = await Promise.all([
+      downloadManager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt6000001',
+        title: 'Concurrent 1',
+        sourceProvider: 'aiostreams',
+        sourceUrl: 'https://cdn.example/c1.mkv',
+        destinationBaseDir: mediaRoot,
+      }),
+      downloadManager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt6000002',
+        title: 'Concurrent 2',
+        sourceProvider: 'aiostreams',
+        sourceUrl: 'https://cdn.example/c2.mkv',
+        destinationBaseDir: mediaRoot,
+      }),
+    ]);
+
+    expect(c1.status).toBe('downloading');
+    expect(c2.status).toBe('downloading');
+    expect(adapter.effectiveLimitByGid.get(c1.aria2Gid!)).toBe('10M');
+    expect(adapter.effectiveLimitByGid.get(c2.aria2Gid!)).toBe('10M');
+
+    // Clean up c1 & c2 before testing concurrent start where 2nd fails
+    await downloadManager.cancelDownload(c1.id);
+    await downloadManager.cancelDownload(c2.id);
+
+    // 2. Concurrent starts where 2nd fails during addUri -> survivor recovers full '20M' cap
+    callIndex = 0;
+    failSecond = true;
+    const [res1, res2] = await Promise.allSettled([
+      downloadManager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt6000003',
+        title: 'Survivor 1',
+        sourceProvider: 'aiostreams',
+        sourceUrl: 'https://cdn.example/s1.mkv',
+        destinationBaseDir: mediaRoot,
+      }),
+      downloadManager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt6000004',
+        title: 'Fail 2',
+        sourceProvider: 'aiostreams',
+        sourceUrl: 'https://cdn.example/s2.mkv',
+        destinationBaseDir: mediaRoot,
+      }),
+    ]);
+
+    expect(res1.status).toBe('fulfilled');
+    expect(res2.status).toBe('rejected');
+    if (res1.status === 'fulfilled') {
+      expect(adapter.effectiveLimitByGid.get(res1.value.aria2Gid!)).toBe('20M');
+    }
+  });
 });
