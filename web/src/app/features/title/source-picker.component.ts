@@ -8,6 +8,7 @@ import {
   output,
   signal,
 } from '@angular/core';
+import { RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
@@ -19,10 +20,12 @@ import {
   lucideCloud,
   lucideDownload,
   lucideFolder,
+  lucideGlobe,
   lucideLanguages,
   lucideLink,
   lucideRefreshCw,
   lucideSearch,
+  lucideSettings,
   lucideShieldCheck,
   lucideSparkles,
   lucideStar,
@@ -48,12 +51,14 @@ import type {
   DownloadResponse,
   FulfillAction,
   FulfillRequestResponse,
+  FulfillmentProviderDTO,
   LastDestinationResponse,
   LibraryRootSetting,
   MediaRootInfo,
   MediaRootsResponse,
   ParsedStreamDTO,
   PreviewPathResponse,
+  ProvidersResponse,
   PublicSettings,
   SettingsResponse,
   SourcePickerPreferencesResponse,
@@ -66,6 +71,7 @@ import type {
   SubtitleWarningDTO,
   UpdateSourcePickerPreferencesPayload,
 } from '../../core/models';
+import { sortProvidersByOrder } from '../../core/provider-settings.utils';
 import { ToastService } from '../../core/toast.service';
 import { formatBytes, formatEpisodeCode } from '../requests/requests.utils';
 import { DirectUrlsInputComponent } from './direct-urls-input.component';
@@ -76,6 +82,7 @@ import {
   MAX_DIRECT_DOWNLOAD_BATCH,
   MAX_STANDALONE_SUBTITLE_BATCH,
   chunkArray,
+  resolveProviderIconName,
 } from './external-fulfillment.utils';
 import { FolderBrowserComponent } from './folder-browser.component';
 import { OpenListBrowserComponent } from './openlist-browser.component';
@@ -147,6 +154,7 @@ export interface SourcePickerContext {
   selector: 'app-source-picker',
   standalone: true,
   imports: [
+    RouterLink,
     HlmAlert,
     HlmAlertTitle,
     HlmAlertDescription,
@@ -172,10 +180,12 @@ export interface SourcePickerContext {
       lucideCloud,
       lucideDownload,
       lucideFolder,
+      lucideGlobe,
       lucideLanguages,
       lucideLink,
       lucideRefreshCw,
       lucideSearch,
+      lucideSettings,
       lucideShieldCheck,
       lucideSparkles,
       lucideStar,
@@ -241,60 +251,122 @@ export interface SourcePickerContext {
 
           <!-- Body -->
           <div class="flex-1 space-y-4 overflow-y-auto p-5">
-            <!-- Multi-Source Fulfillment Switcher (AIOStreams | OpenList | Direct URLs) -->
+            @if (loadingProviders()) {
+              <div class="flex items-center justify-center gap-2 rounded-xl border border-border bg-muted/20 py-10 text-xs text-muted-foreground">
+                <ng-icon name="lucideRefreshCw" size="16" class="animate-spin" />
+                Loading fulfillment providers...
+              </div>
+            } @else if (providersError()) {
+              <div hlmAlert variant="destructive">
+                <ng-icon name="lucideAlertCircle" size="16" />
+                <h4 hlmAlertTitle>Could not load fulfillment providers</h4>
+                <div hlmAlertDescription class="space-y-2.5 text-xs">
+                  <p>{{ providersError() }}</p>
+                  <button
+                    hlmBtn
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    (click)="reloadProviders()"
+                  >
+                    <ng-icon name="lucideRefreshCw" size="13" />
+                    Retry
+                  </button>
+                </div>
+              </div>
+            } @else if (availableProviders().length === 0) {
+              <!-- 0-Provider Empty State (D02, V15) -->
+              <div hlmAlert class="border-amber-500/40 bg-amber-500/10">
+                <ng-icon name="lucideAlertTriangle" size="16" class="text-amber-500" />
+                <h4 hlmAlertTitle>No fulfillment providers available</h4>
+                <div hlmAlertDescription class="space-y-3 text-xs">
+                  <p>
+                    No fulfillment providers are currently enabled and configured. Enable and configure at least one provider under
+                    <strong>Admin → Settings → Providers</strong> to search streams, browse remote drives, or paste direct URLs.
+                  </p>
+                  <div>
+                    <a
+                      hlmBtn
+                      routerLink="/settings"
+                      size="sm"
+                      variant="secondary"
+                      (click)="close()"
+                    >
+                      <ng-icon name="lucideSettings" size="14" />
+                      Open Settings → Providers
+                    </a>
+                  </div>
+                  @if (ctx.requestId) {
+                    <div class="space-y-2 rounded-lg border border-border bg-card/80 p-3">
+                      <p class="text-[11px] font-medium text-foreground">
+                        Request #{{ ctx.requestId }} fallback actions
+                      </p>
+                      <input
+                        hlmInput
+                        class="h-8 text-xs"
+                        placeholder="Optional fulfillment note or rejection reason..."
+                        [value]="fallbackReason()"
+                        (input)="fallbackReason.set($any($event.target).value)"
+                      />
+                      <div class="flex flex-wrap gap-2">
+                        <button
+                          hlmBtn
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          [disabled]="submitting()"
+                          (click)="applyZeroSourceExternal()"
+                        >
+                          Mark Fulfilled Externally
+                        </button>
+                        <button
+                          hlmBtn
+                          type="button"
+                          size="sm"
+                          variant="destructive"
+                          [disabled]="submitting()"
+                          (click)="applyZeroSourceReject()"
+                        >
+                          Reject with Reason
+                        </button>
+                      </div>
+                    </div>
+                  }
+                </div>
+              </div>
+              @if (submitError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="16" />
+                  <div hlmAlertDescription class="text-xs">{{ submitError() }}</div>
+                </div>
+              }
+            } @else {
+            <!-- Dynamic Multi-Source Fulfillment Switcher (D02, D12) -->
             <div
-              class="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-muted/35 p-1.5"
+              class="flex items-center gap-1.5 overflow-x-auto rounded-xl border border-border bg-muted/35 p-1.5 no-scrollbar"
               role="tablist"
               aria-label="Fulfillment source"
             >
-              <button
-                hlmBtn
-                type="button"
-                role="tab"
-                size="sm"
-                class="h-8 flex-1 sm:flex-none"
-                [attr.aria-selected]="activeSource() === 'aiostreams'"
-                [variant]="activeSource() === 'aiostreams' ? 'default' : 'ghost'"
-                [disabled]="submitting()"
-                (click)="selectSourceTab('aiostreams')"
-              >
-                <ng-icon name="lucideSparkles" size="13" />
-                AIOStreams
-              </button>
-              <button
-                hlmBtn
-                type="button"
-                role="tab"
-                size="sm"
-                class="h-8 flex-1 sm:flex-none"
-                [attr.aria-selected]="activeSource() === 'openlist'"
-                [variant]="activeSource() === 'openlist' ? 'default' : 'ghost'"
-                [disabled]="submitting()"
-                (click)="selectSourceTab('openlist')"
-              >
-                <ng-icon name="lucideCloud" size="13" />
-                OpenList
-                @if (openlistConfigured()) {
-                  <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
-                }
-              </button>
-              <button
-                hlmBtn
-                type="button"
-                role="tab"
-                size="sm"
-                class="h-8 flex-1 sm:flex-none"
-                [attr.aria-selected]="activeSource() === 'direct_url'"
-                [variant]="activeSource() === 'direct_url' ? 'default' : 'ghost'"
-                [disabled]="submitting()"
-                (click)="selectSourceTab('direct_url')"
-              >
-                <ng-icon name="lucideLink" size="13" />
-                Direct URLs
-              </button>
+              @for (provider of availableProviders(); track provider.id) {
+                <button
+                  hlmBtn
+                  type="button"
+                  role="tab"
+                  size="sm"
+                  class="h-8 shrink-0 whitespace-nowrap"
+                  [attr.aria-selected]="activeProvider()?.id === provider.id"
+                  [variant]="activeProvider()?.id === provider.id ? 'default' : 'ghost'"
+                  [disabled]="submitting()"
+                  (click)="selectProviderTab(provider.id)"
+                >
+                  <ng-icon [name]="providerIcon(provider)" size="13" />
+                  {{ provider.shortLabel || provider.displayName }}
+                </button>
+              }
             </div>
 
-            @if (activeSource() !== 'aiostreams') {
+            @if (activeProvider(); as currentProvider) {
+            @if (currentProvider.uiKind !== 'stream_search') {
               @if (externalCandidates(); as cands) {
                 <app-external-episode-mapper
                   [context]="ctx"
@@ -316,14 +388,14 @@ export interface SourcePickerContext {
                   (openFolderBrowser)="folderBrowserOpen.set(true)"
                   (submitPlan)="submitExternalPlan($event)"
                 />
-              } @else if (activeSource() === 'openlist') {
+              } @else if (currentProvider.uiKind === 'remote_browser') {
                 <app-openlist-browser
-                  [openlistEnabled]="settings()?.openlistEnabled ?? false"
-                  [openlistUrl]="settings()?.openlistUrl ?? null"
+                  [provider]="currentProvider"
                   (proceedToMapper)="onExternalFilesSelected($event)"
                 />
               } @else {
                 <app-direct-urls-input
+                  [provider]="currentProvider"
                   [mediaType]="ctx.mediaType"
                   (proceedToMapper)="onExternalFilesSelected($event)"
                 />
@@ -1398,17 +1470,35 @@ export interface SourcePickerContext {
               </div>
             }
             }
+            }
+            }
           </div>
 
           <!-- Footer -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card px-5 py-3">
-            @if (activeSource() !== 'aiostreams') {
+            @if (loadingProviders() || providersError() || !activeProvider()) {
+              <span class="text-xs text-muted-foreground">
+                @if (loadingProviders()) {
+                  Loading configured fulfillment providers...
+                } @else if (providersError()) {
+                  Retry loading providers or close the picker.
+                } @else {
+                  Enable a provider in Settings → Providers to start downloads.
+                }
+              </span>
+              <button hlmBtn type="button" variant="outline" [disabled]="submitting()" (click)="close()">
+                Cancel
+              </button>
+            } @else if (activeProvider()!.uiKind !== 'stream_search') {
+              @let currentProvider = activeProvider()!;
               <span class="text-xs text-muted-foreground">
                 @if (externalCandidates(); as cands) {
                   Mapping {{ cands.length }} file{{ cands.length === 1 ? '' : 's' }} from
-                  <strong class="text-foreground">{{ activeSource() === 'openlist' ? 'OpenList' : 'Direct URLs' }}</strong>
+                  <strong class="text-foreground">{{ currentProvider.displayName }}</strong>
+                } @else if (currentProvider.uiKind === 'remote_browser') {
+                  Browse {{ currentProvider.displayName }} folders and select files to map.
                 } @else {
-                  {{ activeSource() === 'openlist' ? 'Browse OpenList folders and select files to map.' : 'Paste Direct HTTP(S) URLs to map and queue.' }}
+                  Paste {{ currentProvider.displayName }} links to map and queue.
                 }
               </span>
               <button hlmBtn type="button" variant="outline" [disabled]="submitting()" (click)="close()">
@@ -1573,14 +1663,29 @@ export class SourcePickerComponent {
 
   protected readonly resolutionChoices = SOURCE_PICKER_RESOLUTIONS;
 
-  protected readonly activeSource = signal<'aiostreams' | 'openlist' | 'direct_url'>('aiostreams');
+  protected readonly providers = signal<FulfillmentProviderDTO[]>([]);
+  protected readonly loadingProviders = signal<boolean>(false);
+  protected readonly providersError = signal<string | null>(null);
+  protected readonly activeProviderId = signal<string | null>(null);
   protected readonly externalCandidates = signal<ExternalSourceCandidate[] | null>(null);
   protected readonly step = signal<'anchor' | 'review'>('anchor');
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
-  protected readonly openlistConfigured = computed(
-    () => Boolean(this.settings()?.openlistEnabled && this.settings()?.openlistUrl?.trim()),
+
+  protected readonly availableProviders = computed<FulfillmentProviderDTO[]>(() =>
+    sortProvidersByOrder(this.providers()).filter((p) => p.enabled && p.configured),
   );
+
+  protected readonly activeProvider = computed<FulfillmentProviderDTO | null>(() => {
+    const available = this.availableProviders();
+    if (available.length === 0) return null;
+    const selectedId = this.activeProviderId();
+    if (selectedId) {
+      const matched = available.find((p) => p.id === selectedId);
+      if (matched) return matched;
+    }
+    return available[0] ?? null;
+  });
 
   protected readonly activeSeason = signal<number>(1);
   protected readonly anchorEpisodeBySeason = signal<Record<number, number>>({});
@@ -1640,6 +1745,7 @@ export class SourcePickerComponent {
   private activeContextKey: string | null = null;
   private contextInitSeq = 0;
   private streamsReqSeq = 0;
+  private loadedStreamsKey: string | null = null;
   private previewReqSeq = 0;
   private prefsSaveSeq = 0;
   private subSearchSeq = 0;
@@ -2074,13 +2180,45 @@ export class SourcePickerComponent {
     return rows.filter((r) => r.action === 'download' && Boolean(r.selectedStream)).length;
   }
 
-  protected selectSourceTab(source: 'aiostreams' | 'openlist' | 'direct_url'): void {
-    if (this.submitting() || this.activeSource() === source) return;
-    this.activeSource.set(source);
+  protected providerIcon(provider: FulfillmentProviderDTO): string {
+    return resolveProviderIconName(provider.icon);
+  }
+
+  protected selectProviderTab(providerId: string): void {
+    if (this.submitting() || this.activeProvider()?.id === providerId) return;
+    const next = this.availableProviders().find((p) => p.id === providerId);
+    if (!next) return;
+    this.activeProviderId.set(next.id);
     this.externalCandidates.set(null);
     this.lastExternalPlan = null;
     this.submitError.set(null);
     this.collisionModalMessage.set(null);
+    if (next.uiKind === 'stream_search') {
+      void this.ensureAnchorStreamsLoadedIfNeeded();
+    }
+  }
+
+  protected async reloadProviders(): Promise<void> {
+    const initSeq = this.contextInitSeq;
+    this.loadingProviders.set(true);
+    this.providersError.set(null);
+    try {
+      const res = await this.api.get<ProvidersResponse>('/api/providers');
+      if (initSeq !== this.contextInitSeq) return;
+      this.providers.set(sortProvidersByOrder(res.providers ?? []));
+      const first = this.availableProviders()[0] ?? null;
+      this.activeProviderId.set(first?.id ?? null);
+      this.loadingProviders.set(false);
+      await this.ensureAnchorStreamsLoadedIfNeeded();
+    } catch (err) {
+      if (initSeq !== this.contextInitSeq) return;
+      this.providers.set([]);
+      this.activeProviderId.set(null);
+      this.providersError.set(
+        err instanceof ApiError ? err.message : 'Unable to load fulfillment providers.',
+      );
+      this.loadingProviders.set(false);
+    }
   }
 
   protected onExternalFilesSelected(candidates: ExternalSourceCandidate[]): void {
@@ -2319,6 +2457,7 @@ export class SourcePickerComponent {
     this.selectedStreamId.set(null);
     this.rawOpenId.set(null);
     this.allowUncached.set(false);
+    this.loadedStreamsKey = null;
     void this.loadAnchorStreams();
     void this.refreshPathPreview();
   }
@@ -2330,6 +2469,7 @@ export class SourcePickerComponent {
     this.selectedStreamId.set(null);
     this.rawOpenId.set(null);
     this.allowUncached.set(false);
+    this.loadedStreamsKey = null;
     void this.loadAnchorStreams();
     void this.refreshPathPreview();
   }
@@ -2359,11 +2499,30 @@ export class SourcePickerComponent {
     void this.refreshPathPreview();
   }
 
+  private currentStreamTargetKey(): string | null {
+    const ctx = this.context();
+    if (!ctx) return null;
+    const stremioId =
+      ctx.mediaType === 'series'
+        ? `${ctx.imdbId}:${this.activeSeason()}:${this.currentAnchorEpisode() ?? 1}`
+        : ctx.imdbId;
+    return `${ctx.mediaType}:${stremioId}`;
+  }
+
+  private async ensureAnchorStreamsLoadedIfNeeded(): Promise<void> {
+    const active = this.activeProvider();
+    if (!active || active.uiKind !== 'stream_search') return;
+    const targetKey = this.currentStreamTargetKey();
+    if (!targetKey || this.loadedStreamsKey === targetKey || this.loadingStreams()) return;
+    await this.loadAnchorStreams();
+  }
+
   protected async loadAnchorStreams(): Promise<void> {
     const ctx = this.context();
     if (!ctx) return;
 
     const seq = ++this.streamsReqSeq;
+    const targetKey = this.currentStreamTargetKey();
     const stremioId =
       ctx.mediaType === 'series'
         ? `${ctx.imdbId}:${this.activeSeason()}:${this.currentAnchorEpisode() ?? 1}`
@@ -2377,6 +2536,7 @@ export class SourcePickerComponent {
         `/api/streams/${encodeURIComponent(ctx.mediaType)}/${encodeURIComponent(stremioId)}`,
       );
       if (seq !== this.streamsReqSeq) return;
+      this.loadedStreamsKey = targetKey;
       this.allStreams.set(res.streams);
       this.streamVisibleLimit.set(SOURCE_PICKER_BATCH_SIZE);
 
@@ -2394,6 +2554,9 @@ export class SourcePickerComponent {
       void this.refreshPathPreview();
     } catch (err) {
       if (seq !== this.streamsReqSeq) return;
+      if (this.loadedStreamsKey === targetKey) {
+        this.loadedStreamsKey = null;
+      }
       this.allStreams.set([]);
       this.selectedStreamId.set(null);
       this.streamsError.set(
@@ -2874,7 +3037,11 @@ export class SourcePickerComponent {
     const initSeq = ++this.contextInitSeq;
     this.userEditedPrefFields = new Set();
 
-    this.activeSource.set('aiostreams');
+    this.providers.set([]);
+    this.loadingProviders.set(true);
+    this.providersError.set(null);
+    this.activeProviderId.set(null);
+    this.loadedStreamsKey = null;
     this.externalCandidates.set(null);
     this.lastExternalPlan = null;
     this.step.set('anchor');
@@ -2934,7 +3101,7 @@ export class SourcePickerComponent {
 
     await this.loadSettingsAndRoots(ctx, initSeq, localPrefs);
     if (initSeq !== this.contextInitSeq) return;
-    await this.loadAnchorStreams();
+    await this.ensureAnchorStreamsLoadedIfNeeded();
   }
 
   private async loadSettingsAndRoots(
@@ -2943,7 +3110,14 @@ export class SourcePickerComponent {
     localPrefs: UpdateSourcePickerPreferencesPayload | null,
   ): Promise<void> {
     try {
-      const [settingsRes, rootsRes, lastDestRes, prefsRes] = await Promise.all([
+      const [providersRes, settingsRes, rootsRes, lastDestRes, prefsRes] = await Promise.all([
+        this.api
+          .get<ProvidersResponse>('/api/providers')
+          .then((res) => ({ ok: true as const, res }))
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof ApiError ? err.message : 'Unable to load fulfillment providers.',
+          })),
         this.api.get<SettingsResponse>('/api/settings').catch(() => null),
         this.api.get<MediaRootsResponse>('/api/files/roots').catch(() => ({ roots: [] })),
         this.api
@@ -2958,6 +3132,18 @@ export class SourcePickerComponent {
       ]);
 
       if (initSeq !== this.contextInitSeq) return;
+
+      if (providersRes.ok) {
+        this.providers.set(sortProvidersByOrder(providersRes.res.providers ?? []));
+        this.providersError.set(null);
+        const firstAvailable = this.availableProviders()[0] ?? null;
+        this.activeProviderId.set(firstAvailable?.id ?? null);
+      } else {
+        this.providers.set([]);
+        this.activeProviderId.set(null);
+        this.providersError.set(providersRes.error);
+      }
+      this.loadingProviders.set(false);
 
       const cachedOnlyDefault = settingsRes?.settings?.cachedOnlyDefault ?? true;
       if (settingsRes?.settings) {
@@ -3024,6 +3210,9 @@ export class SourcePickerComponent {
         this.destinationDir.set(writable.path);
       }
     } catch {
+      if (initSeq === this.contextInitSeq) {
+        this.loadingProviders.set(false);
+      }
       // Allow manual selection even if settings fetch fails
     }
   }

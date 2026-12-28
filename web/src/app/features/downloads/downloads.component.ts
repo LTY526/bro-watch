@@ -17,11 +17,14 @@ import {
   lucideCloud,
   lucideDownload,
   lucideFile,
+  lucideFolder,
+  lucideGlobe,
   lucideLink,
   lucidePause,
   lucidePlay,
   lucideRefreshCw,
   lucideRotateCcw,
+  lucideSparkles,
   lucideTrash2,
   lucideX,
   lucideXCircle,
@@ -39,16 +42,27 @@ import {
   computeDownloadPercent,
   formatSpeedLabel,
 } from '../../core/downloads-store.service';
-import type { DownloadDTO, DownloadsListResponse } from '../../core/models';
+import type {
+  DownloadDTO,
+  DownloadsListResponse,
+  FulfillmentProviderDTO,
+  ProviderRetryStrategy,
+  ProvidersResponse,
+} from '../../core/models';
+import { sortProvidersByOrder } from '../../core/provider-settings.utils';
 import { ToastService } from '../../core/toast.service';
 import { PaginationComponent } from '../../shared/pagination.component';
 import { formatBytes, formatEpisodeCode, formatEta } from '../requests/requests.utils';
 import {
+  type DownloadProviderBadgeInfo,
   buildDirectUrlRetryPayload,
-  isDirectUrlDownload,
-  isOpenListDownload,
+  buildDownloadsProviderFilterOptions,
+  formatFallbackProviderLabel,
   isUncategorizedDownload,
-  resolveDownloadProviderBadgeLabel,
+  normalizeDownloadSourceProvider,
+  resolveDownloadProviderBadge,
+  resolveDownloadRetryButtonLabel,
+  resolveDownloadRetryStrategy,
 } from '../title/external-fulfillment.utils';
 
 const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
@@ -77,6 +91,8 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
       lucideCloud,
       lucideDownload,
       lucideFile,
+      lucideFolder,
+      lucideGlobe,
       lucideLink,
       lucideRefreshCw,
       lucidePause,
@@ -84,6 +100,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
       lucideX,
       lucideXCircle,
       lucideRotateCcw,
+      lucideSparkles,
       lucideTrash2,
       lucideAlertCircle,
     }),
@@ -138,7 +155,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
           [variant]="activeTab() === 'active' ? 'default' : 'outline'"
           (click)="selectTab('active')"
         >
-          Active Queue ({{ store.activeDownloads().length }})
+          Active Queue ({{ filteredActiveDownloads().length }})
         </button>
         <button
           hlmBtn
@@ -151,6 +168,45 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
           History ({{ historyTotal() }})
         </button>
       </div>
+
+      <!-- Dynamic Scrollable Provider Filter Bar (D11, D12) -->
+      @if (providerFilterOptions().length > 0) {
+        <div
+          class="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar"
+          role="group"
+          aria-label="Filter downloads by provider"
+        >
+          <button
+            hlmBtn
+            type="button"
+            size="sm"
+            class="h-7 shrink-0 rounded-full px-3 text-xs"
+            [variant]="selectedProvider() === 'all' ? 'default' : 'outline'"
+            [attr.aria-pressed]="selectedProvider() === 'all'"
+            (click)="selectProviderFilter('all')"
+          >
+            All
+            <span class="ml-1 font-mono text-[10px] opacity-80">({{ store.activeDownloads().length }})</span>
+          </button>
+          @for (opt of providerFilterOptions(); track opt.id) {
+            <button
+              hlmBtn
+              type="button"
+              size="sm"
+              class="h-7 shrink-0 gap-1.5 rounded-full px-3 text-xs"
+              [variant]="selectedProvider() === opt.id ? 'default' : 'outline'"
+              [attr.aria-pressed]="selectedProvider() === opt.id"
+              (click)="selectProviderFilter(opt.id)"
+            >
+              <ng-icon [name]="opt.iconName" size="12" />
+              {{ opt.label }}
+              @if (opt.activeCount > 0) {
+                <span class="font-mono text-[10px] opacity-80">({{ opt.activeCount }})</span>
+              }
+            </button>
+          }
+        </div>
+      }
 
       @if (activeTab() === 'history' && historyError()) {
         <div hlmAlert variant="destructive">
@@ -182,23 +238,15 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                       {{ formatEp(dl.seasonKey, dl.episodeKey) }}
                     </span>
                   }
-                  @if (providerBadge(dl); as providerLabel) {
+                  @if (providerBadgeInfo(dl); as badge) {
                     <span
                       hlmBadge
                       variant="secondary"
                       class="gap-1 font-mono text-[10px]"
-                      [class.bg-indigo-500/15]="dl.sourceProvider === 'openlist'"
-                      [class.text-indigo-600]="dl.sourceProvider === 'openlist'"
-                      [class.dark:text-indigo-400]="dl.sourceProvider === 'openlist'"
-                      [class.bg-amber-500/15]="dl.sourceProvider === 'direct_url'"
-                      [class.text-amber-600]="dl.sourceProvider === 'direct_url'"
-                      [class.dark:text-amber-400]="dl.sourceProvider === 'direct_url'"
+                      [class]="badge.badgeClasses"
                     >
-                      <ng-icon
-                        [name]="dl.sourceProvider === 'openlist' ? 'lucideCloud' : 'lucideLink'"
-                        size="10"
-                      />
-                      {{ providerLabel }}
+                      <ng-icon [name]="badge.iconName" size="10" />
+                      {{ badge.label }}
                     </span>
                   }
                   @if (isExtraFile(dl)) {
@@ -275,7 +323,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                 }
 
                 @if (dl.status === 'failed' || dl.status === 'cancelled') {
-                  @if (isDirectUrl(dl)) {
+                  @if (requiresFreshUrlRetry(dl)) {
                     <button
                       hlmBtn
                       type="button"
@@ -284,7 +332,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                       (click)="openDirectRetryModal(dl)"
                     >
                       <ng-icon name="lucideRotateCcw" size="13" />
-                      Retry with Fresh URL
+                      {{ retryButtonLabel(dl) }}
                     </button>
                   } @else {
                     <button
@@ -295,7 +343,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                       (click)="retry(dl)"
                     >
                       <ng-icon name="lucideRotateCcw" size="13" />
-                      {{ isOpenList(dl) ? 'Retry (Re-resolve)' : 'Retry (Re-fetch URL)' }}
+                      {{ retryButtonLabel(dl) }}
                     </button>
                   }
                 }
@@ -348,15 +396,40 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                 <ng-icon name="lucideDownload" size="20" />
               </div>
               <h2 class="mt-3 text-sm font-semibold text-foreground">
-                {{ activeTab() === 'active' ? 'No active downloads' : 'No download history yet' }}
+                @if (selectedProvider() !== 'all') {
+                  {{
+                    activeTab() === 'active'
+                      ? 'No active downloads for ' + selectedProviderLabel()
+                      : 'No download history for ' + selectedProviderLabel()
+                  }}
+                } @else {
+                  {{ activeTab() === 'active' ? 'No active downloads' : 'No download history yet' }}
+                }
               </h2>
               <p class="mt-1 text-xs text-muted-foreground">
-                {{
-                  activeTab() === 'active'
-                    ? 'Queue media from Search or fulfill a user request to watch live progress here.'
-                    : 'Completed, failed, and cancelled transfers will appear here.'
-                }}
+                @if (selectedProvider() !== 'all') {
+                  Switch back to All providers to see transfers from other sources.
+                } @else {
+                  {{
+                    activeTab() === 'active'
+                      ? 'Queue media from Search or fulfill a user request to watch live progress here.'
+                      : 'Completed, failed, and cancelled transfers will appear here.'
+                  }}
+                }
               </p>
+              @if (selectedProvider() !== 'all') {
+                <div class="mt-3">
+                  <button
+                    hlmBtn
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    (click)="selectProviderFilter('all')"
+                  >
+                    Show All Providers
+                  </button>
+                </div>
+              }
             </div>
           }
         }
@@ -551,6 +624,38 @@ export class DownloadsComponent implements OnInit, OnDestroy {
 
   protected readonly activeTab = signal<'active' | 'history'>('active');
   protected readonly busyId = signal<number | null>(null);
+  protected readonly providers = signal<FulfillmentProviderDTO[]>([]);
+  protected readonly selectedProvider = signal<string>('all');
+
+  protected readonly providerMap = computed<ReadonlyMap<string, FulfillmentProviderDTO>>(() => {
+    const map = new Map<string, FulfillmentProviderDTO>();
+    for (const provider of this.providers()) {
+      map.set(provider.id, provider);
+    }
+    return map;
+  });
+
+  protected readonly providerFilterOptions = computed(() =>
+    buildDownloadsProviderFilterOptions(
+      this.providers(),
+      this.store.activeDownloads(),
+      this.selectedProvider(),
+    ),
+  );
+
+  protected readonly selectedProviderLabel = computed(() => {
+    const selected = this.selectedProvider();
+    if (selected === 'all') return 'All';
+    const meta = this.providerMap().get(selected);
+    return meta?.shortLabel || meta?.displayName || formatFallbackProviderLabel(selected);
+  });
+
+  protected readonly filteredActiveDownloads = computed(() => {
+    const selected = this.selectedProvider();
+    const active = this.store.activeDownloads();
+    if (selected === 'all') return active;
+    return active.filter((dl) => normalizeDownloadSourceProvider(dl.sourceProvider) === selected);
+  });
 
   protected readonly directRetryTarget = signal<DownloadDTO | null>(null);
   protected readonly directRetryUrl = signal<string>('');
@@ -571,7 +676,7 @@ export class DownloadsComponent implements OnInit, OnDestroy {
   protected readonly historyError = signal<string | null>(null);
 
   protected readonly currentDownloads = computed(() =>
-    this.activeTab() === 'active' ? this.store.activeDownloads() : this.historyDownloads(),
+    this.activeTab() === 'active' ? this.filteredActiveDownloads() : this.historyDownloads(),
   );
 
   private historyLoadSeq = 0;
@@ -589,6 +694,7 @@ export class DownloadsComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     void this.store.refreshDownloads();
+    void this.loadProviders();
     void this.loadHistoryPage(1);
   }
 
@@ -607,14 +713,39 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     }
   }
 
+  protected selectProviderFilter(providerId: string): void {
+    if (this.selectedProvider() === providerId) return;
+    this.selectedProvider.set(providerId);
+    this.historyPage.set(1);
+    this.historyDownloads.set([]);
+    this.historyError.set(null);
+    if (this.historyReloadTimer) {
+      clearTimeout(this.historyReloadTimer);
+      this.historyReloadTimer = null;
+    }
+    void this.loadHistoryPage(1, { silent: this.activeTab() !== 'history' });
+  }
+
   protected refreshAll(): void {
     void this.store.refreshDownloads();
+    if (this.providers().length === 0) {
+      void this.loadProviders();
+    }
     void this.loadHistoryPage(this.historyPage());
   }
 
   protected onHistoryPageChange(nextPage: number): void {
     this.historyPage.set(nextPage);
     void this.loadHistoryPage(nextPage, { scrollTop: true });
+  }
+
+  private async loadProviders(): Promise<void> {
+    try {
+      const res = await this.api.get<ProvidersResponse>('/api/providers');
+      this.providers.set(sortProvidersByOrder(res.providers ?? []));
+    } catch {
+      // Fallback provider formatting and retry strategies keep Downloads functional
+    }
   }
 
   private scheduleHistoryReload(): void {
@@ -632,17 +763,23 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     const seq = ++this.historyLoadSeq;
     const silent = options?.silent ?? false;
     const allowClamp = options?.allowClamp ?? true;
+    const selectedProvider = this.selectedProvider();
 
     if (!silent) {
       this.loadingHistory.set(true);
     }
 
     try {
-      const res = await this.api.get<DownloadsListResponse>('/api/downloads', {
+      const params: Record<string, string | number> = {
         status: HISTORY_STATUS_QUERY,
         page: targetPage,
         pageSize: this.historyPageSize,
-      });
+      };
+      if (selectedProvider !== 'all') {
+        params['sourceProvider'] = selectedProvider;
+      }
+
+      const res = await this.api.get<DownloadsListResponse>('/api/downloads', params);
       if (seq !== this.historyLoadSeq) return;
 
       const pagination = res.pagination ?? {
@@ -714,16 +851,24 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     return formatBytes(bytes);
   }
 
-  protected providerBadge(dl: DownloadDTO): 'OpenList' | 'Direct URL' | null {
-    return resolveDownloadProviderBadgeLabel(dl.sourceProvider);
+  protected providerBadgeInfo(dl: DownloadDTO): DownloadProviderBadgeInfo | null {
+    return resolveDownloadProviderBadge(dl.sourceProvider, this.providerMap());
   }
 
-  protected isDirectUrl(dl: DownloadDTO): boolean {
-    return isDirectUrlDownload(dl);
+  protected providerBadge(dl: DownloadDTO): string | null {
+    return this.providerBadgeInfo(dl)?.label ?? null;
   }
 
-  protected isOpenList(dl: DownloadDTO): boolean {
-    return isOpenListDownload(dl);
+  protected retryStrategy(dl: DownloadDTO): ProviderRetryStrategy {
+    return resolveDownloadRetryStrategy(dl, this.providerMap());
+  }
+
+  protected requiresFreshUrlRetry(dl: DownloadDTO): boolean {
+    return this.retryStrategy(dl) === 'fresh_url_required';
+  }
+
+  protected retryButtonLabel(dl: DownloadDTO): string {
+    return resolveDownloadRetryButtonLabel(this.retryStrategy(dl));
   }
 
   protected isExtraFile(dl: DownloadDTO): boolean {
@@ -771,7 +916,8 @@ export class DownloadsComponent implements OnInit, OnDestroy {
       await this.store.retryDownload(target.id, built.payload);
       this.directRetryTarget.set(null);
       this.activeTab.set('active');
-      this.toast.success(`Re-queued ${target.title} with fresh Direct URL`);
+      const providerLabel = this.providerBadge(target) ?? 'Direct URL';
+      this.toast.success(`Re-queued ${target.title} with fresh ${providerLabel}`);
       void this.loadHistoryPage(this.historyPage(), { silent: true });
     } catch (err) {
       this.directRetryError.set(
@@ -837,7 +983,8 @@ export class DownloadsComponent implements OnInit, OnDestroy {
   }
 
   protected async retry(dl: DownloadDTO): Promise<void> {
-    if (this.isDirectUrl(dl)) {
+    const strategy = this.retryStrategy(dl);
+    if (strategy === 'fresh_url_required') {
       this.openDirectRetryModal(dl);
       return;
     }
@@ -846,9 +993,10 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     try {
       await this.store.retryDownload(dl.id);
       this.activeTab.set('active');
+      const providerLabel = this.providerBadge(dl) ?? 'Provider';
       this.toast.success(
-        this.isOpenList(dl)
-          ? `Re-queued ${dl.title} (OpenList will re-resolve link on dispatch)`
+        strategy === 'auto_resolve_ref'
+          ? `Re-queued ${dl.title} (${providerLabel} will re-resolve link on dispatch)`
           : `Re-queued ${dl.title} with fresh stream URL`,
       );
       void this.loadHistoryPage(this.historyPage(), { silent: true });

@@ -16,17 +16,28 @@ import type {
   BatchDownloadResponse,
   DownloadDTO,
   DownloadResponse,
+  EpisodeMapResponse,
   FulfillRequestResponse,
+  FulfillmentProviderDTO,
+  OpenListEntryDTO,
+  OpenListListResponse,
   ParsedStreamDTO,
+  ProvidersResponse,
   RequestDTO,
   StandaloneExternalSubtitlesResponse,
+  StreamsResponse,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import {
   type EditableExternalMapperRow,
   type ExternalMapperSubmissionPlan,
+  type ExternalSourceCandidate,
+  buildEpisodeMapRequest,
+  buildOpenListCandidates,
+  mergeMappedEpisodeRows,
   partitionExternalMapperSubmission,
 } from './external-fulfillment.utils';
+import { OpenListBrowserComponent } from './openlist-browser.component';
 import { SourcePickerComponent, type SourcePickerContext } from './source-picker.component';
 import type { BatchReviewRow } from './source-picker.utils';
 
@@ -137,29 +148,80 @@ function makeRequest(overrides: Partial<RequestDTO> = {}): RequestDTO {
 
 interface InspectableSourcePicker {
   context: () => SourcePickerContext | null;
-  allStreams: { set: (streams: ParsedStreamDTO[]) => void };
+  providers: () => FulfillmentProviderDTO[];
+  availableProviders: () => FulfillmentProviderDTO[];
+  activeProvider: () => FulfillmentProviderDTO | null;
+  loadingProviders: () => boolean;
+  allStreams: { (): ParsedStreamDTO[]; set: (streams: ParsedStreamDTO[]) => void };
   selectedStreamId: { set: (id: string | null) => void };
   destinationDir: { set: (dir: string) => void };
   batchRowsBySeason: { set: (rows: Record<number, BatchReviewRow[]>) => void };
+  fallbackReason: { set: (value: string) => void };
   collisionModalMessage: () => string | null;
+  selectProviderTab: (providerId: string) => void;
+  onExternalFilesSelected: (candidates: ExternalSourceCandidate[]) => void;
+  externalCandidates: () => ExternalSourceCandidate[] | null;
+  applyZeroSourceExternal: () => Promise<void>;
+  applyZeroSourceReject: () => Promise<void>;
   submitSingle: () => Promise<void>;
   submitBatch: () => Promise<void>;
   submitExternalPlan: (plan: ExternalMapperSubmissionPlan) => Promise<void>;
   resolveCollisionAndRetry: (policy: 'suffix' | 'overwrite') => void;
+  initializeForContext: (ctx: SourcePickerContext) => Promise<void>;
+}
+
+function makeProviderDTO(overrides: Partial<FulfillmentProviderDTO>): FulfillmentProviderDTO {
+  return {
+    id: 'aiostreams',
+    displayName: 'AIOStreams',
+    shortLabel: 'AIOStreams',
+    description: 'Search cached debrid streams',
+    icon: 'sparkles',
+    accentToken: 'cyan',
+    showBadge: true,
+    order: 10,
+    enabled: true,
+    configured: true,
+    uiKind: 'stream_search',
+    retryStrategy: 'auto_refetch_stream',
+    supportsTest: true,
+    endpoints: { browse: null, probe: null, test: '/api/providers/aiostreams/test' },
+    configSchema: [],
+    config: {},
+    secretFields: {},
+    downloadLimits: {
+      maxConcurrentDownloads: null,
+      maxSpeedLimit: null,
+      perFileSpeedLimit: null,
+      split: null,
+    },
+    ...overrides,
+  };
 }
 
 function createSourcePickerHarness(options: {
   context: SourcePickerContext;
   postResponder: (path: string, body: unknown) => unknown;
+  getResponder?: (path: string, params?: Record<string, unknown>) => unknown;
 }) {
+  const getCalls: Array<{ path: string; params?: Record<string, unknown> }> = [];
   const postCalls: Array<{ path: string; body: unknown }> = [];
   const upsertedDownloads: DownloadDTO[] = [];
   const upsertedRequests: RequestDTO[] = [];
   const toastSuccessCalls: Array<{ message: string; detail?: string }> = [];
+  const fulfillExternalCalls: Array<{ id: number; payload: unknown }> = [];
+  const declineRequestCalls: Array<{ id: number; payload: unknown }> = [];
   let refreshRequestsCalls = 0;
   let refreshDownloadsCalls = 0;
 
   const mockApi: Partial<ApiService> = {
+    async get<T>(path: string, params?: Record<string, unknown>): Promise<T> {
+      getCalls.push({ path, params });
+      if (options.getResponder) {
+        return options.getResponder(path, params) as T;
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    },
     async post<T>(path: string, body?: unknown): Promise<T> {
       postCalls.push({ path, body });
       return options.postResponder(path, body) as T;
@@ -174,6 +236,14 @@ function createSourcePickerHarness(options: {
   const mockStore: Partial<DownloadsStoreService> = {
     upsertDownload: (dl: DownloadDTO) => upsertedDownloads.push(dl),
     upsertRequest: (req: RequestDTO) => upsertedRequests.push(req),
+    fulfillExternal: async (id: number, payload) => {
+      fulfillExternalCalls.push({ id, payload });
+      return makeRequest({ id, status: 'available' });
+    },
+    declineRequest: async (id: number, payload) => {
+      declineRequestCalls.push({ id, payload });
+      return makeRequest({ id, status: 'declined' });
+    },
     refreshRequests: async () => {
       refreshRequestsCalls += 1;
       return [];
@@ -216,10 +286,14 @@ function createSourcePickerHarness(options: {
 
   return {
     component,
+    injector,
+    getCalls,
     postCalls,
     upsertedDownloads,
     upsertedRequests,
     toastSuccessCalls,
+    fulfillExternalCalls,
+    declineRequestCalls,
     getRefreshRequestsCalls: () => refreshRequestsCalls,
     getRefreshDownloadsCalls: () => refreshDownloadsCalls,
   };
@@ -731,5 +805,344 @@ describe('SourcePickerComponent external multi-source fulfillment (T03)', () => 
     const subtitleCalls = postCalls.filter((c) => c.path === '/api/external/subtitles');
     expect(downloadCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
     expect(subtitleCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
+  });
+});
+
+describe('SourcePickerComponent dynamic providers, lazy stream loading & synthetic 4th provider (T03, V14, V15)', () => {
+  it('hides disabled/unconfigured providers, defaults to first enabled provider, and never fetches streams until a stream_search provider becomes active (V14)', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'movie',
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      year: '2010',
+      posterUrl: null,
+      episodes: [],
+    };
+
+    const providersPayload: ProvidersResponse = {
+      providers: [
+        makeProviderDTO({
+          id: 'openlist',
+          displayName: 'OpenList',
+          shortLabel: 'OpenList',
+          icon: 'cloud',
+          accentToken: 'teal',
+          order: 10,
+          enabled: true,
+          configured: true,
+          uiKind: 'remote_browser',
+          retryStrategy: 'auto_resolve_ref',
+          endpoints: { browse: '/api/providers/openlist/list' },
+        }),
+        makeProviderDTO({
+          id: 'disabled_provider',
+          displayName: 'Disabled',
+          shortLabel: 'Disabled',
+          order: 15,
+          enabled: false,
+          configured: true,
+          uiKind: 'remote_browser',
+        }),
+        makeProviderDTO({
+          id: 'unconfigured_provider',
+          displayName: 'Unconfigured',
+          shortLabel: 'Unconfigured',
+          order: 16,
+          enabled: true,
+          configured: false,
+          uiKind: 'remote_browser',
+        }),
+        makeProviderDTO({
+          id: 'aiostreams',
+          displayName: 'AIOStreams',
+          shortLabel: 'AIOStreams',
+          order: 20,
+          enabled: true,
+          configured: true,
+          uiKind: 'stream_search',
+        }),
+        makeProviderDTO({
+          id: 'direct_url',
+          displayName: 'Direct URLs',
+          shortLabel: 'Direct URL',
+          icon: 'link',
+          accentToken: 'amber',
+          order: 30,
+          enabled: true,
+          configured: true,
+          uiKind: 'url_paste',
+          retryStrategy: 'fresh_url_required',
+          supportsTest: false,
+          endpoints: { probe: '/api/external/probe-urls' },
+        }),
+      ],
+      globalLimits: {
+        maxConcurrentDownloads: 3,
+        downloadSpeedLimit: '0',
+        downloadPerFileSpeedLimit: '0',
+        downloadSplit: 4,
+      },
+    };
+
+    const { component, getCalls } = createSourcePickerHarness({
+      context: ctx,
+      getResponder: (path) => {
+        if (path === '/api/providers') return providersPayload;
+        if (path === '/api/files/roots') return { roots: [] };
+        if (path.startsWith('/api/streams/')) {
+          return { type: 'movie', id: 'tt1375666', streams: [makeStream()] } satisfies StreamsResponse;
+        }
+        return null;
+      },
+      postResponder: () => ({}),
+    });
+
+    await component.initializeForContext(ctx);
+
+    // Disabled & unconfigured providers are hidden
+    expect(component.availableProviders().map((p) => p.id)).toEqual([
+      'openlist',
+      'aiostreams',
+      'direct_url',
+    ]);
+    // Defaults to first enabled & configured provider (openlist)
+    expect(component.activeProvider()?.id).toBe('openlist');
+    // Zero /api/streams calls fired when stream_search is not initially active
+    expect(getCalls.some((c) => c.path.startsWith('/api/streams/'))).toBe(false);
+
+    // Switching to aiostreams lazily triggers loadAnchorStreams()
+    component.selectProviderTab('aiostreams');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(component.activeProvider()?.id).toBe('aiostreams');
+    expect(getCalls.filter((c) => c.path.startsWith('/api/streams/')).length).toBe(1);
+    expect(component.allStreams().length).toBe(1);
+
+    // Switching away and back does not redundantly re-fetch for the same context
+    component.selectProviderTab('direct_url');
+    component.selectProviderTab('aiostreams');
+    await Promise.resolve();
+    expect(getCalls.filter((c) => c.path.startsWith('/api/streams/')).length).toBe(1);
+  });
+
+  it('shows 0-provider state without hitting /api/streams and preserves request fallback actions (V15)', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'movie',
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      year: '2010',
+      posterUrl: null,
+      episodes: [{ season: -1, episode: -1, requestItemId: 501 }],
+      requestId: 50,
+      expectedVersion: 3,
+    };
+
+    const { component, getCalls, fulfillExternalCalls, declineRequestCalls } =
+      createSourcePickerHarness({
+        context: ctx,
+        getResponder: (path) => {
+          if (path === '/api/providers') {
+            return {
+              providers: [
+                makeProviderDTO({ id: 'aiostreams', enabled: false, configured: false }),
+                makeProviderDTO({
+                  id: 'direct_url',
+                  enabled: false,
+                  configured: true,
+                  uiKind: 'url_paste',
+                }),
+              ],
+              globalLimits: {
+                maxConcurrentDownloads: 3,
+                downloadSpeedLimit: '0',
+                downloadPerFileSpeedLimit: '0',
+                downloadSplit: 4,
+              },
+            } satisfies ProvidersResponse;
+          }
+          if (path === '/api/files/roots') return { roots: [] };
+          return null;
+        },
+        postResponder: () => ({}),
+      });
+
+    await component.initializeForContext(ctx);
+
+    expect(component.availableProviders().length).toBe(0);
+    expect(component.activeProvider()).toBeNull();
+    expect(getCalls.some((c) => c.path.startsWith('/api/streams/'))).toBe(false);
+
+    // Mark Fulfilled Externally and Reject with Reason remain available for pending requests
+    component.fallbackReason.set('Added manually from NAS');
+    await component.applyZeroSourceExternal();
+    expect(fulfillExternalCalls.length).toBe(1);
+    expect(fulfillExternalCalls[0].id).toBe(50);
+
+    component.fallbackReason.set('Not available anywhere');
+    await component.applyZeroSourceReject();
+    expect(declineRequestCalls.length).toBe(1);
+    expect(declineRequestCalls[0].id).toBe(50);
+  });
+
+  it('supports a synthetic 4th remote_browser provider (webdav) through Source Picker, browsing, episode mapping, and submission without modifying SourcePickerComponent', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'WebDAV Show',
+      year: '2026',
+      posterUrl: null,
+      episodes: [{ season: 1, episode: 1, episodeTitle: 'Pilot', requestItemId: 901 }],
+      requestId: 90,
+      expectedVersion: 2,
+    };
+
+    const webdavProvider = makeProviderDTO({
+      id: 'webdav',
+      displayName: 'NAS WebDAV',
+      shortLabel: 'WebDAV',
+      icon: 'folder',
+      accentToken: 'indigo',
+      order: 40,
+      enabled: true,
+      configured: true,
+      uiKind: 'remote_browser',
+      retryStrategy: 'auto_resolve_ref',
+      endpoints: {
+        browse: '/api/providers/webdav/list',
+        probe: null,
+        test: '/api/providers/webdav/test',
+      },
+    });
+
+    const webdavEntry: OpenListEntryDTO = {
+      name: 'WebDAV.Show.S01E01.mkv',
+      path: '/tv/WebDAV.Show.S01E01.mkv',
+      isDir: false,
+      sizeBytes: 1_500_000_000,
+      modifiedAt: null,
+      extension: '.mkv',
+      detectedRole: 'video',
+    };
+
+    const { component, injector, getCalls, postCalls } = createSourcePickerHarness({
+      context: ctx,
+      getResponder: (path) => {
+        if (path === '/api/providers') {
+          return {
+            providers: [
+              makeProviderDTO({ id: 'aiostreams', enabled: false, configured: false }),
+              webdavProvider,
+            ],
+            globalLimits: {
+              maxConcurrentDownloads: 3,
+              downloadSpeedLimit: '0',
+              downloadPerFileSpeedLimit: '0',
+              downloadSplit: 4,
+            },
+          } satisfies ProvidersResponse;
+        }
+        if (path === '/api/files/roots') return { roots: [] };
+        return null;
+      },
+      postResponder: (path) => {
+        if (path === '/api/providers/webdav/list') {
+          return {
+            path: '/',
+            parentPath: null,
+            total: 1,
+            entries: [webdavEntry],
+          } satisfies OpenListListResponse;
+        }
+        if (path === '/api/requests/90/fulfill') {
+          return {
+            request: makeRequest({ id: 90, status: 'downloading' }),
+            queuedDownloads: [makeDownload({ id: 501, sourceProvider: 'webdav' })],
+          } satisfies FulfillRequestResponse;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    // 1. SourcePicker loads dynamic providers and selects synthetic webdav automatically (no /api/streams call)
+    await component.initializeForContext(ctx);
+    expect(component.availableProviders().map((p) => p.id)).toEqual(['webdav']);
+    expect(component.activeProvider()?.id).toBe('webdav');
+    expect(getCalls.some((c) => c.path.startsWith('/api/streams/'))).toBe(false);
+
+    // 2. Generalized remote_browser component browses webdav's custom endpoints.browse and emits webdav candidates
+    const browserInstance = runInInjectionContext(injector, () => new OpenListBrowserComponent());
+    const browserProviderNode = (browserInstance.provider as unknown as Record<symbol, unknown>)[
+      SIGNAL
+    ];
+    signalSetFn(browserProviderNode as never, component.activeProvider()!);
+    const emittedCandidates: ExternalSourceCandidate[][] = [];
+    browserInstance.proceedToMapper.subscribe((cands) => emittedCandidates.push(cands));
+
+    const browser = browserInstance as unknown as {
+      browse: (path: string, refresh: boolean) => Promise<void>;
+      entries: () => OpenListEntryDTO[];
+      toggleFileSelection: (entry: OpenListEntryDTO) => void;
+      proceed: () => void;
+    };
+    await browser.browse('/', false);
+    browser.toggleFileSelection(browser.entries()[0]!);
+    browser.proceed();
+
+    expect(emittedCandidates.length).toBe(1);
+    const candidates = emittedCandidates[0]!;
+    component.onExternalFilesSelected(candidates);
+    expect(component.externalCandidates()).toEqual(buildOpenListCandidates([webdavEntry], 'webdav'));
+
+    // 3. Episode Mapper maps and partitions candidates preserving sourceProvider & sourceRef.kind = 'webdav'
+    const mapReq = buildEpisodeMapRequest(ctx, candidates, { seasonHint: 1 });
+    expect(mapReq.files.length).toBe(1);
+    const mapRes: EpisodeMapResponse = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      seasonHint: 1,
+      episodeOffset: 0,
+      items: [
+        {
+          id: candidates[0]!.id,
+          filename: webdavEntry.name,
+          sizeBytes: webdavEntry.sizeBytes,
+          extension: '.mkv',
+          role: 'video',
+          season: 1,
+          episode: 1,
+          rawParsedEpisode: 1,
+          subtitleLanguage: null,
+          requestItemId: 901,
+          confidence: 'high',
+          inLibrary: false,
+          alreadyDownloaded: false,
+          skipReason: null,
+          action: 'download',
+        },
+      ],
+    };
+    const mappedRows = mergeMappedEpisodeRows(candidates, mapRes);
+    const plan = partitionExternalMapperSubmission(mappedRows, ctx, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      smartNaming: true,
+      collisionPolicy: 'error',
+    });
+    expect(plan.errors).toEqual([]);
+
+    // 4. SourcePicker submits the plan cleanly with webdav sourceProvider & sourceRef
+    await component.submitExternalPlan(plan);
+    expect(postCalls.map((c) => c.path)).toEqual([
+      '/api/providers/webdav/list',
+      '/api/requests/90/fulfill',
+    ]);
+    const fulfillBody = postCalls[1].body as {
+      dispositions: Array<{ stream?: { sourceProvider?: string; sourceRef?: { kind: string; path: string } } }>;
+    };
+    expect(fulfillBody.dispositions[0].stream?.sourceProvider).toBe('webdav');
+    expect(fulfillBody.dispositions[0].stream?.sourceRef).toEqual({
+      kind: 'webdav',
+      path: '/tv/WebDAV.Show.S01E01.mkv',
+    });
   });
 });

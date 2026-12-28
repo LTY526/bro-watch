@@ -16,13 +16,16 @@ import type {
   ExternalSubtitleInput,
   FulfillDispositionPayload,
   FulfillRequestPayload,
+  FulfillmentProviderDTO,
   OpenListEntryDTO,
+  ProviderRetryStrategy,
   RetryDownloadPayload,
   StandaloneExternalSubtitleItemInput,
   StandaloneExternalSubtitlesRequest,
   UrlProbeItemInput,
   UrlProbeItemResult,
 } from '../../core/models';
+import { sortProvidersByOrder } from '../../core/provider-settings.utils';
 import type { BatchEpisodeSelection } from './source-picker.utils';
 
 export const ALLOWED_VIDEO_EXTENSIONS = new Set<string>([
@@ -86,7 +89,7 @@ const EXTENSION_PATTERN = /^\.[a-z0-9]{1,10}$/;
 
 export interface ExternalSourceCandidate {
   id: string;
-  sourceProvider: 'openlist' | 'direct_url';
+  sourceProvider: DownloadSourceProvider;
   filename: string;
   sizeBytes: number | null;
   extension: string | null;
@@ -129,7 +132,7 @@ export interface OpenListBreadcrumb {
 
 export interface EditableExternalMapperRow {
   id: string;
-  sourceProvider: 'openlist' | 'direct_url';
+  sourceProvider: DownloadSourceProvider;
   sourceRef?: DownloadSourceRef | null;
   sourceUrl?: string | null;
   sourceHeaders?: Record<string, string> | null;
@@ -447,13 +450,15 @@ export function buildDirectUrlCandidates(
   options: {
     headers: Record<string, string> | null;
     skipRedirectResolve: boolean;
+    providerId?: DownloadSourceProvider;
   },
 ): ExternalSourceCandidate[] {
+  const providerId = options.providerId?.trim() || 'direct_url';
   return entries.map((entry) => {
     const effectiveExt = getEffectiveDirectUrlExtension(entry);
     return {
       id: entry.id,
-      sourceProvider: 'direct_url',
+      sourceProvider: providerId,
       filename: entry.filename,
       sizeBytes: entry.sizeBytes,
       extension: effectiveExt,
@@ -466,21 +471,27 @@ export function buildDirectUrlCandidates(
 
 export function buildOpenListCandidates(
   entries: readonly OpenListEntryDTO[],
+  providerId: DownloadSourceProvider = 'openlist',
 ): ExternalSourceCandidate[] {
+  const resolvedProviderId = providerId.trim() || 'openlist';
+  const idPrefix =
+    resolvedProviderId === 'openlist'
+      ? 'ol'
+      : resolvedProviderId.replace(/[^a-zA-Z0-9_-]+/g, '').slice(0, 16) || 'rb';
   return entries
     .filter((entry) => !entry.isDir)
     .map((entry, idx) => {
       const compactLeaf = entry.name
         .replace(/[^a-zA-Z0-9._-]+/g, '_')
         .slice(0, 64);
-      const id = `ol-${idx + 1}-${compactLeaf || 'file'}`;
+      const id = `${idPrefix}-${idx + 1}-${compactLeaf || 'file'}`;
       return {
         id,
-        sourceProvider: 'openlist' as const,
+        sourceProvider: resolvedProviderId,
         filename: entry.name,
         sizeBytes: toPositiveExpectedBytes(entry.sizeBytes),
         extension: normalizeExtensionWithDot(entry.extension) ?? extractDotExtension(entry.name),
-        sourceRef: { kind: 'openlist' as const, path: entry.path },
+        sourceRef: { kind: resolvedProviderId, path: entry.path },
         skipRedirectResolve: true,
         detectedRole: entry.detectedRole === 'directory' ? 'uncategorized' : entry.detectedRole,
       };
@@ -670,6 +681,12 @@ export function applyMapperRowRoleChange(
   };
 }
 
+function hasValidSourceRef(
+  ref: DownloadSourceRef | null | undefined,
+): ref is DownloadSourceRef {
+  return Boolean(ref && ref.kind.trim().length > 0 && ref.path.trim().length > 0);
+}
+
 export function buildExternalSubtitleInput(
   row: EditableExternalMapperRow,
 ): ExternalSubtitleInput {
@@ -681,10 +698,10 @@ export function buildExternalSubtitleInput(
     originalFilename: row.filename,
   };
 
-  if (row.sourceRef?.kind === 'openlist') {
+  if (hasValidSourceRef(row.sourceRef)) {
     return {
       ...base,
-      sourceRef: { kind: 'openlist', path: row.sourceRef.path },
+      sourceRef: { kind: row.sourceRef.kind, path: row.sourceRef.path },
     };
   }
 
@@ -894,18 +911,18 @@ export function partitionExternalMapperSubmission(
 
     if (ctx.requestId && matchedRequestItemId !== null && !handledRequestItemIds.has(matchedRequestItemId)) {
       handledRequestItemIds.add(matchedRequestItemId);
-      const isOpenList = row.sourceRef?.kind === 'openlist';
+      const useSourceRef = hasValidSourceRef(row.sourceRef);
       actionableDispositions.push({
         requestItemId: matchedRequestItemId,
         action: 'download',
         stream: {
-          ...(isOpenList
-            ? { sourceRef: { kind: 'openlist' as const, path: row.sourceRef!.path } }
+          ...(useSourceRef
+            ? { sourceRef: { kind: row.sourceRef!.kind, path: row.sourceRef!.path } }
             : { url: row.sourceUrl ?? '' }),
           sourceProvider: row.sourceProvider,
           skipRedirectResolve: row.skipRedirectResolve ?? true,
           ...(row.splitOverride != null ? { splitOverride: row.splitOverride } : {}),
-          ...(!isOpenList && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
+          ...(!useSourceRef && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
             ? { headers: row.sourceHeaders }
             : {}),
           sourceName: row.filename,
@@ -924,7 +941,7 @@ export function partitionExternalMapperSubmission(
         ...(pairedSubs.length > 0 ? { externalSubtitles: pairedSubs } : {}),
       });
     } else {
-      const isOpenList = row.sourceRef?.kind === 'openlist';
+      const useSourceRef = hasValidSourceRef(row.sourceRef);
       directDownloads.push({
         mediaType: ctx.mediaType,
         imdbId: ctx.imdbId,
@@ -934,14 +951,14 @@ export function partitionExternalMapperSubmission(
         season: ctx.mediaType === 'series' ? row.season : null,
         episode: ctx.mediaType === 'series' ? row.episode : null,
         episodeTitle: epTitle,
-        ...(isOpenList
-          ? { sourceRef: { kind: 'openlist' as const, path: row.sourceRef!.path } }
+        ...(useSourceRef
+          ? { sourceRef: { kind: row.sourceRef!.kind, path: row.sourceRef!.path } }
           : { sourceUrl: row.sourceUrl ?? '' }),
         sourceProvider: row.sourceProvider,
         fileRole: 'video',
         skipRedirectResolve: row.skipRedirectResolve ?? true,
         ...(row.splitOverride != null ? { splitOverride: row.splitOverride } : {}),
-        ...(!isOpenList && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
+        ...(!useSourceRef && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
           ? { sourceHeaders: row.sourceHeaders }
           : {}),
         destinationBaseDir: destinationDir,
@@ -960,7 +977,7 @@ export function partitionExternalMapperSubmission(
 
   // Uncategorized kept rows ALWAYS enqueue via POST /api/downloads with fileRole: 'uncategorized' (D14, V11)
   for (const row of keptUncategorized) {
-    const isOpenList = row.sourceRef?.kind === 'openlist';
+    const useSourceRef = hasValidSourceRef(row.sourceRef);
     const ext = normalizeExtensionWithDot(row.extension) ?? extractDotExtension(row.filename);
     directDownloads.push({
       mediaType: ctx.mediaType,
@@ -971,14 +988,14 @@ export function partitionExternalMapperSubmission(
       season: null,
       episode: null,
       episodeTitle: null,
-      ...(isOpenList
-        ? { sourceRef: { kind: 'openlist' as const, path: row.sourceRef!.path } }
+      ...(useSourceRef
+        ? { sourceRef: { kind: row.sourceRef!.kind, path: row.sourceRef!.path } }
         : { sourceUrl: row.sourceUrl ?? '' }),
       sourceProvider: row.sourceProvider,
       fileRole: 'uncategorized',
       skipRedirectResolve: row.skipRedirectResolve ?? true,
       ...(row.splitOverride != null ? { splitOverride: row.splitOverride } : {}),
-      ...(!isOpenList && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
+      ...(!useSourceRef && row.sourceHeaders && Object.keys(row.sourceHeaders).length > 0
         ? { sourceHeaders: row.sourceHeaders }
         : {}),
       destinationBaseDir: destinationDir,
@@ -1046,20 +1063,201 @@ export function partitionExternalMapperSubmission(
   };
 }
 
+export interface DownloadProviderBadgeInfo {
+  providerId: string;
+  label: string;
+  iconName: string;
+  badgeClasses: string;
+}
+
+export interface DownloadsProviderFilterOption {
+  id: string;
+  label: string;
+  iconName: string;
+  activeCount: number;
+}
+
+export function normalizeDownloadSourceProvider(
+  provider: DownloadSourceProvider | null | undefined,
+): string {
+  const trimmed = typeof provider === 'string' ? provider.trim() : '';
+  return trimmed.length > 0 ? trimmed : 'aiostreams';
+}
+
+export function formatFallbackProviderLabel(providerId: string): string {
+  const trimmed = providerId.trim();
+  if (trimmed === 'aiostreams') return 'AIOStreams';
+  if (trimmed === 'openlist') return 'OpenList';
+  if (trimmed === 'direct_url') return 'Direct URL';
+  const words = trimmed
+    .split(/[_-]+/)
+    .filter((seg) => seg.length > 0)
+    .map((seg) => seg.charAt(0).toUpperCase() + seg.slice(1));
+  return words.length > 0 ? words.join(' ') : trimmed;
+}
+
+export function resolveProviderIconName(icon: string | null | undefined): string {
+  switch (icon) {
+    case 'sparkles':
+      return 'lucideSparkles';
+    case 'cloud':
+      return 'lucideCloud';
+    case 'link':
+      return 'lucideLink';
+    case 'folder':
+      return 'lucideFolder';
+    case 'globe':
+      return 'lucideGlobe';
+    default:
+      return 'lucideGlobe';
+  }
+}
+
+export function resolveProviderAccentBadgeClasses(accentToken: string | null | undefined): string {
+  switch (accentToken) {
+    case 'cyan':
+      return 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400';
+    case 'teal':
+      return 'bg-teal-500/15 text-teal-600 dark:text-teal-400';
+    case 'amber':
+      return 'bg-amber-500/15 text-amber-600 dark:text-amber-400';
+    case 'indigo':
+      return 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400';
+    default:
+      return 'bg-muted text-muted-foreground';
+  }
+}
+
+function resolveFallbackProviderIconKey(providerId: string): string {
+  if (providerId === 'aiostreams') return 'sparkles';
+  if (providerId === 'openlist') return 'cloud';
+  if (providerId === 'direct_url') return 'link';
+  return 'globe';
+}
+
+function resolveFallbackProviderAccentToken(providerId: string): string {
+  if (providerId === 'aiostreams') return 'cyan';
+  if (providerId === 'openlist') return 'teal';
+  if (providerId === 'direct_url') return 'amber';
+  return 'default';
+}
+
+export function resolveDownloadProviderBadge(
+  provider: DownloadSourceProvider | null | undefined,
+  providerMap?: ReadonlyMap<string, FulfillmentProviderDTO>,
+): DownloadProviderBadgeInfo | null {
+  const trimmed = typeof provider === 'string' ? provider.trim() : '';
+  if (!trimmed) return null;
+
+  const meta = providerMap?.get(trimmed);
+  if (meta) {
+    if (!meta.showBadge) return null;
+    return {
+      providerId: trimmed,
+      label: meta.shortLabel || meta.displayName || formatFallbackProviderLabel(trimmed),
+      iconName: resolveProviderIconName(meta.icon),
+      badgeClasses: resolveProviderAccentBadgeClasses(meta.accentToken),
+    };
+  }
+
+  return {
+    providerId: trimmed,
+    label: formatFallbackProviderLabel(trimmed),
+    iconName: resolveProviderIconName(resolveFallbackProviderIconKey(trimmed)),
+    badgeClasses: resolveProviderAccentBadgeClasses(resolveFallbackProviderAccentToken(trimmed)),
+  };
+}
+
 export function resolveDownloadProviderBadgeLabel(
   provider: DownloadSourceProvider | undefined,
-): 'OpenList' | 'Direct URL' | null {
-  if (provider === 'openlist') return 'OpenList';
-  if (provider === 'direct_url') return 'Direct URL';
-  return null;
+  providerMap?: ReadonlyMap<string, FulfillmentProviderDTO>,
+): string | null {
+  return resolveDownloadProviderBadge(provider, providerMap)?.label ?? null;
 }
 
-export function isDirectUrlDownload(dl: Pick<DownloadDTO, 'sourceProvider'>): boolean {
-  return dl.sourceProvider === 'direct_url';
+export function resolveDownloadRetryStrategy(
+  dl: Pick<DownloadDTO, 'sourceProvider'>,
+  providerMap?: ReadonlyMap<string, FulfillmentProviderDTO>,
+): ProviderRetryStrategy {
+  const id = normalizeDownloadSourceProvider(dl.sourceProvider);
+  const meta = providerMap?.get(id);
+  if (meta) return meta.retryStrategy;
+  if (id === 'direct_url') return 'fresh_url_required';
+  if (id === 'openlist') return 'auto_resolve_ref';
+  return 'auto_refetch_stream';
 }
 
-export function isOpenListDownload(dl: Pick<DownloadDTO, 'sourceProvider'>): boolean {
-  return dl.sourceProvider === 'openlist';
+export function resolveDownloadRetryButtonLabel(strategy: ProviderRetryStrategy): string {
+  switch (strategy) {
+    case 'fresh_url_required':
+      return 'Retry with Fresh URL';
+    case 'auto_resolve_ref':
+      return 'Retry (Re-resolve)';
+    case 'auto_refetch_stream':
+    default:
+      return 'Retry (Re-fetch URL)';
+  }
+}
+
+export function buildDownloadsProviderFilterOptions(
+  providers: readonly FulfillmentProviderDTO[],
+  activeDownloads: readonly Pick<DownloadDTO, 'sourceProvider'>[],
+  selectedProviderId?: string,
+): DownloadsProviderFilterOption[] {
+  const activeCounts = new Map<string, number>();
+  for (const dl of activeDownloads) {
+    const id = normalizeDownloadSourceProvider(dl.sourceProvider);
+    activeCounts.set(id, (activeCounts.get(id) ?? 0) + 1);
+  }
+
+  const orderedProviders = sortProvidersByOrder(providers);
+  const seen = new Set<string>();
+  const options: DownloadsProviderFilterOption[] = [];
+
+  for (const provider of orderedProviders) {
+    seen.add(provider.id);
+    options.push({
+      id: provider.id,
+      label: provider.shortLabel || provider.displayName || formatFallbackProviderLabel(provider.id),
+      iconName: resolveProviderIconName(provider.icon),
+      activeCount: activeCounts.get(provider.id) ?? 0,
+    });
+  }
+
+  const unknownIds = new Set<string>();
+  for (const id of activeCounts.keys()) {
+    if (!seen.has(id)) {
+      unknownIds.add(id);
+    }
+  }
+  if (selectedProviderId && selectedProviderId !== 'all' && !seen.has(selectedProviderId)) {
+    unknownIds.add(selectedProviderId);
+  }
+
+  for (const id of [...unknownIds].sort((a, b) => a.localeCompare(b))) {
+    options.push({
+      id,
+      label: formatFallbackProviderLabel(id),
+      iconName: resolveProviderIconName(resolveFallbackProviderIconKey(id)),
+      activeCount: activeCounts.get(id) ?? 0,
+    });
+  }
+
+  return options;
+}
+
+export function isDirectUrlDownload(
+  dl: Pick<DownloadDTO, 'sourceProvider'>,
+  providerMap?: ReadonlyMap<string, FulfillmentProviderDTO>,
+): boolean {
+  return resolveDownloadRetryStrategy(dl, providerMap) === 'fresh_url_required';
+}
+
+export function isOpenListDownload(
+  dl: Pick<DownloadDTO, 'sourceProvider'>,
+  providerMap?: ReadonlyMap<string, FulfillmentProviderDTO>,
+): boolean {
+  return resolveDownloadRetryStrategy(dl, providerMap) === 'auto_resolve_ref';
 }
 
 export function isUncategorizedDownload(dl: Pick<DownloadDTO, 'fileRole'>): boolean {

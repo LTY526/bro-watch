@@ -61,12 +61,13 @@ Normal users never receive stream manifest URLs, direct source URLs, host filesy
 
 Admins can initiate transfers directly from a title page (**Download**) or from **Requests → Fulfill**.
 
-### Multi-Source Fulfillment (AIOStreams, OpenList & Direct URLs)
-The Admin Source Picker supports three source tabs for both direct downloads from Title pages and Request fulfillment:
-- **AIOStreams:** Query configured stream manifests, filter by resolution/cache status, and run per-season auto-matching.
-- **OpenList:** Browse configured OpenList cloud drives (configured under **Settings → OpenList**) with breadcrumbs, refresh, role badges (`Video`, `Subtitle`, `Extra`), and multi-folder selection. OpenList access is strictly read-only.
-- **Direct URLs:** Paste one or more HTTP(S) links (`url` or `filename | url`) with optional shared headers (`User-Agent`, `Cookie`, `Referer`, or custom lines), toggle redirect pre-probing off for single-use/signed links, click **Probe URLs** on demand to inspect remote filenames/sizes, or select a container extension (`.mp4` / `.mkv`) for extensionless links.
-- **Shared Episode Mapper:** Selected OpenList or Direct URL files enter the Episode Mapper, where you can adjust `Season` and `Episode Offset`, switch any file between **Video**, **Subtitle** (with language tag; paired subtitles stage with their video, standalone subtitles install directly next to existing library videos), and **Uncategorized** (**Download to directory** with unrestricted file types or **Remove** from batch).
+### Dynamic Multi-Source Fulfillment (Providers)
+The Admin Source Picker dynamically renders a scrollable switcher containing only providers that are both **enabled** and **configured** under **Settings → Providers** (disabled or unconfigured providers are hidden automatically):
+- **AIOStreams (`stream_search`):** Query configured stream manifests, filter by resolution/cache status, run per-season auto-matching, and optionally attach OpenSubtitles sidecar subtitles (in-picker OpenSubtitles attachment is scoped to `stream_search` providers).
+- **OpenList & Remote Browsers (`remote_browser`):** Browse configured remote drive providers (such as OpenList mounted Baidu/Quark drives) with breadcrumbs, refresh, role badges (`Video`, `Subtitle`, `Extra`), and multi-folder selection. Remote browser access is strictly read-only.
+- **Direct URLs (`url_paste`):** Paste one or more HTTP(S) links (`url` or `filename | url`) with optional shared headers (`User-Agent`, `Cookie`, `Referer`, or custom lines), toggle redirect pre-probing off for single-use/signed links, click **Probe URLs** on demand to inspect remote filenames/sizes, or select a container extension (`.mp4` / `.mkv`) for extensionless links.
+- **Shared Episode Mapper:** Selected remote browser or Direct URL files enter the Episode Mapper, where you can adjust `Season` and `Episode Offset`, switch any file between **Video**, **Subtitle** (with language tag; paired subtitles stage with their video, standalone subtitles install directly next to existing library videos), and **Uncategorized** (**Download to directory** with unrestricted file types or **Remove** from batch).
+- **Zero-Provider Empty State:** If no providers are enabled and configured, Source Picker shows a direct link to **Admin → Settings → Providers**. When opened for a pending user request, **Mark Fulfilled Externally** and **Reject with Reason** remain available in-picker.
 
 ### Single Title or Episode Source Picker
 - Filter available HTTP streams by resolution, **Cached only** (enabled by default in Settings), or text search, and sort by addon order or file size.
@@ -90,9 +91,10 @@ When fulfilling or downloading multiple episodes:
 
 Admins monitor transfers in **Downloads (`/downloads`)** or from the topbar **Queue** slide-over sheet anywhere in the app:
 
-- **Active Queue:** Live SSE progress bars, transfer speed, ETA, and destination path, with **Pause**, **Resume**, and **Cancel** controls. Cancelling an active transfer stops `aria2c`, deletes its `.incomplete/<id>/` staging directory, and reverts any linked request item back to `pending`.
+- **Dynamic Provider Filter Bar:** Filter both **Active Queue** (client-side with live counts per provider while keeping the topbar Queue badge on the unfiltered active total) and **History** (server-side via `?sourceProvider=` with automatic page 1 reset) using the scrollable **All** + registered providers bar.
+- **Active Queue:** Live SSE progress bars, transfer speed, ETA, provider source badge, and destination path, with **Pause**, **Resume**, and **Cancel** controls. Cancelling an active transfer stops `aria2c`, deletes its `.incomplete/<id>/` staging directory, and reverts any linked request item back to `pending`.
 - **Pre-move validation:** Before moving a finished file into a media library, `bro-watch` verifies there is no remaining `.aria2` control file, checks container magic bytes (rejecting HTML/JSON/XML/text error pages), and validates file size. Failed validations stay quarantined and never enter your Jellyfin directories.
-- **History:** Displays completed, failed, and cancelled items along with **OpenList**, **Direct URL**, and **Extra** badges when applicable. Use **Retry (Re-fetch URL)** for AIOStreams or **Retry (Re-resolve)** for OpenList one-click retries; failed/cancelled **Direct URL** downloads open **Retry with Fresh URL** so you can paste a replacement link and optional headers. **Remove from History** deletes only the database history entry and never touches media files on disk.
+- **History:** Displays completed, failed, and cancelled items with uniform provider badges (for example **AIOStreams**, **OpenList**, **Direct URL**, or any registered/historical provider) plus an **Extra** badge for uncategorized files. Retry actions follow each provider's strategy: one-click **Retry (Re-fetch URL)** / **Retry (Re-resolve)** for auto-resolvable providers, or **Retry with Fresh URL** modal for providers requiring a replacement link and optional headers. **Remove from History** deletes only the database history entry and never touches media files on disk.
 
 ## Managing Users & Settings
 

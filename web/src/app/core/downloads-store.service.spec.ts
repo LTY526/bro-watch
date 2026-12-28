@@ -517,6 +517,12 @@ describe('DownloadsStoreService', () => {
     expect(store.requestsRevision() > initialReqRev).toBe(true);
     expect(store.downloadsHistoryRevision() > initialHistRev).toBe(true);
 
+    // download.queued also triggers downloadsHistoryRevision so retried items leave History promptly (V13)
+    const beforeQueuedHistRev = store.downloadsHistoryRevision();
+    es.emitEvent('download.queued', { downloadId: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(store.downloadsHistoryRevision() > beforeQueuedHistRev).toBe(true);
+
     const beforeReconnectReqRev = store.requestsRevision();
     const beforeReconnectHistRev = store.downloadsHistoryRevision();
 
