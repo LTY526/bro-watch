@@ -8,13 +8,14 @@ import { describe, expect, it } from 'bun:test';
 import { ApiError, ApiService } from '../../core/api.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
+  FulfillmentProviderDTO,
   MediaRootsResponse,
-  OpenListDownloadMode,
-  OpenListTestResult,
+  ProviderGlobalLimitsDTO,
+  ProvidersResponse,
   PublicSettings,
   SettingsResponse,
-  UpdateSettingsPayload,
 } from '../../core/models';
+import type { ProviderOverrideSummaryItem } from '../../core/provider-settings.utils';
 import type { LibraryRootDraft } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
 import { SettingsComponent } from './settings.component';
@@ -77,7 +78,144 @@ function makePublicSettings(overrides: Partial<PublicSettings> = {}): PublicSett
   };
 }
 
+function makeDefaultProviders(): FulfillmentProviderDTO[] {
+  return [
+    {
+      id: 'aiostreams',
+      displayName: 'AIOStreams',
+      shortLabel: 'AIOStreams',
+      description: 'Search cached debrid streams.',
+      icon: 'sparkles',
+      accentToken: 'cyan',
+      showBadge: true,
+      order: 10,
+      enabled: true,
+      configured: true,
+      uiKind: 'stream_search',
+      retryStrategy: 'auto_refetch_stream',
+      supportsTest: true,
+      endpoints: { browse: null, probe: null, test: '/api/providers/aiostreams/test' },
+      configSchema: [
+        {
+          key: 'manifestUrl',
+          label: 'Manifest URL',
+          type: 'url',
+          sensitive: true,
+          requiredWhenEnabled: true,
+          requiredForTest: true,
+          maxLength: 2048,
+        },
+        {
+          key: 'cachedOnlyDefault',
+          label: 'Prefer Cached Streams by Default',
+          type: 'boolean',
+          defaultValue: true,
+        },
+      ],
+      config: { cachedOnlyDefault: true },
+      secretFields: { manifestUrl: { hasValue: true, hint: 'addon.example.com' } },
+      downloadLimits: {
+        maxConcurrentDownloads: null,
+        maxSpeedLimit: null,
+        perFileSpeedLimit: null,
+        split: null,
+      },
+    },
+    {
+      id: 'openlist',
+      displayName: 'OpenList',
+      shortLabel: 'OpenList',
+      description: 'Browse mounted cloud drives.',
+      icon: 'cloud',
+      accentToken: 'teal',
+      showBadge: true,
+      order: 20,
+      enabled: true,
+      configured: true,
+      uiKind: 'remote_browser',
+      retryStrategy: 'auto_resolve_ref',
+      supportsTest: true,
+      endpoints: {
+        browse: '/api/providers/openlist/list',
+        probe: null,
+        test: '/api/providers/openlist/test',
+      },
+      configSchema: [
+        {
+          key: 'url',
+          label: 'Server URL',
+          type: 'url',
+          requiredWhenEnabled: true,
+          requiredForTest: true,
+          maxLength: 512,
+        },
+        {
+          key: 'token',
+          label: 'API Token',
+          type: 'secret',
+          sensitive: true,
+          maxLength: 512,
+        },
+        {
+          key: 'downloadMode',
+          label: 'Download Mode',
+          type: 'select',
+          defaultValue: 'proxy',
+          options: [
+            { value: 'proxy', label: 'Proxy (/p/)' },
+            { value: 'direct', label: 'Direct (raw_url)' },
+          ],
+        },
+      ],
+      config: { url: 'http://192.168.1.50:5244', downloadMode: 'proxy' },
+      secretFields: { token: { hasValue: true, hint: null } },
+      downloadLimits: {
+        maxConcurrentDownloads: 2,
+        maxSpeedLimit: '20M',
+        perFileSpeedLimit: null,
+        split: 4,
+      },
+    },
+    {
+      id: 'direct_url',
+      displayName: 'Direct URLs',
+      shortLabel: 'Direct URL',
+      description: 'Paste direct HTTP(S) media links.',
+      icon: 'link',
+      accentToken: 'amber',
+      showBadge: true,
+      order: 30,
+      enabled: true,
+      configured: true,
+      uiKind: 'url_paste',
+      retryStrategy: 'fresh_url_required',
+      supportsTest: false,
+      endpoints: { browse: null, probe: '/api/external/probe-urls', test: null },
+      configSchema: [],
+      config: {},
+      secretFields: {},
+      downloadLimits: {
+        maxConcurrentDownloads: null,
+        maxSpeedLimit: null,
+        perFileSpeedLimit: null,
+        split: null,
+      },
+    },
+  ];
+}
+
 interface InspectableSettings {
+  activeTab: () => string;
+  providers: () => FulfillmentProviderDTO[];
+  providersError: () => string | null;
+  configuredProvidersCount: () => number;
+  providerOverrides: () => ProviderOverrideSummaryItem[];
+  providerGlobalLimits: () => ProviderGlobalLimitsDTO | null;
+  focusedProviderId: () => string | null;
+  onTabActivated: (tab: string) => void;
+  onProviderUpdated: (updated: FulfillmentProviderDTO) => void;
+  jumpToProvider: (providerId: string) => void;
+  loadProviders: () => Promise<void>;
   detectedRoots: () => Array<{ path: string; exists: boolean; writable: boolean }>;
   mediaRootsMode: () => 'explicit' | 'dynamic';
   browseFilesystemAllowed: () => boolean;
@@ -99,26 +237,11 @@ interface InspectableSettings {
   refreshingJellyfin: () => boolean;
   refreshJellyfinLibrary: () => Promise<void>;
   settings: () => PublicSettings | null;
-  openlistEnabled: () => boolean;
-  openlistUrl: () => string;
-  openlistTokenInput: () => string;
-  clearOpenlistToken: () => boolean;
-  openlistDownloadMode: () => OpenListDownloadMode;
-  openlistError: () => string | null;
-  savingOpenlist: () => boolean;
-  testingOpenlist: () => boolean;
-  openlistTestResult: () => OpenListTestResult | null;
-  onOpenlistEnabledChange: (enabled: boolean) => void;
-  onOpenlistUrlInput: (event: Event) => void;
-  onOpenlistTokenInput: (event: Event) => void;
-  onClearOpenlistTokenToggle: (event: Event) => void;
-  selectOpenlistDownloadMode: (mode: OpenListDownloadMode) => void;
-  saveOpenlistSettings: () => Promise<void>;
-  testOpenlist: () => Promise<void>;
 }
 
 function createSettingsHarness(options: {
   initialSettings?: PublicSettings;
+  providersResponse?: ProvidersResponse | Error;
   rootsResponses: MediaRootsResponse[];
   postHandler?: (path: string, body: unknown) => Promise<unknown>;
 }) {
@@ -130,11 +253,27 @@ function createSettingsHarness(options: {
   let rootsIndex = 0;
   let currentSettings = options.initialSettings ?? makePublicSettings();
 
+  const defaultProvidersResponse: ProvidersResponse = {
+    providers: makeDefaultProviders(),
+    globalLimits: {
+      maxConcurrentDownloads: currentSettings.maxConcurrentDownloads,
+      downloadSpeedLimit: currentSettings.downloadSpeedLimit,
+      downloadPerFileSpeedLimit: currentSettings.downloadPerFileSpeedLimit ?? '0',
+      downloadSplit: currentSettings.downloadSplit,
+    },
+  };
+
   const mockApi: Partial<ApiService> = {
     async get<T>(path: string): Promise<T> {
       getCalls.push(path);
       if (path === '/api/settings') {
         return { settings: currentSettings } as T;
+      }
+      if (path === '/api/providers') {
+        if (options.providersResponse instanceof Error) {
+          throw options.providersResponse;
+        }
+        return (options.providersResponse ?? defaultProvidersResponse) as T;
       }
       if (path === '/api/files/roots') {
         const res =
@@ -153,24 +292,9 @@ function createSettingsHarness(options: {
     async put<T>(path: string, body: unknown): Promise<T> {
       if (path === '/api/settings') {
         putPayloads.push(body);
-        const patch = body as UpdateSettingsPayload;
-        let nextHasOpenlistToken = currentSettings.hasOpenlistToken;
-        if (patch.clearOpenlistToken) {
-          nextHasOpenlistToken = false;
-        } else if (typeof patch.openlistToken === 'string' && patch.openlistToken.trim().length > 0) {
-          nextHasOpenlistToken = true;
-        }
-        const nextOpenlistUrl =
-          patch.openlistUrl !== undefined
-            ? patch.openlistUrl
-              ? patch.openlistUrl.trim().replace(/\/+$/, '')
-              : null
-            : currentSettings.openlistUrl;
         currentSettings = {
           ...currentSettings,
           ...(body as Partial<PublicSettings>),
-          openlistUrl: nextOpenlistUrl,
-          hasOpenlistToken: nextHasOpenlistToken,
         };
         const res: SettingsResponse = { settings: currentSettings };
         return res as T;
@@ -241,7 +365,6 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
     expect(component.browseFilesystemAllowed()).toBe(true);
     expect(component.folderBrowseScope()).toBe('filesystem');
 
-    // Add via Browse Folder action
     component.openFolderBrowserForAdd();
     component.onLibraryRootFolderSelected('/media/rclone/movies');
 
@@ -254,7 +377,6 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
       },
     ]);
 
-    // Add empty row, then browse into it — blank label and default placeholder id auto-fill
     component.addEmptyRoot();
     component.openFolderBrowserForRow(1);
     component.onLibraryRootFolderSelected('/media/rclone/tv');
@@ -266,7 +388,6 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
       jellyfinPath: '',
     });
 
-    // Save refreshes GET /api/files/roots immediately
     const rootsCallsBeforeSave = getCalls.filter((p) => p === '/api/files/roots').length;
     await component.saveStorageSettings();
     const rootsCallsAfterSave = getCalls.filter((p) => p === '/api/files/roots').length;
@@ -310,6 +431,12 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
       downloadSplit: 8,
       downloadSpeedLimit: '0',
       downloadPerFileSpeedLimit: '0',
+    });
+    expect(component.providerGlobalLimits()).toEqual({
+      maxConcurrentDownloads: 6,
+      downloadSpeedLimit: '0',
+      downloadPerFileSpeedLimit: '0',
+      downloadSplit: 8,
     });
   });
 
@@ -373,188 +500,127 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
   });
 });
 
-function fakeInputEvent(value: string): Event {
-  return { target: { value } } as unknown as Event;
-}
+describe('SettingsComponent Dynamic Providers Tab & Downloader Overrides Summary (T02)', () => {
+  it('defaults to Providers tab, loads and sorts providers from GET /api/providers, and computes Per-Provider Overrides summary with jump links', async () => {
+    const unsortedProviders = [
+      ...makeDefaultProviders().reverse(),
+      {
+        id: 'synthetic_drive',
+        displayName: 'Synthetic Drive',
+        shortLabel: 'Synthetic',
+        description: 'Arbitrary 4th provider returned by GET /api/providers.',
+        icon: 'folder',
+        accentToken: 'indigo',
+        showBadge: true,
+        order: 40,
+        enabled: true,
+        configured: true,
+        uiKind: 'remote_browser' as const,
+        retryStrategy: 'auto_resolve_ref' as const,
+        supportsTest: true,
+        endpoints: {
+          browse: '/api/providers/synthetic_drive/list',
+          probe: null,
+          test: '/api/providers/synthetic_drive/test',
+        },
+        configSchema: [],
+        config: {},
+        secretFields: {},
+        downloadLimits: {
+          maxConcurrentDownloads: 1,
+          maxSpeedLimit: '15M',
+          perFileSpeedLimit: '0',
+          split: null,
+        },
+      },
+    ];
 
-function fakeCheckboxEvent(checked: boolean): Event {
-  return { target: { checked } } as unknown as Event;
-}
-
-describe('SettingsComponent OpenList Settings & Test Connection (T02)', () => {
-  it('hydrates OpenList fields from GET /api/settings, preserves saved token on blank save, and handles write-only set/clear transitions', async () => {
-    const { component, putPayloads, toastSuccesses } = createSettingsHarness({
-      initialSettings: makePublicSettings({
-        openlistEnabled: true,
-        openlistUrl: 'http://192.168.1.50:5244',
-        hasOpenlistToken: true,
-        openlistDownloadMode: 'proxy',
-      }),
+    const { component, getCalls } = createSettingsHarness({
+      providersResponse: {
+        providers: unsortedProviders,
+        globalLimits: {
+          maxConcurrentDownloads: 3,
+          downloadSpeedLimit: '50M',
+          downloadPerFileSpeedLimit: '25M',
+          downloadSplit: 16,
+        },
+      },
       rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
     });
 
+    expect(component.activeTab()).toBe('providers');
     await component.loadAll();
 
-    expect(component.openlistEnabled()).toBe(true);
-    expect(component.openlistUrl()).toBe('http://192.168.1.50:5244');
-    expect(component.openlistTokenInput()).toBe('');
-    expect(component.clearOpenlistToken()).toBe(false);
-    expect(component.openlistDownloadMode()).toBe('proxy');
+    expect(getCalls).toContain('/api/providers');
+    expect(component.providers().map((p) => p.id)).toEqual([
+      'aiostreams',
+      'openlist',
+      'direct_url',
+      'synthetic_drive',
+    ]);
+    expect(component.configuredProvidersCount()).toBe(4);
 
-    // Switch mode to direct without touching token -> blank token omitted, stored token preserved
-    component.selectOpenlistDownloadMode('direct');
-    component.onOpenlistUrlInput(fakeInputEvent('  http://192.168.1.50:5244/  '));
-    await component.saveOpenlistSettings();
+    // Only OpenList and Synthetic Drive have custom overrides
+    expect(component.providerOverrides()).toEqual([
+      {
+        id: 'openlist',
+        displayName: 'OpenList',
+        shortLabel: 'OpenList',
+        icon: 'cloud',
+        accentToken: 'teal',
+        enabled: true,
+        configured: true,
+        chips: ['Max 2 active', 'Total 20 MB/s', 'Split 4'],
+      },
+      {
+        id: 'synthetic_drive',
+        displayName: 'Synthetic Drive',
+        shortLabel: 'Synthetic',
+        icon: 'folder',
+        accentToken: 'indigo',
+        enabled: true,
+        configured: true,
+        chips: ['Max 1 active', 'Total 15 MB/s', 'Per-file Unlimited'],
+      },
+    ]);
 
-    expect(putPayloads.at(-1)).toEqual({
-      openlistEnabled: true,
-      openlistUrl: 'http://192.168.1.50:5244',
-      openlistDownloadMode: 'direct',
-    });
-    expect(component.settings()?.hasOpenlistToken).toBe(true);
-    expect(component.openlistDownloadMode()).toBe('direct');
-    expect(toastSuccesses).toContain('OpenList settings saved');
+    // Switching to Downloader tab and clicking jumpToProvider switches back to Providers and focuses that provider
+    component.onTabActivated('downloader');
+    expect(component.activeTab()).toBe('downloader');
+    expect(component.focusedProviderId()).toBeNull();
 
-    // Enter a token, then toggle Clear saved token -> input cleared and clearOpenlistToken sent exclusively
-    component.onOpenlistTokenInput(fakeInputEvent('temp-token'));
-    expect(component.openlistTokenInput()).toBe('temp-token');
-    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
-    expect(component.clearOpenlistToken()).toBe(true);
-    expect(component.openlistTokenInput()).toBe('');
+    component.jumpToProvider('synthetic_drive');
+    expect(component.activeTab()).toBe('providers');
+    expect(component.focusedProviderId()).toBe('synthetic_drive');
 
-    await component.saveOpenlistSettings();
-    expect(putPayloads.at(-1)).toEqual({
-      openlistEnabled: true,
-      openlistUrl: 'http://192.168.1.50:5244',
-      clearOpenlistToken: true,
-      openlistDownloadMode: 'direct',
-    });
-    expect(component.settings()?.hasOpenlistToken).toBe(false);
-    expect(component.clearOpenlistToken()).toBe(false);
-
-    // Typing a new token resets clearOpenlistToken and clears write-only input after save
-    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
-    component.onOpenlistTokenInput(fakeInputEvent('  alist-fresh-token  '));
-    expect(component.clearOpenlistToken()).toBe(false);
-
-    await component.saveOpenlistSettings();
-    expect(putPayloads.at(-1)).toEqual({
-      openlistEnabled: true,
-      openlistUrl: 'http://192.168.1.50:5244',
-      openlistToken: 'alist-fresh-token',
-      openlistDownloadMode: 'direct',
-    });
-    expect(component.settings()?.hasOpenlistToken).toBe(true);
-    expect(component.openlistTokenInput()).toBe('');
+    // Updating a provider in place updates the Per-Provider Overrides summary immediately
+    const updatedDirect = {
+      ...component.providers().find((p) => p.id === 'direct_url')!,
+      downloadLimits: {
+        maxConcurrentDownloads: 2,
+        maxSpeedLimit: '10M',
+        perFileSpeedLimit: null,
+        split: null,
+      },
+    };
+    component.onProviderUpdated(updatedDirect);
+    expect(component.providerOverrides().map((o) => o.id)).toEqual([
+      'openlist',
+      'direct_url',
+      'synthetic_drive',
+    ]);
   });
 
-  it('validates OpenList URL before calling PUT /api/settings or POST /api/settings/test-openlist', async () => {
-    const { component, putPayloads, postCalls } = createSettingsHarness({
+  it('keeps other Settings tabs usable when GET /api/providers fails and surfaces providersError cleanly', async () => {
+    const { component } = createSettingsHarness({
+      providersResponse: new ApiError('Providers registry unavailable', 503),
       rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
     });
 
     await component.loadAll();
 
-    // Enabling OpenList with blank URL fails client-side validation
-    component.onOpenlistEnabledChange(true);
-    await component.saveOpenlistSettings();
-    expect(component.openlistError()).toContain('OpenList Base URL is required');
-    expect(putPayloads.length).toBe(0);
-
-    // Invalid URL scheme fails both save and test without network calls
-    component.onOpenlistUrlInput(fakeInputEvent('ftp://192.168.1.50:5244'));
-    await component.saveOpenlistSettings();
-    expect(component.openlistError()).toContain('http:// or https://');
-    expect(putPayloads.length).toBe(0);
-
-    await component.testOpenlist();
-    expect(component.openlistError()).toContain('http:// or https://');
-    expect(postCalls.length).toBe(0);
-  });
-
-  it('calls POST /api/settings/test-openlist with unsaved draft overrides and renders drives or error', async () => {
-    let mode: 'ok' | 'fail' | 'throw' = 'ok';
-    const { component, postCalls } = createSettingsHarness({
-      initialSettings: makePublicSettings({
-        openlistEnabled: false,
-        openlistUrl: 'http://old.local:5244',
-        hasOpenlistToken: true,
-      }),
-      rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
-      postHandler: async (path) => {
-        if (path !== '/api/settings/test-openlist') {
-          throw new Error(`Unexpected POST ${path}`);
-        }
-        if (mode === 'ok') {
-          return {
-            ok: true,
-            drives: [
-              { name: 'baidu', path: '/baidu' },
-              { name: 'quark', path: '/quark' },
-            ],
-          } satisfies OpenListTestResult;
-        }
-        if (mode === 'fail') {
-          return {
-            ok: false,
-            error: 'OpenList authentication failed (HTTP 401)',
-          } satisfies OpenListTestResult;
-        }
-        throw new ApiError('OpenList unreachable', 502);
-      },
-    });
-
-    await component.loadAll();
-
-    // Test with unsaved URL + unsaved token
-    component.onOpenlistUrlInput(fakeInputEvent('http://192.168.1.50:5244/'));
-    component.onOpenlistTokenInput(fakeInputEvent('  draft-admin-token  '));
-    await component.testOpenlist();
-
-    expect(component.testingOpenlist()).toBe(false);
-    expect(postCalls.at(-1)).toEqual({
-      path: '/api/settings/test-openlist',
-      body: {
-        openlistUrl: 'http://192.168.1.50:5244',
-        openlistToken: 'draft-admin-token',
-      },
-    });
-    expect(component.openlistTestResult()).toEqual({
-      ok: true,
-      drives: [
-        { name: 'baidu', path: '/baidu' },
-        { name: 'quark', path: '/quark' },
-      ],
-    });
-
-    // Editing URL clears stale test result
-    component.onOpenlistUrlInput(fakeInputEvent('http://192.168.1.51:5244'));
-    expect(component.openlistTestResult()).toBeNull();
-
-    // Test with Clear saved token checked -> sends clearOpenlistToken: true and captures error result
-    mode = 'fail';
-    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
-    await component.testOpenlist();
-
-    expect(postCalls.at(-1)).toEqual({
-      path: '/api/settings/test-openlist',
-      body: {
-        openlistUrl: 'http://192.168.1.51:5244',
-        clearOpenlistToken: true,
-      },
-    });
-    expect(component.openlistTestResult()).toEqual({
-      ok: false,
-      error: 'OpenList authentication failed (HTTP 401)',
-    });
-
-    // Thrown ApiError is captured cleanly
-    mode = 'throw';
-    await component.testOpenlist();
-    expect(component.testingOpenlist()).toBe(false);
-    expect(component.openlistTestResult()).toEqual({
-      ok: false,
-      error: 'OpenList unreachable',
-    });
+    expect(component.settings() !== null).toBe(true);
+    expect(component.providers()).toEqual([]);
+    expect(component.providersError()).toBe('Providers registry unavailable');
   });
 });

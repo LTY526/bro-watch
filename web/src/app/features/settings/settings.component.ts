@@ -2,13 +2,13 @@ import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } 
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
+  lucideArrowUpRight,
   lucideBell,
   lucideBookOpen,
   lucideCheckCircle2,
   lucideChevronDown,
   lucideChevronUp,
   lucideClock,
-  lucideCloud,
   lucideCoins,
   lucideEyeOff,
   lucideFolder,
@@ -18,12 +18,14 @@ import {
   lucideInfo,
   lucideLanguages,
   lucideMail,
+  lucidePlug,
   lucidePlus,
   lucideRefreshCw,
   lucideRotateCcw,
   lucideSend,
   lucideServer,
   lucideShieldAlert,
+  lucideSlidersHorizontal,
   lucideSubtitles,
   lucideTag,
   lucideTrash2,
@@ -50,25 +52,29 @@ import type {
   EmailProviderId,
   EmailTestResult,
   FolderBrowseScope,
+  FulfillmentProviderDTO,
   JellyfinLibrariesResponse,
   JellyfinLibraryDTO,
   JellyfinTestResult,
-  ManifestTestResult,
   MediaRootInfo,
   MediaRootsMode,
   MediaRootsResponse,
   NotificationTargetDTO,
   NotificationTargetResponse,
   NotificationTargetsListResponse,
-  OpenListDownloadMode,
-  OpenListTestResult,
   OpenSubtitlesTestResult,
   OutboxJobDTO,
   OutboxListResponse,
   OutboxRetryResponse,
+  ProviderGlobalLimitsDTO,
+  ProvidersResponse,
   PublicSettings,
   SettingsResponse,
 } from '../../core/models';
+import {
+  buildProviderOverridesSummary,
+  sortProvidersByOrder,
+} from '../../core/provider-settings.utils';
 import {
   DEFAULT_ADMIN_DIGEST,
   DEFAULT_SUBTITLE_PREFERRED_LANGUAGES,
@@ -80,7 +86,6 @@ import {
   type LibraryRootDraft,
   type LibraryRootFolderTarget,
   type NotificationsSettingsDraft,
-  type OpenListDraft,
   type OpenSubtitlesDraft,
   type SpeedLimitUnit,
   type TestEmailDraft,
@@ -89,14 +94,10 @@ import {
   buildDownloaderUpdatePayload,
   buildJellyfinUpdatePayload,
   buildNotificationsSettingsUpdatePayload,
-  buildOpenListUpdatePayload,
   buildOpenSubtitlesUpdatePayload,
   buildStorageUpdatePayload,
-  buildStreamAddonUpdatePayload,
   buildTestEmailPayload,
   buildTestJellyfinPayload,
-  buildTestManifestPayload,
-  buildTestOpenListPayload,
   buildTestOpenSubtitlesPayload,
   clampDownloaderConcurrency,
   deriveLibraryRootLabelFromPath,
@@ -112,13 +113,12 @@ import {
   slugifyRootId,
   speedLimitToKbps,
   validateNotificationsSettingsDraft,
-  validateOpenListDraft,
   validateOpenSubtitlesDraft,
   validateTestEmailDraft,
-  validateTestOpenListDraft,
 } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
 import { FolderBrowserComponent } from '../title/folder-browser.component';
+import { ProviderSettingsComponent } from './provider-settings.component';
 
 type OutboxFilter = 'active' | 'dead' | 'all';
 type SettingsFolderBrowserTarget = { kind: 'closed' } | LibraryRootFolderTarget;
@@ -143,25 +143,28 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
     HlmTabsTrigger,
     HlmTabsContent,
     NgIcon,
+    ProviderSettingsComponent,
   ],
   viewProviders: [
     provideIcons({
+      lucideArrowUpRight,
       lucideBell,
       lucideBookOpen,
       lucideCheckCircle2,
       lucideChevronDown,
       lucideChevronUp,
       lucideClock,
-      lucideCloud,
       lucideAlertCircle,
       lucideCoins,
       lucideGlobe,
       lucideInfo,
       lucideLanguages,
       lucideMail,
+      lucidePlug,
       lucidePlus,
       lucideSend,
       lucideShieldAlert,
+      lucideSlidersHorizontal,
       lucideSubtitles,
       lucideTrash2,
       lucideRefreshCw,
@@ -182,7 +185,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
         <div>
           <h1 class="text-xl font-bold tracking-tight">Settings</h1>
           <p class="mt-0.5 text-sm text-muted-foreground">
-            Configure stream addon access, OpenList cloud drive, library storage mounts, media server refresh, OpenSubtitles, downloader options, request credits, notifications &amp; email, and background jobs.
+            Configure fulfillment providers, library storage mounts, media server refresh, OpenSubtitles, global downloader limits, request credits, notifications &amp; email, and background jobs.
           </p>
         </div>
         <button
@@ -211,14 +214,20 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
           Loading configuration…
         </section>
       } @else if (settings(); as s) {
-        <hlm-tabs tab="addon" class="space-y-4">
+        <hlm-tabs
+          [tab]="activeTab()"
+          (tabActivated)="onTabActivated($event)"
+          class="space-y-4"
+        >
           <div class="overflow-x-auto no-scrollbar pb-1">
             <hlm-tabs-list class="h-10 gap-1 p-1">
-              <button type="button" hlmTabsTrigger="addon" class="px-3 text-xs sm:text-sm">
-                Stream Addon
-              </button>
-              <button type="button" hlmTabsTrigger="openlist" class="px-3 text-xs sm:text-sm">
-                OpenList
+              <button type="button" hlmTabsTrigger="providers" class="px-3 text-xs sm:text-sm">
+                Providers
+                @if (providers().length > 0) {
+                  <span class="ml-1 rounded-full bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-muted-foreground">
+                    {{ configuredProvidersCount() }}/{{ providers().length }}
+                  </span>
+                }
               </button>
               <button type="button" hlmTabsTrigger="storage" class="px-3 text-xs sm:text-sm">
                 Storage &amp; Naming
@@ -249,398 +258,52 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             </hlm-tabs-list>
           </div>
 
-          <!-- TAB 1: Stream Addon (Manifest) -->
-          <section hlmTabsContent="addon" hlmCard class="gap-5 p-5">
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <h2 class="text-base font-semibold">Stream Addon (Manifest)</h2>
-                @if (s.hasAIOStreamsUrl) {
-                  <span
-                    hlmBadge
-                    variant="secondary"
-                    class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
-                  >
-                    CONFIGURED (WRITE-ONLY)
-                  </span>
-                } @else {
-                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
-                    NOT CONFIGURED
-                  </span>
-                }
-              </div>
-              @if (s.hasAIOStreamsUrl) {
-                <p class="text-xs text-muted-foreground">
-                  Configured:
-                  <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
-                    {{ s.aiostreamsHostHint || 'hidden host' }}
-                  </code>
-                  — stored manifest URL is write-only and never returned to the browser.
-                </p>
-              } @else {
-                <p class="text-xs text-muted-foreground">
-                  Enter an HTTP(S) stream addon manifest URL.
-                </p>
-              }
-            </div>
-
-            <div class="space-y-2">
-              <label for="manifest-url-input" class="block text-xs font-medium text-foreground">
-                {{ s.hasAIOStreamsUrl ? 'Replace Manifest URL (leave blank to keep stored secret)' : 'Manifest URL' }}
-              </label>
-              <input
-                hlmInput
-                id="manifest-url-input"
-                type="password"
-                autocomplete="off"
-                class="w-full font-mono text-xs"
-                [placeholder]="
-                  s.hasAIOStreamsUrl
-                    ? 'Leave blank to keep existing manifest URL'
-                    : 'https://addon.example.com/manifest.json'
-                "
-                [disabled]="clearManifestUrl()"
-                [value]="manifestUrlInput()"
-                (input)="onManifestUrlInput($event)"
-              />
-
-              @if (s.hasAIOStreamsUrl) {
-                <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    class="h-4 w-4 rounded border-border accent-cyan-500"
-                    [checked]="clearManifestUrl()"
-                    (change)="onClearManifestToggle($event)"
-                  />
-                  <span>Clear stored manifest URL on save</span>
-                </label>
-              }
-            </div>
-
-            <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
-              <div>
-                <div class="text-sm font-medium">Cached-Only Filter Default</div>
-                <p class="text-xs text-muted-foreground">
-                  Default the stream source picker to show immediately available cached streams first.
-                </p>
-              </div>
-              <hlm-switch
-                aria-label="Toggle default cached-only filter"
-                [checked]="cachedOnlyDefault()"
-                (checkedChange)="cachedOnlyDefault.set($event)"
-              />
-            </div>
-
-            @if (manifestTestResult(); as result) {
-              @if (result.ok) {
-                <div hlmAlert class="border-emerald-500/40 bg-emerald-500/10">
-                  <ng-icon name="lucideCheckCircle2" size="16" class="text-emerald-500" />
-                  <h3 hlmAlertTitle>Manifest verified</h3>
-                  <p hlmAlertDescription class="text-xs">
-                    {{ result.addonName || 'Stream Addon' }}
-                    @if (result.version) {
-                      <span>v{{ result.version }}</span>
-                    }
-                    @if (result.hostHint) {
-                      <span> · {{ result.hostHint }}</span>
-                    }
-                    @if (result.resources?.length) {
-                      <span> · Resources: {{ result.resources!.join(', ') }}</span>
-                    }
+          <!-- TAB 1: Dynamic Fulfillment Providers -->
+          <div hlmTabsContent="providers" class="space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-4 py-3">
+              <div class="flex items-start gap-2.5">
+                <ng-icon name="lucidePlug" size="16" class="accent-text mt-0.5 shrink-0" />
+                <div>
+                  <div class="text-sm font-semibold text-foreground">Fulfillment Providers</div>
+                  <p class="text-xs text-muted-foreground">
+                    Enable or disable registered providers, configure write-only credentials, test connections, and set per-provider download limits.
                   </p>
                 </div>
-              } @else {
-                <div hlmAlert variant="destructive">
-                  <ng-icon name="lucideAlertCircle" size="16" />
-                  <h3 hlmAlertTitle>Manifest test failed</h3>
-                  <p hlmAlertDescription class="text-xs">
-                    {{ result.error || 'Unable to verify manifest.' }}
-                  </p>
-                </div>
-              }
-            }
-
-            <div class="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                hlmBtn
-                type="button"
-                [disabled]="savingAddon()"
-                (click)="saveAddonSettings()"
-              >
-                {{ savingAddon() ? 'Saving…' : 'Save Stream Addon' }}
-              </button>
+              </div>
               <button
                 hlmBtn
                 type="button"
                 variant="outline"
-                [disabled]="testingManifest() || (!manifestUrlInput().trim() && !s.hasAIOStreamsUrl)"
-                (click)="testManifest()"
+                size="xs"
+                [disabled]="loadingProviders()"
+                (click)="loadProviders()"
               >
-                {{ testingManifest() ? 'Testing…' : 'Test Manifest' }}
+                <ng-icon name="lucideRefreshCw" size="12" [class.animate-spin]="loadingProviders()" />
+                Refresh Providers
               </button>
-              <span class="text-[11px] text-muted-foreground">
-                Tests your unsaved input (or the stored secret if blank) without saving.
-              </span>
-            </div>
-          </section>
-
-          <!-- TAB 2: OpenList Cloud Drive -->
-          <section hlmTabsContent="openlist" hlmCard class="gap-5 p-5">
-            <div class="space-y-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <ng-icon name="lucideCloud" size="17" class="accent-text" />
-                <h2 class="text-base font-semibold">OpenList Cloud Drive</h2>
-                @if (s.openlistEnabled && s.openlistUrl) {
-                  <span
-                    hlmBadge
-                    variant="secondary"
-                    class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
-                  >
-                    ENABLED
-                  </span>
-                } @else if (s.openlistUrl || s.hasOpenlistToken) {
-                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
-                    CONFIGURED (DISABLED)
-                  </span>
-                } @else {
-                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
-                    NOT CONFIGURED
-                  </span>
-                }
-              </div>
-              <p class="text-xs text-muted-foreground">
-                Connect your OpenList instance to browse mounted cloud drives (such as Baidu Netdisk or Quark) and resolve downloads lazily at dispatch time.
-              </p>
             </div>
 
-            @if (openlistError()) {
+            @if (providersError()) {
               <div hlmAlert variant="destructive">
                 <ng-icon name="lucideAlertCircle" size="16" />
-                <p hlmAlertDescription class="text-xs">{{ openlistError() }}</p>
+                <h2 hlmAlertTitle>Failed to load providers</h2>
+                <p hlmAlertDescription class="text-xs">{{ providersError() }}</p>
               </div>
-            }
-
-            <div class="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/30 px-4 py-3">
-              <div>
-                <div class="text-sm font-semibold">Enable OpenList Integration</div>
-                <p class="text-xs text-muted-foreground">
-                  Allow admins to browse OpenList folders and fulfill movies or TV shows from mounted cloud drives.
-                </p>
-              </div>
-              <hlm-switch
-                aria-label="Toggle OpenList integration"
-                [checked]="openlistEnabled()"
-                (checkedChange)="onOpenlistEnabledChange($event)"
-              />
-            </div>
-
-            <div class="space-y-1.5">
-              <label for="openlist-url" class="block text-xs font-medium text-foreground">
-                OpenList Base URL
-              </label>
-              <input
-                hlmInput
-                id="openlist-url"
-                type="url"
-                placeholder="http://192.168.1.50:5244"
-                class="w-full font-mono text-xs"
-                [value]="openlistUrl()"
-                (input)="onOpenlistUrlInput($event)"
-              />
-              <p class="text-[11px] text-muted-foreground">
-                Use an <code class="font-mono text-foreground">http://</code> or
-                <code class="font-mono text-foreground">https://</code> base URL reachable by the server (trailing slashes are trimmed automatically).
-              </p>
-            </div>
-
-            <div class="space-y-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <label for="openlist-token" class="text-xs font-medium text-foreground">
-                  OpenList Admin Token
-                </label>
-                @if (s.hasOpenlistToken) {
-                  <span
-                    hlmBadge
-                    variant="secondary"
-                    class="bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
-                  >
-                    Configured
-                  </span>
-                } @else {
-                  <span hlmBadge variant="secondary" class="font-mono text-[10px]">
-                    Not set
-                  </span>
-                }
-              </div>
-              <input
-                hlmInput
-                id="openlist-token"
-                type="password"
-                autocomplete="off"
-                class="w-full font-mono text-xs"
-                [placeholder]="
-                  s.hasOpenlistToken
-                    ? 'Leave blank to keep saved Admin Token'
-                    : 'Paste static OpenList Admin Token'
-                "
-                [disabled]="clearOpenlistToken()"
-                [value]="openlistTokenInput()"
-                (input)="onOpenlistTokenInput($event)"
-              />
-              <p class="text-[11px] text-muted-foreground">
-                Static token from OpenList Admin Settings (write-only; never returned to the browser).
-              </p>
-
-              @if (s.hasOpenlistToken) {
-                <label class="inline-flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    class="h-4 w-4 rounded border-border accent-cyan-500"
-                    [checked]="clearOpenlistToken()"
-                    (change)="onClearOpenlistTokenToggle($event)"
-                  />
-                  <span>Clear saved token</span>
-                </label>
-              }
-            </div>
-
-            <div class="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
-              <div class="space-y-0.5">
-                <h3 class="text-sm font-semibold text-foreground">Download Mode</h3>
-                <p class="text-xs text-muted-foreground">
-                  Choose how <code class="font-mono text-foreground">aria2c</code> fetches files resolved from OpenList.
-                </p>
-              </div>
-
-              <div class="grid gap-3 sm:grid-cols-2" role="radiogroup" aria-label="OpenList download mode">
-                <label
-                  class="flex cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-3 transition-colors"
-                  [class]="
-                    openlistDownloadMode() === 'proxy'
-                      ? 'border-cyan-500/60 bg-cyan-500/10'
-                      : 'border-border bg-background/60 hover:bg-muted/40'
-                  "
-                >
-                  <input
-                    type="radio"
-                    name="openlist-download-mode"
-                    value="proxy"
-                    class="mt-0.5 h-4 w-4 border-border accent-cyan-500"
-                    [checked]="openlistDownloadMode() === 'proxy'"
-                    (change)="selectOpenlistDownloadMode('proxy')"
-                  />
-                  <div class="min-w-0 space-y-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="text-xs font-semibold text-foreground">Local Proxy</span>
-                      <span
-                        hlmBadge
-                        variant="secondary"
-                        class="bg-cyan-500/15 font-mono text-[10px] text-cyan-700 dark:text-cyan-300"
-                      >
-                        DEFAULT
-                      </span>
-                    </div>
-                    <p class="text-[11px] text-muted-foreground">
-                      Stream through <code class="font-mono text-foreground">/p/&lt;path&gt;?sign=…</code> over localhost or Docker networking to shield downloads from provider header rules.
-                    </p>
-                  </div>
-                </label>
-
-                <label
-                  class="flex cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-3 transition-colors"
-                  [class]="
-                    openlistDownloadMode() === 'direct'
-                      ? 'border-cyan-500/60 bg-cyan-500/10'
-                      : 'border-border bg-background/60 hover:bg-muted/40'
-                  "
-                >
-                  <input
-                    type="radio"
-                    name="openlist-download-mode"
-                    value="direct"
-                    class="mt-0.5 h-4 w-4 border-border accent-cyan-500"
-                    [checked]="openlistDownloadMode() === 'direct'"
-                    (change)="selectOpenlistDownloadMode('direct')"
-                  />
-                  <div class="min-w-0 space-y-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="text-xs font-semibold text-foreground">Direct URL</span>
-                      <span hlmBadge variant="secondary" class="font-mono text-[10px]">
-                        DIRECT
-                      </span>
-                    </div>
-                    <p class="text-[11px] text-muted-foreground">
-                      Download directly from OpenList's resolved <code class="font-mono text-foreground">raw_url</code> and provider headers when direct 302 transfers are faster.
-                    </p>
-                  </div>
-                </label>
-              </div>
-            </div>
-
-            @if (openlistTestResult(); as result) {
-              @if (result.ok) {
-                <div hlmAlert class="border-emerald-500/40 bg-emerald-500/10">
-                  <ng-icon name="lucideCheckCircle2" size="16" class="text-emerald-500" />
-                  <h3 hlmAlertTitle>Connected to OpenList</h3>
-                  <div hlmAlertDescription class="space-y-2 text-xs">
-                    @if (result.drives && result.drives.length > 0) {
-                      <p>
-                        Discovered {{ result.drives.length }} mounted
-                        {{ result.drives.length === 1 ? 'drive' : 'drives' }}:
-                      </p>
-                      <div class="flex flex-wrap gap-1.5">
-                        @for (drive of result.drives; track drive.path) {
-                          <span
-                            hlmBadge
-                            variant="secondary"
-                            class="inline-flex items-center gap-1.5 bg-background/70 px-2.5 py-1 font-mono text-[11px] text-foreground"
-                          >
-                            <ng-icon name="lucideHardDrive" size="12" class="text-emerald-500" />
-                            <span>{{ drive.path }}</span>
-                          </span>
-                        }
-                      </div>
-                    } @else {
-                      <p>
-                        Connected successfully, but no mounted drives were found at
-                        <code class="font-mono text-foreground">/</code>.
-                      </p>
-                    }
-                  </div>
-                </div>
-              } @else {
-                <div hlmAlert variant="destructive">
-                  <ng-icon name="lucideAlertCircle" size="16" />
-                  <h3 hlmAlertTitle>OpenList connection failed</h3>
-                  <p hlmAlertDescription class="text-xs">
-                    {{ result.error || 'Could not reach OpenList server.' }}
-                  </p>
-                </div>
+            } @else if (providers().length === 0) {
+              <section hlmCard class="p-6 text-center text-xs text-muted-foreground">
+                No fulfillment providers are registered on the server.
+              </section>
+            } @else {
+              @for (provider of providers(); track provider.id) {
+                <app-provider-settings
+                  [provider]="provider"
+                  [globalLimits]="providerGlobalLimits()"
+                  [highlighted]="focusedProviderId() === provider.id"
+                  (providerUpdated)="onProviderUpdated($event)"
+                />
               }
             }
-
-            <div class="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                hlmBtn
-                type="button"
-                [disabled]="savingOpenlist()"
-                (click)="saveOpenlistSettings()"
-              >
-                {{ savingOpenlist() ? 'Saving…' : 'Save OpenList Settings' }}
-              </button>
-              <button
-                hlmBtn
-                type="button"
-                variant="outline"
-                [disabled]="testingOpenlist() || !openlistUrl().trim()"
-                (click)="testOpenlist()"
-              >
-                {{ testingOpenlist() ? 'Testing…' : 'Test Connection' }}
-              </button>
-              <span class="text-[11px] text-muted-foreground">
-                Tests your unsaved URL and token (or saved token if blank) without saving.
-              </span>
-            </div>
-          </section>
+          </div>
 
           <!-- TAB 3: Storage & Naming -->
           <section hlmTabsContent="storage" hlmCard class="gap-5 p-5">
@@ -1508,12 +1171,21 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             </div>
           </section>
 
-          <!-- TAB 5: Downloader -->
+          <!-- TAB 4: Downloader -->
           <section hlmTabsContent="downloader" hlmCard class="gap-5 p-5">
-            <div>
-              <h2 class="text-base font-semibold">Downloader Engine</h2>
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-base font-semibold">Downloader Engine</h2>
+                <span
+                  hlmBadge
+                  variant="secondary"
+                  class="accent-tint-bg accent-text font-mono text-[10px]"
+                >
+                  GLOBAL TOTALS
+                </span>
+              </div>
               <p class="text-xs text-muted-foreground">
-                Tune concurrent transfer limits, per-file connection splitting, and bandwidth throttling.
+                Configure hard global ceilings shared across all fulfillment providers. Per-provider overrides are edited inside each provider in the <strong>Providers</strong> tab.
               </p>
             </div>
 
@@ -1527,9 +1199,9 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             <!-- Concurrency & Connections (Sliders + Number Inputs) -->
             <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
               <div class="space-y-0.5">
-                <h3 class="text-sm font-semibold text-foreground">Concurrency &amp; Connections</h3>
+                <h3 class="text-sm font-semibold text-foreground">Global Concurrency &amp; Default Connections</h3>
                 <p class="text-xs text-muted-foreground">
-                  Control how many downloads run simultaneously and how many parallel connections each file uses ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }}).
+                  Set the global total active download ceiling and default per-file connection splitting ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }}).
                 </p>
               </div>
 
@@ -1537,7 +1209,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               <div class="space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <label for="dl-concurrent" class="text-xs font-medium text-foreground">
-                    Max Concurrent Downloads ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }})
+                    Global Total Max Concurrent Downloads ({{ minDownloaderConcurrency }}–{{ maxDownloaderConcurrency }})
                   </label>
                   <span
                     hlmBadge
@@ -1649,9 +1321,9 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
             <!-- Speed Limits (Sliders + Optional Number Inputs) -->
             <div class="space-y-4 rounded-xl border border-border bg-muted/20 p-4">
               <div class="space-y-0.5">
-                <h3 class="text-sm font-semibold text-foreground">Bandwidth Limits</h3>
+                <h3 class="text-sm font-semibold text-foreground">Global Bandwidth Limits</h3>
                 <p class="text-xs text-muted-foreground">
-                  Changes apply immediately to ongoing and queued downloads. Set to <code class="font-mono text-foreground">0</code> for unlimited.
+                  Changes apply immediately to ongoing and queued downloads. Global Total Max Speed always caps combined throughput across all providers. Set to <code class="font-mono text-foreground">0</code> for unlimited.
                 </p>
               </div>
 
@@ -1659,7 +1331,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               <div class="space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <label for="dl-per-file-speed-input" class="text-xs font-medium text-foreground">
-                    Individual Max Speed (per download)
+                    Global Default Individual Max Speed (per download)
                   </label>
                   <span
                     hlmBadge
@@ -1731,7 +1403,7 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
               <div class="space-y-2 border-t border-border/60 pt-3.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <label for="dl-total-speed-input" class="text-xs font-medium text-foreground">
-                    Total Max Speed (all downloads combined)
+                    Global Total Max Speed (hard ceiling across all providers)
                   </label>
                   <span
                     hlmBadge
@@ -1816,8 +1488,86 @@ const SPEED_LIMIT_PATTERN = /^(0|[1-9]\d*[KMG]?)$/i;
                 [disabled]="savingDownloader()"
                 (click)="saveDownloaderSettings()"
               >
-                {{ savingDownloader() ? 'Saving…' : 'Save Downloader Settings' }}
+                {{ savingDownloader() ? 'Saving…' : 'Save Global Downloader Settings' }}
               </button>
+            </div>
+
+            <!-- Read-Only Per-Provider Overrides Summary -->
+            <div class="space-y-3 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <ng-icon name="lucideSlidersHorizontal" size="14" class="text-muted-foreground" />
+                    <h3 class="text-sm font-semibold text-foreground">Per-Provider Overrides</h3>
+                    <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                      {{
+                        providerOverrides().length > 0
+                          ? providerOverrides().length + ' CUSTOM'
+                          : 'ALL INHERITING'
+                      }}
+                    </span>
+                  </div>
+                  <p class="text-xs text-muted-foreground">
+                    Read-only summary of providers with custom concurrency, bandwidth, or split overrides. Global Totals above remain the hard ceiling.
+                  </p>
+                </div>
+                <button
+                  hlmBtn
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  (click)="onTabActivated('providers')"
+                >
+                  Open Providers Tab
+                  <ng-icon name="lucideArrowUpRight" size="12" />
+                </button>
+              </div>
+
+              @if (providerOverrides().length === 0) {
+                <div class="rounded-lg border border-dashed border-border bg-background/50 px-3.5 py-3 text-xs text-muted-foreground">
+                  No per-provider overrides configured. Every provider currently inherits the Global Totals above.
+                </div>
+              } @else {
+                <div class="space-y-2">
+                  @for (overrideItem of providerOverrides(); track overrideItem.id) {
+                    <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3.5 py-2.5">
+                      <div class="min-w-0 flex-1 space-y-1.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                          <span class="text-xs font-semibold text-foreground">
+                            {{ overrideItem.displayName }}
+                          </span>
+                          @if (!overrideItem.enabled) {
+                            <span hlmBadge variant="secondary" class="font-mono text-[10px]">
+                              DISABLED
+                            </span>
+                          }
+                        </div>
+                        <div class="flex flex-wrap gap-1.5">
+                          @for (chip of overrideItem.chips; track chip) {
+                            <span
+                              hlmBadge
+                              variant="secondary"
+                              class="font-mono text-[10.5px]"
+                            >
+                              {{ chip }}
+                            </span>
+                          }
+                        </div>
+                      </div>
+                      <button
+                        hlmBtn
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        (click)="jumpToProvider(overrideItem.id)"
+                      >
+                        Edit in Providers
+                        <ng-icon name="lucideArrowUpRight" size="12" />
+                      </button>
+                    </div>
+                  }
+                </div>
+              }
             </div>
           </section>
 
@@ -2934,24 +2684,32 @@ export class SettingsComponent implements OnInit {
   protected readonly loading = signal<boolean>(false);
   protected readonly loadError = signal<string | null>(null);
 
-  // Stream Addon form state (write-only secret)
-  protected readonly manifestUrlInput = signal<string>('');
-  protected readonly clearManifestUrl = signal<boolean>(false);
-  protected readonly cachedOnlyDefault = signal<boolean>(true);
-  protected readonly savingAddon = signal<boolean>(false);
-  protected readonly testingManifest = signal<boolean>(false);
-  protected readonly manifestTestResult = signal<ManifestTestResult | null>(null);
+  // Active tab & dynamic Providers state
+  protected readonly activeTab = signal<string>('providers');
+  protected readonly providers = signal<FulfillmentProviderDTO[]>([]);
+  protected readonly providersGlobalLimitsFromApi = signal<ProviderGlobalLimitsDTO | null>(null);
+  protected readonly loadingProviders = signal<boolean>(false);
+  protected readonly providersError = signal<string | null>(null);
+  protected readonly focusedProviderId = signal<string | null>(null);
 
-  // OpenList form state (write-only static Admin Token)
-  protected readonly openlistEnabled = signal<boolean>(false);
-  protected readonly openlistUrl = signal<string>('');
-  protected readonly openlistTokenInput = signal<string>('');
-  protected readonly clearOpenlistToken = signal<boolean>(false);
-  protected readonly openlistDownloadMode = signal<OpenListDownloadMode>('proxy');
-  protected readonly openlistError = signal<string | null>(null);
-  protected readonly savingOpenlist = signal<boolean>(false);
-  protected readonly testingOpenlist = signal<boolean>(false);
-  protected readonly openlistTestResult = signal<OpenListTestResult | null>(null);
+  protected readonly configuredProvidersCount = computed(
+    () => this.providers().filter((p) => p.enabled && p.configured).length,
+  );
+  protected readonly providerOverrides = computed(() =>
+    buildProviderOverridesSummary(this.providers()),
+  );
+  protected readonly providerGlobalLimits = computed<ProviderGlobalLimitsDTO | null>(() => {
+    const s = this.settings();
+    if (s) {
+      return {
+        maxConcurrentDownloads: s.maxConcurrentDownloads,
+        downloadSpeedLimit: s.downloadSpeedLimit,
+        downloadPerFileSpeedLimit: s.downloadPerFileSpeedLimit ?? '0',
+        downloadSplit: s.downloadSplit,
+      };
+    }
+    return this.providersGlobalLimitsFromApi();
+  });
 
   // Storage & Naming state
   protected readonly jellyfinNamingEnabled = signal<boolean>(true);
@@ -3118,10 +2876,18 @@ export class SettingsComponent implements OnInit {
   protected async loadAll(): Promise<void> {
     this.loading.set(true);
     this.loadError.set(null);
+    this.providersError.set(null);
 
     try {
-      const [settingsRes, rootsRes, targetsRes] = await Promise.all([
+      const [settingsRes, providersRes, rootsRes, targetsRes] = await Promise.all([
         this.api.get<SettingsResponse>('/api/settings'),
+        this.api
+          .get<ProvidersResponse>('/api/providers')
+          .then((res) => ({ ok: true as const, res }))
+          .catch((err: unknown) => ({
+            ok: false as const,
+            error: err instanceof ApiError ? err.message : 'Unable to load providers.',
+          })),
         this.api
           .get<MediaRootsResponse>('/api/files/roots')
           .catch(
@@ -3139,6 +2905,12 @@ export class SettingsComponent implements OnInit {
       ]);
 
       this.hydrateFromPublicSettings(settingsRes.settings);
+      if (providersRes.ok) {
+        this.providers.set(sortProvidersByOrder(providersRes.res.providers));
+        this.providersGlobalLimitsFromApi.set(providersRes.res.globalLimits);
+      } else {
+        this.providersError.set(providersRes.error);
+      }
       this.applyMediaRootsResponse(rootsRes);
       this.myAdminEmailTargets.set(targetsRes.targets);
       await this.loadOutbox();
@@ -3149,152 +2921,50 @@ export class SettingsComponent implements OnInit {
     }
   }
 
-  protected onManifestUrlInput(event: Event): void {
-    const val = this.asInputValue(event);
-    this.manifestUrlInput.set(val);
-    if (val.trim().length > 0) {
-      this.clearManifestUrl.set(false);
-    }
-    this.manifestTestResult.set(null);
-  }
-
-  protected onClearManifestToggle(event: Event): void {
-    const checked = (event.target as HTMLInputElement).checked;
-    this.clearManifestUrl.set(checked);
-    if (checked) {
-      this.manifestUrlInput.set('');
-    }
-  }
-
-  protected async saveAddonSettings(): Promise<void> {
-    this.savingAddon.set(true);
+  protected async loadProviders(): Promise<void> {
+    this.loadingProviders.set(true);
+    this.providersError.set(null);
     try {
-      const payload = buildStreamAddonUpdatePayload({
-        manifestUrlInput: this.manifestUrlInput(),
-        clearManifestUrl: this.clearManifestUrl(),
-        cachedOnlyDefault: this.cachedOnlyDefault(),
+      const res = await this.api.get<ProvidersResponse>('/api/providers');
+      this.providers.set(sortProvidersByOrder(res.providers));
+      this.providersGlobalLimitsFromApi.set(res.globalLimits);
+    } catch (err) {
+      this.providersError.set(
+        err instanceof ApiError ? err.message : 'Unable to load providers.',
+      );
+    } finally {
+      this.loadingProviders.set(false);
+    }
+  }
+
+  protected onTabActivated(tab: string): void {
+    this.activeTab.set(tab);
+    if (tab !== 'providers') {
+      this.focusedProviderId.set(null);
+    }
+  }
+
+  protected onProviderUpdated(updated: FulfillmentProviderDTO): void {
+    this.providers.update((list) => {
+      const exists = list.some((item) => item.id === updated.id);
+      const next = exists
+        ? list.map((item) => (item.id === updated.id ? updated : item))
+        : [...list, updated];
+      return sortProvidersByOrder(next);
+    });
+  }
+
+  protected jumpToProvider(providerId: string): void {
+    this.activeTab.set('providers');
+    this.focusedProviderId.set(providerId);
+    if (typeof document !== 'undefined') {
+      queueMicrotask(() => {
+        const el = document.getElementById(`provider-card-${providerId}`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          el.focus({ preventScroll: true });
+        }
       });
-      const res = await this.api.put<SettingsResponse>('/api/settings', payload);
-      this.hydrateFromPublicSettings(res.settings);
-      this.toast.success('Stream addon settings saved');
-    } catch (err) {
-      this.toast.error(err instanceof ApiError ? err.message : 'Failed to save stream addon settings');
-    } finally {
-      this.savingAddon.set(false);
-    }
-  }
-
-  protected async testManifest(): Promise<void> {
-    this.testingManifest.set(true);
-    this.manifestTestResult.set(null);
-    try {
-      const payload = buildTestManifestPayload(this.manifestUrlInput());
-      const res = await this.api.post<ManifestTestResult>('/api/settings/test-aiostreams', payload);
-      this.manifestTestResult.set(res);
-    } catch (err) {
-      this.manifestTestResult.set({
-        ok: false,
-        error: err instanceof ApiError ? err.message : 'Manifest test request failed.',
-      });
-    } finally {
-      this.testingManifest.set(false);
-    }
-  }
-
-  protected onOpenlistEnabledChange(enabled: boolean): void {
-    this.openlistEnabled.set(enabled);
-    this.openlistError.set(null);
-  }
-
-  protected onOpenlistUrlInput(event: Event): void {
-    this.openlistUrl.set(this.asInputValue(event));
-    this.openlistError.set(null);
-    this.openlistTestResult.set(null);
-  }
-
-  protected onOpenlistTokenInput(event: Event): void {
-    const val = this.asInputValue(event);
-    this.openlistTokenInput.set(val);
-    if (val.trim().length > 0) {
-      this.clearOpenlistToken.set(false);
-    }
-    this.openlistError.set(null);
-    this.openlistTestResult.set(null);
-  }
-
-  protected onClearOpenlistTokenToggle(event: Event): void {
-    const checked = (event.target as HTMLInputElement).checked;
-    this.clearOpenlistToken.set(checked);
-    if (checked) {
-      this.openlistTokenInput.set('');
-    }
-    this.openlistError.set(null);
-    this.openlistTestResult.set(null);
-  }
-
-  protected selectOpenlistDownloadMode(mode: OpenListDownloadMode): void {
-    this.openlistDownloadMode.set(mode === 'direct' ? 'direct' : 'proxy');
-    this.openlistError.set(null);
-  }
-
-  protected async saveOpenlistSettings(): Promise<void> {
-    this.openlistError.set(null);
-    const draft: OpenListDraft = {
-      openlistEnabled: this.openlistEnabled(),
-      openlistUrl: this.openlistUrl(),
-      tokenInput: this.openlistTokenInput(),
-      clearToken: this.clearOpenlistToken(),
-      openlistDownloadMode: this.openlistDownloadMode(),
-    };
-
-    const validationError = validateOpenListDraft(draft);
-    if (validationError) {
-      this.openlistError.set(validationError);
-      return;
-    }
-
-    this.savingOpenlist.set(true);
-    try {
-      const payload = buildOpenListUpdatePayload(draft);
-      const res = await this.api.put<SettingsResponse>('/api/settings', payload);
-      this.hydrateFromPublicSettings(res.settings);
-      this.toast.success('OpenList settings saved');
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Failed to save OpenList settings.';
-      this.openlistError.set(msg);
-      this.toast.error(msg);
-    } finally {
-      this.savingOpenlist.set(false);
-    }
-  }
-
-  protected async testOpenlist(): Promise<void> {
-    this.openlistError.set(null);
-    this.openlistTestResult.set(null);
-    const draft = {
-      openlistUrl: this.openlistUrl(),
-      tokenInput: this.openlistTokenInput(),
-      clearToken: this.clearOpenlistToken(),
-    };
-
-    const validationError = validateTestOpenListDraft(draft);
-    if (validationError) {
-      this.openlistError.set(validationError);
-      return;
-    }
-
-    this.testingOpenlist.set(true);
-    try {
-      const payload = buildTestOpenListPayload(draft);
-      const res = await this.api.post<OpenListTestResult>('/api/settings/test-openlist', payload);
-      this.openlistTestResult.set(res);
-    } catch (err) {
-      this.openlistTestResult.set({
-        ok: false,
-        error: err instanceof ApiError ? err.message : 'OpenList connection test failed.',
-      });
-    } finally {
-      this.testingOpenlist.set(false);
     }
   }
 
@@ -4283,18 +3953,6 @@ export class SettingsComponent implements OnInit {
 
   private hydrateFromPublicSettings(s: PublicSettings): void {
     this.settings.set(s);
-    // Write-only inputs are always reset to blank after loading or saving
-    this.manifestUrlInput.set('');
-    this.clearManifestUrl.set(false);
-    this.cachedOnlyDefault.set(s.cachedOnlyDefault);
-
-    this.openlistEnabled.set(s.openlistEnabled ?? false);
-    this.openlistUrl.set(s.openlistUrl ?? '');
-    this.openlistTokenInput.set('');
-    this.clearOpenlistToken.set(false);
-    this.openlistDownloadMode.set(s.openlistDownloadMode === 'direct' ? 'direct' : 'proxy');
-    this.openlistError.set(null);
-
     this.jellyfinNamingEnabled.set(s.jellyfinNamingEnabled);
     this.libraryRoots.set(
       s.libraryRoots.map((root) => ({
