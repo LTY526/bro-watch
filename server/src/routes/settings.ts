@@ -24,6 +24,7 @@ import { DAILY_TIME_PATTERN, isValidIanaTimeZone } from '../services/timezone';
 
 export type EmailProviderId = 'resend' | 'smtp';
 export type DigestMode = 'debounce' | 'interval' | 'daily';
+export type OpenListDownloadMode = 'proxy' | 'direct';
 
 export interface DigestScheduleConfig {
   mode: DigestMode;
@@ -76,6 +77,10 @@ export interface RawSettings {
   opensubtitlesUsername: string | null;
   opensubtitlesPassword: string | null;
   subtitlePreferredLanguages: string[];
+  openlistEnabled: boolean;
+  openlistUrl: string | null;
+  openlistToken: string | null;
+  openlistDownloadMode: OpenListDownloadMode;
 }
 
 export interface PublicSettings {
@@ -115,6 +120,10 @@ export interface PublicSettings {
   opensubtitlesUsername: string | null;
   hasOpensubtitlesPassword: boolean;
   subtitlePreferredLanguages: string[];
+  openlistEnabled: boolean;
+  openlistUrl: string | null;
+  hasOpenlistToken: boolean;
+  openlistDownloadMode: OpenListDownloadMode;
 }
 
 export interface DigestSettingsChangeSet {
@@ -223,6 +232,10 @@ const DEFAULT_RAW_SETTINGS: RawSettings = {
   opensubtitlesUsername: null,
   opensubtitlesPassword: null,
   subtitlePreferredLanguages: ['en', 'zh-cn', 'zh-tw'],
+  openlistEnabled: false,
+  openlistUrl: null,
+  openlistToken: null,
+  openlistDownloadMode: 'proxy',
 };
 
 const emailAddressSchema = z
@@ -419,6 +432,14 @@ const putSettingsSchema = z
       .max(20, 'At most 20 preferred subtitle languages are allowed')
       .transform((langs) => normalizeSubtitlePreferredLanguages(langs))
       .optional(),
+    openlistEnabled: z.boolean().optional(),
+    openlistUrl: z
+      .union([z.literal(''), httpUrlSchema])
+      .nullable()
+      .optional(),
+    openlistToken: z.string().max(512).optional(),
+    clearOpenlistToken: z.boolean().optional(),
+    openlistDownloadMode: z.enum(['proxy', 'direct']).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -482,7 +503,32 @@ const putSettingsSchema = z
         message: 'Cannot set opensubtitlesPassword and clearOpensubtitlesPassword at the same time',
       });
     }
+    if (
+      data.clearOpenlistToken &&
+      typeof data.openlistToken === 'string' &&
+      data.openlistToken.trim().length > 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Cannot set openlistToken and clearOpenlistToken at the same time',
+      });
+    }
   });
+
+export function normalizeOpenListUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
 
 function parseStoredDigestConfig(
   rawValue: unknown,
@@ -752,6 +798,29 @@ export function getRawSettings(db: Database): RawSettings {
       )
     : [...DEFAULT_RAW_SETTINGS.subtitlePreferredLanguages];
 
+  const openlistEnabled =
+    typeof stored.get('openlistEnabled') === 'boolean'
+      ? (stored.get('openlistEnabled') as boolean)
+      : DEFAULT_RAW_SETTINGS.openlistEnabled;
+
+  const storedOpenlistUrl = stored.get('openlistUrl');
+  const openlistUrl =
+    typeof storedOpenlistUrl === 'string'
+      ? normalizeOpenListUrl(storedOpenlistUrl)
+      : DEFAULT_RAW_SETTINGS.openlistUrl;
+
+  const storedOpenlistToken = stored.get('openlistToken');
+  const openlistToken =
+    typeof storedOpenlistToken === 'string' && storedOpenlistToken.trim().length > 0
+      ? storedOpenlistToken.trim()
+      : DEFAULT_RAW_SETTINGS.openlistToken;
+
+  const storedOpenlistDownloadMode = stored.get('openlistDownloadMode');
+  const openlistDownloadMode: OpenListDownloadMode =
+    storedOpenlistDownloadMode === 'proxy' || storedOpenlistDownloadMode === 'direct'
+      ? storedOpenlistDownloadMode
+      : DEFAULT_RAW_SETTINGS.openlistDownloadMode;
+
   return {
     aiostreamsManifestUrl,
     jellyfinEnabled,
@@ -788,6 +857,10 @@ export function getRawSettings(db: Database): RawSettings {
     opensubtitlesUsername,
     opensubtitlesPassword,
     subtitlePreferredLanguages,
+    openlistEnabled,
+    openlistUrl,
+    openlistToken,
+    openlistDownloadMode,
   };
 }
 
@@ -829,6 +902,10 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
     opensubtitlesUsername: raw.opensubtitlesUsername,
     hasOpensubtitlesPassword: Boolean(raw.opensubtitlesPassword),
     subtitlePreferredLanguages: raw.subtitlePreferredLanguages,
+    openlistEnabled: raw.openlistEnabled,
+    openlistUrl: raw.openlistUrl,
+    hasOpenlistToken: Boolean(raw.openlistToken),
+    openlistDownloadMode: raw.openlistDownloadMode,
   };
 }
 
@@ -842,6 +919,7 @@ export function getKnownSecrets(db: Database, config?: AppConfig): string[] {
     if (raw.smtpPass) secrets.push(raw.smtpPass);
     if (raw.opensubtitlesApiKey) secrets.push(raw.opensubtitlesApiKey);
     if (raw.opensubtitlesPassword) secrets.push(raw.opensubtitlesPassword);
+    if (raw.openlistToken) secrets.push(raw.openlistToken);
   } catch {
     // Database may be closed during shutdown
   }
@@ -1016,6 +1094,25 @@ export function createSettingsRouter(
         nextOpensubtitlesPassword = input.opensubtitlesPassword.trim();
       }
 
+      let nextOpenlistUrl = current.openlistUrl;
+      if (input.openlistUrl !== undefined) {
+        if (input.openlistUrl === null || input.openlistUrl.trim() === '') {
+          nextOpenlistUrl = null;
+        } else {
+          nextOpenlistUrl = normalizeOpenListUrl(input.openlistUrl);
+        }
+      }
+
+      let nextOpenlistToken = current.openlistToken;
+      if (input.clearOpenlistToken) {
+        nextOpenlistToken = null;
+      } else if (
+        typeof input.openlistToken === 'string' &&
+        input.openlistToken.trim().length > 0
+      ) {
+        nextOpenlistToken = input.openlistToken.trim();
+      }
+
       const nextAdminDigest: DigestScheduleConfig = {
         ...current.adminDigest,
         ...(input.adminDigest ?? {}),
@@ -1165,6 +1262,10 @@ export function createSettingsRouter(
         opensubtitlesPassword: nextOpensubtitlesPassword,
         subtitlePreferredLanguages:
           input.subtitlePreferredLanguages ?? current.subtitlePreferredLanguages,
+        openlistEnabled: input.openlistEnabled ?? current.openlistEnabled,
+        openlistUrl: nextOpenlistUrl,
+        openlistToken: nextOpenlistToken,
+        openlistDownloadMode: input.openlistDownloadMode ?? current.openlistDownloadMode,
       };
 
       for (const [key, value] of Object.entries(next)) {

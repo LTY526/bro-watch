@@ -9,6 +9,7 @@ import type {
   MediaType,
 } from '../../db';
 import { getRawSettings } from '../../routes/settings';
+import { extractDownloadProvenance } from '../download-provenance';
 import { resolveSafeMediaPath } from '../filesystem';
 import { resolveJellyfinMediaPaths } from '../jellyfin';
 import {
@@ -139,6 +140,9 @@ export async function getSubtitleTargets(
   const onDiskTargetsByPath = new Map<string, SubtitleTargetDTO>();
 
   for (const row of downloadRows) {
+    if (extractDownloadProvenance(row.source_fingerprint_json).fileRole === 'uncategorized') {
+      continue;
+    }
     const season = mediaType === 'series' && row.season_key >= 0 ? row.season_key : null;
     const episode = mediaType === 'series' && row.episode_key >= 0 ? row.episode_key : null;
     const stagedSubtitles = stagedByDownloadId.get(row.id) ?? [];

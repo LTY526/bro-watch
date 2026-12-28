@@ -39,8 +39,14 @@ import {
   DownloadError,
   type DownloadDTO,
   type DownloadManager,
+  type DownloadSourceProvider,
+  type DownloadSourceRef,
   type LinkedRequestUpdate,
+  type PreparedDownloadRecord,
 } from './downloader';
+import type { ExternalSubtitleInput } from './download-provenance';
+import type { OpenListService } from './openlist';
+import { attachExternalSubtitlesToDownload } from './subtitles/external';
 import { getEffectiveMediaRoots } from './filesystem';
 import {
   evaluateJellyfinAvailability,
@@ -234,7 +240,11 @@ export interface CreateRequestResult {
 }
 
 export interface FulfillStreamInput {
-  url: string;
+  url?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  sourceProvider?: DownloadSourceProvider;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
   headers?: Record<string, string> | null;
   sourceName?: string | null;
   expectedBytes?: number | null;
@@ -256,6 +266,7 @@ export interface FulfillDispositionInput {
   stream?: FulfillStreamInput;
   destination?: FulfillDestinationInput;
   subtitles?: SubtitleSelectionInput[];
+  externalSubtitles?: ExternalSubtitleInput[];
   note?: string | null;
   reason?: string | null;
 }
@@ -313,6 +324,8 @@ export interface RequestsServiceOptions {
   eventBus: DomainEventBus;
   creditsService?: CreditsService;
   subtitlesService?: SubtitlesService;
+  openlistService?: OpenListService;
+  externalSubtitleFetch?: typeof fetch;
   jellyfinFetch?: typeof fetch;
   jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   jellyfinDebounceMs?: number;
@@ -478,6 +491,8 @@ export class RequestsService {
   private readonly eventBus: DomainEventBus;
   private readonly creditsService: CreditsService;
   private readonly subtitlesService?: SubtitlesService;
+  private readonly openlistService?: OpenListService;
+  private readonly externalSubtitleFetch?: typeof fetch;
   private readonly jellyfinFetch?: typeof fetch;
   private readonly jellyfinAvailabilityCache?: JellyfinAvailabilityCache;
   private readonly jellyfinDebounceMs: number;
@@ -499,6 +514,8 @@ export class RequestsService {
         now: this.now,
       });
     this.subtitlesService = options.subtitlesService;
+    this.openlistService = options.openlistService;
+    this.externalSubtitleFetch = options.externalSubtitleFetch;
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinAvailabilityCache = options.jellyfinAvailabilityCache;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
@@ -1651,13 +1668,10 @@ export class RequestsService {
     const requestHash = scopedKey ? hashRequestPayload(options.idempotencyPayload) : '';
     const now = this.now();
 
-    interface PreparedDownloadEntry {
-      download: DownloadDTO;
-      sourceUrl: string;
-      headers: Record<string, string>;
-      linkedRequestUpdates: LinkedRequestUpdate[];
+    interface PreparedDownloadEntry extends PreparedDownloadRecord {
       requestItemId: number;
       subtitles?: SubtitleSelectionInput[];
+      externalSubtitles?: ExternalSubtitleInput[];
     }
 
     const txOutcome = withImmediateTx(this.db, () => {
@@ -1773,10 +1787,13 @@ export class RequestsService {
         }
 
         if (disp.action === 'download') {
-          if (!disp.stream?.url || !disp.destination?.dir) {
+          const hasStreamSource =
+            Boolean(disp.stream?.sourceRef) ||
+            (typeof disp.stream?.url === 'string' && disp.stream.url.trim().length > 0);
+          if (!hasStreamSource || !disp.destination?.dir) {
             throw new RequestError(
               'INVALID_DISPOSITION',
-              `Download disposition for item ${item.id} requires stream.url and destination.dir`,
+              `Download disposition for item ${item.id} requires stream.url (or stream.sourceRef) and destination.dir`,
               400,
             );
           }
@@ -1816,7 +1833,11 @@ export class RequestsService {
               season: reqRow.media_type === 'series' ? item.season_key : null,
               episode: reqRow.media_type === 'series' ? item.episode_key : null,
               episodeTitle: reqRow.media_type === 'series' ? item.episode_title : null,
-              sourceUrl: stream.url,
+              sourceUrl: stream.url ?? null,
+              sourceRef: stream.sourceRef ?? null,
+              sourceProvider: stream.sourceProvider,
+              skipRedirectResolve: stream.skipRedirectResolve,
+              splitOverride: stream.splitOverride,
               sourceHeaders: stream.headers,
               sourceFingerprint:
                 stream.fingerprint ??
@@ -1857,6 +1878,9 @@ export class RequestsService {
             ...prepared,
             requestItemId: item.id,
             ...(disp.subtitles && disp.subtitles.length > 0 ? { subtitles: disp.subtitles } : {}),
+            ...(disp.externalSubtitles && disp.externalSubtitles.length > 0
+              ? { externalSubtitles: disp.externalSubtitles }
+              : {}),
           });
           downloadItemIds.push(item.id);
         } else if (disp.action === 'external') {
@@ -2023,18 +2047,32 @@ export class RequestsService {
     const subtitleWarnings: SubtitleWarningDTO[] = [];
     let dispatchChanged = false;
 
-    for (const prepared of txOutcome.preparedDownloads) {
-      try {
-        const dispatched = await this.downloadManager.dispatchPreparedDownload(
-          prepared.download.id,
-          {
+    if (txOutcome.preparedDownloads.length > 0) {
+      const batchDispatched = await this.downloadManager.dispatchPreparedBatch(
+        txOutcome.preparedDownloads.map((prepared) => ({
+          downloadId: prepared.download.id,
+          payload: {
             url: prepared.sourceUrl,
+            sourceRef: prepared.sourceRef,
             headers: prepared.headers,
+            skipRedirectResolve: prepared.skipRedirectResolve,
+            splitOverride: prepared.splitOverride,
           },
-        );
+        })),
+      );
+      dispatchChanged = true;
+
+      for (let i = 0; i < txOutcome.preparedDownloads.length; i++) {
+        const prepared = txOutcome.preparedDownloads[i]!;
+        const dispatched =
+          batchDispatched[i] ??
+          this.downloadManager.getDownload(prepared.download.id) ??
+          prepared.download;
         dispatchedDownloads.push(dispatched);
+        if (dispatched.status === 'failed' || dispatched.status === 'cancelled') {
+          continue;
+        }
         overlappingUpdates.push(...prepared.linkedRequestUpdates);
-        dispatchChanged = true;
 
         if (this.subtitlesService && prepared.subtitles && prepared.subtitles.length > 0) {
           const warnings = await this.subtitlesService.attachSubtitlesToDownload(
@@ -2044,11 +2082,24 @@ export class RequestsService {
           );
           subtitleWarnings.push(...warnings);
         }
-      } catch {
-        // dispatchPreparedDownload already marked download + request item failed and recomputed rollup
-        const failedDto = this.downloadManager.getDownload(prepared.download.id) ?? prepared.download;
-        dispatchedDownloads.push(failedDto);
-        dispatchChanged = true;
+
+        if (prepared.externalSubtitles && prepared.externalSubtitles.length > 0) {
+          const warnings = await attachExternalSubtitlesToDownload(
+            dispatched.id,
+            prepared.externalSubtitles,
+            {
+              db: this.db,
+              config: this.config,
+              openlistService: this.openlistService,
+              fetchFn: this.externalSubtitleFetch,
+              jellyfinDebounceMs: this.jellyfinDebounceMs,
+              denylistedSystemRoots: this.denylistedSystemRoots,
+              now: this.now,
+            },
+            { requestItemId: prepared.requestItemId },
+          );
+          subtitleWarnings.push(...warnings);
+        }
       }
     }
 

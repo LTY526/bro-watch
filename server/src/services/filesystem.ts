@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { AppConfig } from '../config';
 import type { CollisionPolicy, MediaType } from '../db';
+import { ALLOWED_MEDIA_EXTENSIONS } from './media-validator';
 import {
   detectSeriesNamingInDirectory,
   formatDetectedSeriesPath,
@@ -765,14 +766,16 @@ function normalizeYear(year: string | number | null | undefined): string | null 
 export function buildDestinationPath(input: BuildDestinationPathInput): BuiltDestinationPath {
   const resolvedBase = resolveSafeMediaPath(input.baseDir, input.mediaRoots);
 
-  const extFromOriginal = extractSafeExtension(input.originalFilename);
   const extFromExplicit =
     input.extension && VALID_EXT_PATTERN.test(input.extension.trim())
       ? input.extension.trim().toLowerCase()
       : input.extension && VALID_EXT_PATTERN.test(`.${input.extension.trim()}`)
         ? `.${input.extension.trim().toLowerCase()}`
         : '';
-  const ext = extFromOriginal || extFromExplicit || '.mkv';
+  const rawOriginalExt = extractSafeExtension(input.originalFilename);
+  const extFromOriginalMedia =
+    rawOriginalExt && ALLOWED_MEDIA_EXTENSIONS.has(rawOriginalExt) ? rawOriginalExt : '';
+  const ext = extFromExplicit || extFromOriginalMedia || '.mkv';
 
   let directoryPath: string;
   let filename: string;
@@ -831,10 +834,71 @@ export function buildDestinationPath(input: BuildDestinationPathInput): BuiltDes
         ? input.originalFilename
         : `${input.title}${ext}`;
     filename = sanitizeFilename(rawName, 'media');
-    if (!extractSafeExtension(filename) && ext) {
+    const sanitizedExt = extractSafeExtension(filename);
+    if ((!sanitizedExt || !ALLOWED_MEDIA_EXTENSIONS.has(sanitizedExt)) && ext) {
       filename = clampFilenameWithExtension(filename, ext, 'media');
     }
   }
+
+  const candidateFullPath = path.join(directoryPath, filename);
+  const verified = resolveSafeMediaPath(candidateFullPath, input.mediaRoots, {
+    rejectSymlinkLeaf: true,
+  });
+
+  return {
+    mountRoot: verified.mountRoot,
+    baseDir: resolvedBase.resolvedPath,
+    directoryPath: path.dirname(verified.resolvedPath),
+    filename: path.basename(verified.resolvedPath),
+    fullPath: verified.resolvedPath,
+    relativePath: verified.relativePath,
+    ...(detectedNaming ? { detectedNaming } : {}),
+  };
+}
+
+/**
+ * Resolves the destination path for uncategorized/extra raw files (`D14`, `V10`):
+ * consults `detectSeriesNamingInDirectory()` when `smartNaming` is enabled for series,
+ * places files in the show/movie directory when Jellyfin naming is enabled, and preserves
+ * sanitized original filenames (including extensionless names like `README` or `LICENSE`).
+ */
+export function buildUncategorizedDestinationPath(
+  input: BuildDestinationPathInput,
+): BuiltDestinationPath {
+  const resolvedBase = resolveSafeMediaPath(input.baseDir, input.mediaRoots);
+
+  let directoryPath: string;
+  let detectedNaming: DetectedSeriesNamingSummary | null = null;
+
+  const detected =
+    input.mediaType === 'series' && input.smartNaming === true
+      ? detectSeriesNamingInDirectory({
+          baseDir: resolvedBase.resolvedPath,
+          mediaRoots: input.mediaRoots,
+          title: input.title,
+          year: input.year,
+        })
+      : null;
+
+  if (detected) {
+    directoryPath = detected.showDir;
+    detectedNaming = toDetectedNamingSummary(detected);
+  } else if (input.useJellyfinNaming) {
+    const safeTitle = sanitizePathSegment(input.title, 'Untitled');
+    const cleanYear = normalizeYear(input.year);
+    const titleFolder = cleanYear
+      ? sanitizePathSegment(`${safeTitle} (${cleanYear})`, safeTitle)
+      : safeTitle;
+    directoryPath = path.join(resolvedBase.resolvedPath, titleFolder);
+  } else {
+    directoryPath = resolvedBase.resolvedPath;
+  }
+
+  const rawName =
+    input.originalFilename && input.originalFilename.trim().length > 0
+      ? input.originalFilename
+      : input.title;
+  const filename = sanitizeFilename(rawName, 'file');
 
   const candidateFullPath = path.join(directoryPath, filename);
   const verified = resolveSafeMediaPath(candidateFullPath, input.mediaRoots, {

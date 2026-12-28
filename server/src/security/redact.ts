@@ -1,7 +1,7 @@
 const REDACTED = '[REDACTED]';
 
 const SENSITIVE_QUERY_PARAM_PATTERN =
-  /([?&](?:api_?key|token|access_token|auth|key|secret|sig|signature|password|pass|pwd|x-emby-token|x-mediabrowser-token|x-amz-signature|x-amz-credential|x-amz-security-token)=)([^&\s'"#)\]}]+)/gi;
+  /([?&](?:api_?key|token|access_token|auth|auth_key|key|secret|sig|sign|signature|password|pass|pwd|x-emby-token|x-mediabrowser-token|x-amz-signature|x-amz-credential|x-amz-security-token|x-oss-signature|x-oss-credential|x-oss-security-token)=)([^&\s'"#)\]}]+)/gi;
 
 const URL_CREDENTIALS_PATTERN = /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi;
 

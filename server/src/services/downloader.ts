@@ -49,6 +49,7 @@ import {
 import {
   FilesystemError,
   buildDestinationPath,
+  buildUncategorizedDestinationPath,
   checkDestinationCollision,
   getEffectiveMediaRoots,
   getEffectiveMediaRootsWithRowRoot,
@@ -60,11 +61,24 @@ import {
 import {
   DEFAULT_MIN_MEDIA_BYTES,
   validateStagedMedia,
+  validateStagedRawFile,
+  type MediaValidationResult,
 } from './media-validator';
+import {
+  buildPersistedFingerprint,
+  extractDownloadProvenance,
+  mergeFingerprintPreservingProvenance,
+  type DownloadFileRole,
+  type DownloadSourceProvider,
+  type DownloadSourceRef,
+} from './download-provenance';
+import { OpenListError, normalizeOpenListPath } from './openlist';
 import {
   cleanupStagedSubtitles,
   finalizeStagedSubtitles,
 } from './subtitles/staging';
+
+export type { DownloadFileRole, DownloadSourceProvider, DownloadSourceRef };
 
 export const ACTIVE_DOWNLOAD_STATUSES: readonly DownloadStatus[] = [
   'queued',
@@ -112,6 +126,8 @@ export interface DownloadDTO {
   aria2Gid: string | null;
   sourceUrlRedacted: string | null;
   sourceFingerprint: Record<string, unknown> | null;
+  sourceProvider: DownloadSourceProvider;
+  fileRole: DownloadFileRole;
   destinationRoot: string;
   destinationBaseDir: string | null;
   destinationPath: string;
@@ -141,7 +157,12 @@ export interface EnqueueDownloadInput {
   season?: number | null;
   episode?: number | null;
   episodeTitle?: string | null;
-  sourceUrl: string;
+  sourceUrl?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  sourceProvider?: DownloadSourceProvider;
+  fileRole?: DownloadFileRole;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
   sourceHeaders?: Record<string, string> | null;
   sourceFingerprint?: Record<string, unknown> | null;
   destinationBaseDir: string;
@@ -161,6 +182,8 @@ export interface RetryDownloadInput {
   expectedBytes?: number | null;
   collisionPolicy?: CollisionPolicy;
   sourceFingerprint?: Record<string, unknown> | null;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
 }
 
 export interface ResolvedFreshStream {
@@ -172,6 +195,42 @@ export interface ResolvedFreshStream {
 export type FreshStreamUrlResolver = (
   download: DownloadDTO,
 ) => Promise<ResolvedFreshStream | null>;
+
+export interface DownloadSourceResolver {
+  readonly provider: DownloadSourceProvider;
+  resolveRef?: (ref: DownloadSourceRef, download: DownloadDTO) => Promise<ResolvedFreshStream>;
+  resolveRetry?: (download: DownloadDTO) => Promise<ResolvedFreshStream | null>;
+}
+
+export class DownloadSourceResolverRegistry {
+  private readonly resolvers = new Map<DownloadSourceProvider, DownloadSourceResolver>();
+
+  register(resolver: DownloadSourceResolver): void {
+    this.resolvers.set(resolver.provider, resolver);
+  }
+
+  get(provider: DownloadSourceProvider): DownloadSourceResolver | undefined {
+    return this.resolvers.get(provider);
+  }
+}
+
+export interface PreparedDownloadRecord {
+  download: DownloadDTO;
+  sourceUrl: string | null;
+  sourceRef: DownloadSourceRef | null;
+  headers: Record<string, string>;
+  skipRedirectResolve: boolean;
+  splitOverride: number | null;
+  linkedRequestUpdates: LinkedRequestUpdate[];
+}
+
+export interface DispatchDownloadPayload {
+  url?: string | null;
+  sourceRef?: DownloadSourceRef | null;
+  headers?: Record<string, string>;
+  skipRedirectResolve?: boolean;
+  splitOverride?: number | null;
+}
 
 export interface ReconcileSummary {
   total: number;
@@ -192,6 +251,7 @@ export interface DownloadManagerOptions {
   jellyfinDebounceMs?: number;
   denylistedSystemRoots?: readonly string[];
   resolveFreshStreamUrl?: FreshStreamUrlResolver;
+  sourceResolverRegistry?: DownloadSourceResolverRegistry;
   resolveRedirects?: boolean;
   redirectFetchFn?: typeof fetch;
   hostDispatchIntervalMs?: number;
@@ -203,19 +263,23 @@ export interface DownloadManagerOptions {
 }
 
 interface PendingDispatchEntry {
-  url: string;
+  url?: string;
+  sourceRef?: DownloadSourceRef;
   headers?: Record<string, string>;
   notBeforeMs: number;
   retryCount: number;
   splitOverride?: number;
+  skipRedirectResolve?: boolean;
 }
 
 interface DispatchedSourceMeta {
-  url: string;
+  url?: string;
+  sourceRef?: DownloadSourceRef;
   headers?: Record<string, string>;
   resolvedUrl: string;
   splitUsed: number;
   retryCount: number;
+  skipRedirectResolve?: boolean;
 }
 
 const RATE_LIMIT_FAILED_MESSAGE =
@@ -261,6 +325,8 @@ export function toDownloadDTO(row: DownloadRow): DownloadDTO {
     }
   }
 
+  const provenance = extractDownloadProvenance(fingerprint);
+
   return {
     id: row.id,
     requestId: row.request_id,
@@ -274,6 +340,8 @@ export function toDownloadDTO(row: DownloadRow): DownloadDTO {
     aria2Gid: row.aria2_gid,
     sourceUrlRedacted: row.source_url_redacted,
     sourceFingerprint: fingerprint,
+    sourceProvider: provenance.sourceProvider,
+    fileRole: provenance.fileRole,
     destinationRoot: row.destination_root,
     destinationBaseDir: row.destination_base_dir ?? null,
     destinationPath: row.destination_path,
@@ -327,6 +395,7 @@ export class DownloadManager {
   private readonly jellyfinDebounceMs: number;
   private readonly denylistedSystemRoots?: readonly string[];
   private readonly resolveFreshStreamUrl?: FreshStreamUrlResolver;
+  private readonly sourceResolverRegistry?: DownloadSourceResolverRegistry;
   private readonly resolveRedirects: boolean;
   private readonly redirectFetchFn?: typeof fetch;
   private readonly hostDispatchIntervalMs: number;
@@ -360,6 +429,7 @@ export class DownloadManager {
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
     this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.resolveFreshStreamUrl = options.resolveFreshStreamUrl;
+    this.sourceResolverRegistry = options.sourceResolverRegistry;
     this.resolveRedirects =
       options.resolveRedirects ??
       (options.redirectFetchFn !== undefined || options.adapter instanceof Aria2Adapter);
@@ -397,11 +467,38 @@ export class DownloadManager {
     );
   }
 
+  private validateStagedForRow(row: DownloadRow): MediaValidationResult {
+    const prov = extractDownloadProvenance(row.source_fingerprint_json);
+    if (prov.validationMode === 'raw' || prov.fileRole === 'uncategorized') {
+      return validateStagedRawFile(row.staging_dir);
+    }
+    return validateStagedMedia(row.staging_dir, {
+      minSizeBytes: this.minMediaBytes,
+      expectedBytes: row.expected_bytes,
+    });
+  }
+
+  private getPendingHostKey(entry: {
+    url?: string;
+    sourceRef?: DownloadSourceRef;
+  }): string | null {
+    if (entry.sourceRef?.kind === 'openlist') {
+      return 'openlist';
+    }
+    if (entry.url) {
+      return extractHostname(entry.url);
+    }
+    return null;
+  }
+
   /**
    * Synchronizes persisted downloader settings (`maxConcurrentDownloads`, `downloadSpeedLimit`)
    * to the live download engine so changes affect ongoing downloads immediately.
    */
-  async syncEngineSettings(options?: { enforceConcurrency?: boolean }): Promise<void> {
+  async syncEngineSettings(options?: {
+    enforceConcurrency?: boolean;
+    drainPending?: boolean;
+  }): Promise<void> {
     const rawSettings = getRawSettings(this.db);
     try {
       await this.adapter.changeGlobalOption({
@@ -466,7 +563,9 @@ export class DownloadManager {
       }
 
       this.engineSettingsSynced = true;
-      await this.drainPendingDispatches();
+      if (options?.drainPending !== false) {
+        await this.drainPendingDispatches();
+      }
     } catch (err) {
       this.engineSettingsSynced = false;
       const safeError = sanitizeErrorMessage(err, this.collectSecrets());
@@ -701,23 +800,65 @@ export class DownloadManager {
   createDownloadRecordInTx(
     input: EnqueueDownloadInput,
     options?: { directGroupTracker?: DirectRequestGroupTracker },
-  ): {
-    download: DownloadDTO;
-    sourceUrl: string;
-    headers: Record<string, string>;
-    linkedRequestUpdates: LinkedRequestUpdate[];
-  } {
-    const sourceUrl = validateHttpUrl(input.sourceUrl);
+  ): PreparedDownloadRecord {
+    const fileRole: DownloadFileRole = input.fileRole === 'uncategorized' ? 'uncategorized' : 'video';
+    const validationMode = fileRole === 'uncategorized' ? 'raw' : 'media';
+
+    let sourceUrl: string | null = null;
+    let sourceRef: DownloadSourceRef | null = null;
+    let openlistPath: string | null = null;
+    let sourceProvider: DownloadSourceProvider;
     let headers: Record<string, string>;
-    try {
-      headers = validateProxyHeaders(input.sourceHeaders);
-    } catch (err) {
-      throw new DownloadError(
-        'INVALID_HEADERS',
-        err instanceof Error ? err.message : 'Invalid request headers',
-        400,
-      );
+
+    if (input.sourceRef?.kind === 'openlist') {
+      try {
+        openlistPath = normalizeOpenListPath(input.sourceRef.path);
+      } catch (err) {
+        if (err instanceof OpenListError) {
+          throw new DownloadError(err.code, err.message, err.statusCode === 401 ? 403 : err.statusCode);
+        }
+        throw err;
+      }
+      sourceRef = { kind: 'openlist', path: openlistPath };
+      sourceProvider = 'openlist';
+      headers = {};
+    } else {
+      if (!input.sourceUrl || input.sourceUrl.trim().length === 0) {
+        throw new DownloadError(
+          'INVALID_SOURCE_URL',
+          'Either sourceUrl or sourceRef is required',
+          400,
+        );
+      }
+      sourceUrl = validateHttpUrl(input.sourceUrl);
+      sourceProvider =
+        input.sourceProvider ??
+        (input.sourceFingerprint?.provider === 'direct_url'
+          ? 'direct_url'
+          : input.sourceFingerprint?.provider === 'openlist'
+            ? 'openlist'
+            : 'aiostreams');
+      try {
+        headers = validateProxyHeaders(input.sourceHeaders);
+      } catch (err) {
+        throw new DownloadError(
+          'INVALID_HEADERS',
+          err instanceof Error ? err.message : 'Invalid request headers',
+          400,
+        );
+      }
     }
+
+    const skipRedirectResolve =
+      input.skipRedirectResolve ??
+      (sourceProvider === 'openlist' || sourceProvider === 'direct_url');
+    const splitOverride =
+      typeof input.splitOverride === 'number' &&
+      Number.isInteger(input.splitOverride) &&
+      input.splitOverride >= 1 &&
+      input.splitOverride <= 16
+        ? input.splitOverride
+        : null;
 
     const rawSettings = getRawSettings(this.db);
     const useJellyfinNaming = input.useJellyfinNaming ?? rawSettings.jellyfinNamingEnabled;
@@ -725,7 +866,7 @@ export class DownloadManager {
 
     let built;
     try {
-      built = buildDestinationPath({
+      const pathInput = {
         baseDir: input.destinationBaseDir,
         mediaRoots: this.getEffectiveMediaRoots(),
         mediaType: input.mediaType,
@@ -734,11 +875,17 @@ export class DownloadManager {
         season: input.season,
         episode: input.episode,
         episodeTitle: input.episodeTitle,
-        originalFilename: input.originalFilename,
+        originalFilename:
+          input.originalFilename ??
+          (openlistPath ? path.posix.basename(openlistPath) : null),
         extension: input.extension,
         useJellyfinNaming,
         smartNaming: input.smartNaming,
-      });
+      };
+      built =
+        fileRole === 'uncategorized'
+          ? buildUncategorizedDestinationPath(pathInput)
+          : buildDestinationPath(pathInput);
     } catch (err) {
       if (err instanceof FilesystemError) {
         throw new DownloadError(err.code, err.message, err.statusCode, err.details);
@@ -747,11 +894,27 @@ export class DownloadManager {
     }
 
     const now = this.now();
-    const seasonKey = input.mediaType === 'series' ? Math.max(0, Math.floor(input.season ?? 1)) : -1;
+    const isUncategorized = fileRole === 'uncategorized';
+    const seasonKey =
+      isUncategorized || input.mediaType !== 'series'
+        ? -1
+        : Math.max(0, Math.floor(input.season ?? 1));
     const episodeKey =
-      input.mediaType === 'series' ? Math.max(0, Math.floor(input.episode ?? 1)) : -1;
-    const sourceUrlRedacted = redactSecrets(sourceUrl, this.collectSecrets());
-    const fingerprintJson = input.sourceFingerprint ? JSON.stringify(input.sourceFingerprint) : null;
+      isUncategorized || input.mediaType !== 'series'
+        ? -1
+        : Math.max(0, Math.floor(input.episode ?? 1));
+    const sourceUrlRedacted = openlistPath
+      ? `openlist:${openlistPath}`
+      : redactSecrets(sourceUrl!, this.collectSecrets());
+    const persistedFingerprint = buildPersistedFingerprint(input.sourceFingerprint, {
+      sourceProvider,
+      fileRole,
+      validationMode,
+      openlistPath,
+      skipRedirectResolve,
+      splitOverride,
+    });
+    const fingerprintJson = persistedFingerprint ? JSON.stringify(persistedFingerprint) : null;
 
     const txResult = withImmediateTx(this.db, () => {
       const reservedPaths = this.getActiveReservedDestinationPaths();
@@ -766,12 +929,14 @@ export class DownloadManager {
         throw err;
       }
 
-      let effectiveRequestId = input.requestId ?? null;
-      let effectiveRequestItemId = input.requestItemId ?? null;
+      let effectiveRequestId = isUncategorized ? null : (input.requestId ?? null);
+      let effectiveRequestItemId = isUncategorized ? null : (input.requestItemId ?? null);
 
-      // Auto-link direct downloads (or overlapping requests from other users) to pending/failed request items
-      const autoMatchedItems =
-        effectiveRequestItemId == null
+      // Auto-link direct video downloads (or overlapping requests from other users) to pending/failed request items.
+      // Uncategorized raw downloads stay completely isolated from requests (`D14`, `V02`, Proof 6).
+      const autoMatchedItems = isUncategorized
+        ? []
+        : effectiveRequestItemId == null
           ? this.findMatchingActionableRequestItemsInTx(
               input.mediaType,
               input.imdbId,
@@ -786,7 +951,7 @@ export class DownloadManager {
               effectiveRequestId,
             );
 
-      if (effectiveRequestItemId == null && autoMatchedItems.length > 0) {
+      if (!isUncategorized && effectiveRequestItemId == null && autoMatchedItems.length > 0) {
         effectiveRequestId = autoMatchedItems[0]!.request_id;
         effectiveRequestItemId = autoMatchedItems[0]!.id;
       }
@@ -795,6 +960,7 @@ export class DownloadManager {
       let createdDirectItemId: number | null = null;
 
       if (
+        !isUncategorized &&
         effectiveRequestId == null &&
         effectiveRequestItemId == null &&
         input.createdBy != null
@@ -923,35 +1089,36 @@ export class DownloadManager {
         .query('UPDATE downloads SET staging_dir = ? WHERE id = ?')
         .run(stagingDir, downloadId);
 
-      // Persist per-title (show/movie) destination & naming preference durably in SQLite.
-      // If the user selected a season subfolder (e.g. ".../Show/Season 01") and smart naming
-      // climbed to the show folder, save the show folder so future seasons don't stay pinned to Season 01.
-      const preferredBaseDir =
-        built.detectedNaming && isSeasonFolderName(path.basename(built.baseDir))
-          ? built.detectedNaming.showDir
-          : built.baseDir;
-      const smartNamingPref =
-        input.mediaType === 'series' ? (input.smartNaming ?? true) : false;
+      // Persist per-title (show/movie) destination & naming preference durably in SQLite
+      // for video downloads only (uncategorized downloads must not overwrite show preferences per V10).
+      if (!isUncategorized) {
+        const preferredBaseDir =
+          built.detectedNaming && isSeasonFolderName(path.basename(built.baseDir))
+            ? built.detectedNaming.showDir
+            : built.baseDir;
+        const smartNamingPref =
+          input.mediaType === 'series' ? (input.smartNaming ?? true) : false;
 
-      this.db
-        .query(
-          `INSERT INTO title_download_preferences (
-             media_type, imdb_id, destination_base_dir, use_jellyfin_naming, smart_naming, updated_at
-           ) VALUES (?, LOWER(?), ?, ?, ?, ?)
-           ON CONFLICT(media_type, imdb_id) DO UPDATE SET
-             destination_base_dir = excluded.destination_base_dir,
-             use_jellyfin_naming = excluded.use_jellyfin_naming,
-             smart_naming = excluded.smart_naming,
-             updated_at = excluded.updated_at`,
-        )
-        .run(
-          input.mediaType,
-          input.imdbId.trim(),
-          preferredBaseDir,
-          useJellyfinNaming ? 1 : 0,
-          smartNamingPref ? 1 : 0,
-          now,
-        );
+        this.db
+          .query(
+            `INSERT INTO title_download_preferences (
+               media_type, imdb_id, destination_base_dir, use_jellyfin_naming, smart_naming, updated_at
+             ) VALUES (?, LOWER(?), ?, ?, ?, ?)
+             ON CONFLICT(media_type, imdb_id) DO UPDATE SET
+               destination_base_dir = excluded.destination_base_dir,
+               use_jellyfin_naming = excluded.use_jellyfin_naming,
+               smart_naming = excluded.smart_naming,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            input.mediaType,
+            input.imdbId.trim(),
+            preferredBaseDir,
+            useJellyfinNaming ? 1 : 0,
+            smartNamingPref ? 1 : 0,
+            now,
+          );
+      }
 
       const linkedItemIdsByRequest = new Map<number, number[]>();
       const linkItemStmt = this.db.query(
@@ -967,7 +1134,7 @@ export class DownloadManager {
          WHERE id = ?`,
       );
 
-      if (input.requestItemId != null && !input.skipRequestRollup) {
+      if (!isUncategorized && input.requestItemId != null && !input.skipRequestRollup) {
         linkItemStmt.run(downloadId, input.createdBy ?? null, now, input.requestItemId);
         if (input.requestId != null) {
           linkedItemIdsByRequest.set(input.requestId, [input.requestItemId]);
@@ -1014,7 +1181,10 @@ export class DownloadManager {
     return {
       download: toDownloadDTO(txResult.inserted),
       sourceUrl,
+      sourceRef,
       headers,
+      skipRedirectResolve,
+      splitOverride,
       linkedRequestUpdates: txResult.linkedRequestUpdates,
     };
   }
@@ -1090,33 +1260,71 @@ export class DownloadManager {
     }
 
     this.dispatchingIds.add(downloadId);
-    const sourceHost = extractHostname(entry.url);
+    const sourceHost = this.getPendingHostKey(entry);
+    const dynamicSecrets: string[] = [
+      ...(entry.url ? [entry.url] : []),
+      ...Object.values(entry.headers ?? {}),
+    ];
 
     try {
       mkdirSync(row.staging_dir, { recursive: true });
       if (!this.engineSettingsSynced) {
-        await this.syncEngineSettings();
+        await this.syncEngineSettings({ drainPending: false });
       }
       const rawSettings = getRawSettings(this.db);
       const startNow = this.now();
       this.reserveHostDispatchSlot(sourceHost, startNow);
 
-      let targetUrl = entry.url;
-      let targetHeaders = entry.headers;
+      let targetUrl: string;
+      let targetHeaders: Record<string, string> | undefined = entry.headers;
 
-      if (this.resolveRedirects) {
+      if (entry.sourceRef) {
+        const resolver = this.sourceResolverRegistry?.get(entry.sourceRef.kind);
+        if (!resolver?.resolveRef) {
+          throw new DownloadError(
+            'SOURCE_RESOLVER_UNAVAILABLE',
+            `No resolver configured for source provider "${entry.sourceRef.kind}"`,
+            400,
+          );
+        }
+        const resolvedRef = await resolver.resolveRef(entry.sourceRef, toDownloadDTO(row));
+        targetUrl = validateHttpUrl(resolvedRef.url);
+        targetHeaders = validateProxyHeaders(resolvedRef.headers);
+        dynamicSecrets.push(targetUrl, ...Object.values(targetHeaders));
+
+        if (
+          resolvedRef.expectedBytes !== undefined &&
+          resolvedRef.expectedBytes !== null &&
+          resolvedRef.expectedBytes > 0 &&
+          row.expected_bytes === null
+        ) {
+          this.db
+            .query(
+              'UPDATE downloads SET expected_bytes = ?, total_bytes = CASE WHEN total_bytes = 0 THEN ? ELSE total_bytes END WHERE id = ?',
+            )
+            .run(resolvedRef.expectedBytes, resolvedRef.expectedBytes, downloadId);
+        }
+      } else if (entry.url) {
+        targetUrl = entry.url;
+      } else {
+        throw new DownloadError(
+          'INVALID_SOURCE_URL',
+          'Download has neither sourceUrl nor sourceRef for dispatch',
+          400,
+        );
+      }
+
+      if (this.resolveRedirects && !entry.skipRedirectResolve) {
         try {
-          const resolved = await resolveDownloadUrl(entry.url, {
-            headers: entry.headers,
+          const resolved = await resolveDownloadUrl(targetUrl, {
+            headers: targetHeaders,
             fetchFn: this.redirectFetchFn,
             now: this.now,
-            secrets: this.collectSecrets([
-              entry.url,
-              ...Object.values(entry.headers ?? {}),
-            ]),
+            secrets: this.collectSecrets(dynamicSecrets),
           });
           targetUrl = resolved.url;
           targetHeaders = resolved.headers;
+          dynamicSecrets.push(targetUrl, ...Object.values(targetHeaders ?? {}));
         } catch (err) {
           if (err instanceof DownloadRateLimitError) {
             if (entry.retryCount < this.maxRateLimitRetries) {
@@ -1155,7 +1363,7 @@ export class DownloadManager {
         }
       }
 
-      // Re-check row state after async redirect resolution (may have been cancelled or paused)
+      // Re-check row state after async resolution (may have been cancelled or paused)
       const latestBeforeAdd = this.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId);
@@ -1211,26 +1419,25 @@ export class DownloadManager {
       this.pendingDispatch.delete(downloadId);
       this.dispatchedMeta.set(downloadId, {
         url: entry.url,
+        sourceRef: entry.sourceRef,
         headers: entry.headers,
         resolvedUrl: targetUrl,
         splitUsed: effectiveSplit,
         retryCount: entry.retryCount,
+        skipRedirectResolve: entry.skipRedirectResolve,
       });
 
       return toDownloadDTO(txOutcome.current!);
     } catch (err) {
-      if (err instanceof DownloadError) {
-        throw err;
-      }
       this.pendingDispatch.delete(downloadId);
       this.dispatchedMeta.delete(downloadId);
       this.cleanupStagingDir(row.staging_dir);
-      const safeError = sanitizeErrorMessage(
-        err,
-        this.collectSecrets([entry.url, ...Object.values(entry.headers ?? {})]),
-      );
+      const safeError = sanitizeErrorMessage(err, this.collectSecrets(dynamicSecrets));
       this.markDownloadFailed(row, safeError);
       if (options.propagateFatalError) {
+        if (err instanceof DownloadError) {
+          throw new DownloadError(err.code, safeError, err.statusCode, err.details);
+        }
         throw new DownloadError('DOWNLOAD_DISPATCH_FAILED', safeError, 502);
       }
       return this.getDownload(downloadId);
@@ -1269,7 +1476,7 @@ export class DownloadManager {
         const now = this.now();
         if (entry.notBeforeMs > now) continue;
 
-        const sourceHost = extractHostname(entry.url);
+        const sourceHost = this.getPendingHostKey(entry);
         if (!this.isHostReady(sourceHost, now)) continue;
 
         await this.dispatchPendingEntry(id, { propagateFatalError: false });
@@ -1280,9 +1487,38 @@ export class DownloadManager {
     }
   }
 
+  private registerPendingDispatch(
+    row: DownloadRow,
+    payload: DispatchDownloadPayload,
+  ): PendingDispatchEntry {
+    this.dispatchedMeta.delete(row.id);
+    const entry: PendingDispatchEntry = {
+      ...(payload.url ? { url: payload.url } : {}),
+      ...(payload.sourceRef ? { sourceRef: payload.sourceRef } : {}),
+      headers: payload.headers,
+      notBeforeMs: 0,
+      retryCount: 0,
+      ...(payload.skipRedirectResolve !== undefined
+        ? { skipRedirectResolve: payload.skipRedirectResolve }
+        : {}),
+      ...(payload.splitOverride !== undefined && payload.splitOverride !== null
+        ? { splitOverride: payload.splitOverride }
+        : {}),
+    };
+    this.pendingDispatch.set(row.id, entry);
+
+    this.eventBus.emit('download.queued', {
+      downloadId: row.id,
+      requestId: row.request_id,
+      requestItemId: row.request_item_id,
+      title: row.title,
+    });
+    return entry;
+  }
+
   async dispatchPreparedDownload(
     downloadId: number,
-    payload: { url: string; headers?: Record<string, string> },
+    payload: DispatchDownloadPayload,
   ): Promise<DownloadDTO> {
     const row = this.db
       .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
@@ -1291,24 +1527,10 @@ export class DownloadManager {
       throw new DownloadError('NOT_FOUND', 'Download not found', 404);
     }
 
-    this.dispatchedMeta.delete(downloadId);
-    this.pendingDispatch.set(downloadId, {
-      url: payload.url,
-      headers: payload.headers,
-      notBeforeMs: 0,
-      retryCount: 0,
-    });
-
-    this.eventBus.emit('download.queued', {
-      downloadId: row.id,
-      requestId: row.request_id,
-      requestItemId: row.request_item_id,
-      title: row.title,
-    });
-
+    const entry = this.registerPendingDispatch(row, payload);
     const rawSettings = getRawSettings(this.db);
     const now = this.now();
-    const sourceHost = extractHostname(payload.url);
+    const sourceHost = this.getPendingHostKey(entry);
     const activeSlots = this.countActiveDispatchedSlots();
 
     if (
@@ -1329,6 +1551,48 @@ export class DownloadManager {
     return toDownloadDTO(latest ?? row);
   }
 
+  /**
+   * Registers ALL batch items into `pendingDispatch` up front, then dispatches available slots
+   * with per-item error isolation (`V03`) so a failure on item 1 never strands items 2..N.
+   */
+  async dispatchPreparedBatch(
+    items: ReadonlyArray<{ downloadId: number; payload: DispatchDownloadPayload }>,
+  ): Promise<DownloadDTO[]> {
+    const registered: Array<{ downloadId: number; row: DownloadRow; entry: PendingDispatchEntry }> =
+      [];
+
+    for (const item of items) {
+      const row = this.db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(item.downloadId);
+      if (!row) continue;
+      const entry = this.registerPendingDispatch(row, item.payload);
+      registered.push({ downloadId: item.downloadId, row, entry });
+    }
+
+    const rawSettings = getRawSettings(this.db);
+    for (const item of registered) {
+      const activeSlots = this.countActiveDispatchedSlots();
+      const now = this.now();
+      const sourceHost = this.getPendingHostKey(item.entry);
+      if (
+        activeSlots < rawSettings.maxConcurrentDownloads &&
+        this.isHostReady(sourceHost, now)
+      ) {
+        await this.dispatchPendingEntry(item.downloadId, {
+          propagateFatalError: false,
+        });
+      }
+    }
+
+    return registered.map((item) => {
+      const latest = this.db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(item.downloadId);
+      return toDownloadDTO(latest ?? item.row);
+    });
+  }
+
   async enqueueDownload(input: EnqueueDownloadInput): Promise<DownloadDTO> {
     const prepared = this.createDownloadRecordInTx(input);
     emitAutoUnhideEvents(
@@ -1338,7 +1602,10 @@ export class DownloadManager {
     );
     const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
       url: prepared.sourceUrl,
+      sourceRef: prepared.sourceRef,
       headers: prepared.headers,
+      skipRedirectResolve: prepared.skipRedirectResolve,
+      splitOverride: prepared.splitOverride,
     });
     this.emitLinkedRequestUpdates(prepared.linkedRequestUpdates);
     return dispatched;
@@ -1357,20 +1624,22 @@ export class DownloadManager {
       preparedList.flatMap((p) => p.linkedRequestUpdates.map((u) => u.rollup)),
     );
 
-    const results: DownloadDTO[] = [];
-    const succeededUpdates: LinkedRequestUpdate[] = [];
+    const allLinkedUpdates = preparedList.flatMap((p) => p.linkedRequestUpdates);
     try {
-      for (const prepared of preparedList) {
-        const dispatched = await this.dispatchPreparedDownload(prepared.download.id, {
-          url: prepared.sourceUrl,
-          headers: prepared.headers,
-        });
-        results.push(dispatched);
-        succeededUpdates.push(...prepared.linkedRequestUpdates);
-      }
-      return results;
+      return await this.dispatchPreparedBatch(
+        preparedList.map((prepared) => ({
+          downloadId: prepared.download.id,
+          payload: {
+            url: prepared.sourceUrl,
+            sourceRef: prepared.sourceRef,
+            headers: prepared.headers,
+            skipRedirectResolve: prepared.skipRedirectResolve,
+            splitOverride: prepared.splitOverride,
+          },
+        })),
+      );
     } finally {
-      this.emitLinkedRequestUpdates(succeededUpdates);
+      this.emitLinkedRequestUpdates(allLinkedUpdates);
     }
   }
 
@@ -1484,21 +1753,29 @@ export class DownloadManager {
       .query<
         Pick<
           DownloadRow,
-          'destination_base_dir' | 'destination_path' | 'jellyfin_naming' | 'media_type' | 'updated_at'
+          | 'destination_base_dir'
+          | 'destination_path'
+          | 'jellyfin_naming'
+          | 'media_type'
+          | 'updated_at'
+          | 'source_fingerprint_json'
         >,
         [MediaType, string]
       >(
-        `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, updated_at
+        `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, updated_at, source_fingerprint_json
          FROM downloads
          WHERE media_type = ?
            AND LOWER(imdb_id) = LOWER(?)
            AND status != 'cancelled'
          ORDER BY created_at DESC, id DESC
-         LIMIT 10`,
+         LIMIT 20`,
       )
       .all(mediaType, trimmedImdb);
 
     for (const row of rows) {
+      if (extractDownloadProvenance(row.source_fingerprint_json).fileRole === 'uncategorized') {
+        continue;
+      }
       const useJellyfinNaming = row.jellyfin_naming === 1;
       let candidateBaseDir = row.destination_base_dir?.trim() || null;
 
@@ -1664,29 +1941,45 @@ export class DownloadManager {
         .query("DELETE FROM download_subtitles WHERE download_id = ? AND status = 'staged'")
         .run(downloadId);
 
-      // If this cancelled download wrote the current show preference (e.g. accidental wrong folder),
-      // revert the preference to the prior non-cancelled download (or clear if none exist).
-      const currentPref = this.db
-        .query<TitleDownloadPreferenceRow, [MediaType, string]>(
-          'SELECT * FROM title_download_preferences WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)',
-        )
-        .get(row.media_type, row.imdb_id);
+      // If this cancelled video download wrote the current show preference (e.g. accidental wrong folder),
+      // revert the preference to the prior non-cancelled video download (or clear if none exist).
+      const cancelledFileRole = extractDownloadProvenance(row.source_fingerprint_json).fileRole;
+      const currentPref =
+        cancelledFileRole === 'uncategorized'
+          ? null
+          : this.db
+              .query<TitleDownloadPreferenceRow, [MediaType, string]>(
+                'SELECT * FROM title_download_preferences WHERE media_type = ? AND LOWER(imdb_id) = LOWER(?)',
+              )
+              .get(row.media_type, row.imdb_id);
       if (currentPref && currentPref.updated_at <= row.created_at) {
-        const prior = this.db
+        const priorCandidates = this.db
           .query<
-            Pick<DownloadRow, 'destination_base_dir' | 'destination_path' | 'jellyfin_naming' | 'media_type' | 'created_at'>,
+            Pick<
+              DownloadRow,
+              | 'destination_base_dir'
+              | 'destination_path'
+              | 'jellyfin_naming'
+              | 'media_type'
+              | 'created_at'
+              | 'source_fingerprint_json'
+            >,
             [MediaType, string, number]
           >(
-            `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, created_at
+            `SELECT destination_base_dir, destination_path, jellyfin_naming, media_type, created_at, source_fingerprint_json
              FROM downloads
              WHERE media_type = ?
                AND LOWER(imdb_id) = LOWER(?)
                AND id != ?
                AND status != 'cancelled'
              ORDER BY created_at DESC, id DESC
-             LIMIT 1`,
+             LIMIT 20`,
           )
-          .get(row.media_type, row.imdb_id, downloadId);
+          .all(row.media_type, row.imdb_id, downloadId);
+        const prior = priorCandidates.find(
+          (candidate) =>
+            extractDownloadProvenance(candidate.source_fingerprint_json).fileRole !== 'uncategorized',
+        );
 
         if (prior?.destination_base_dir) {
           this.db
@@ -1771,12 +2064,20 @@ export class DownloadManager {
       );
     }
 
-    let freshUrl: string;
-    let freshHeaders: Record<string, string>;
+    const provenance = extractDownloadProvenance(row.source_fingerprint_json);
+    const isUncategorized = provenance.fileRole === 'uncategorized';
+    const effectiveSkipRedirectResolve =
+      input.skipRedirectResolve ?? provenance.skipRedirectResolve;
+    const effectiveSplitOverride =
+      input.splitOverride !== undefined ? input.splitOverride : provenance.splitOverride;
+
+    let dispatchPayload: DispatchDownloadPayload;
+    let redactedUrl: string;
     let expectedBytes = input.expectedBytes ?? row.expected_bytes;
 
     if (input.url && input.url.trim().length > 0) {
-      freshUrl = validateHttpUrl(input.url);
+      const freshUrl = validateHttpUrl(input.url);
+      let freshHeaders: Record<string, string>;
       try {
         freshHeaders = validateProxyHeaders(input.headers);
       } catch (err) {
@@ -1786,8 +2087,57 @@ export class DownloadManager {
           400,
         );
       }
-    } else if (this.resolveFreshStreamUrl) {
-      const resolved = await this.resolveFreshStreamUrl(toDownloadDTO(row));
+      redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
+      dispatchPayload = {
+        url: freshUrl,
+        headers: freshHeaders,
+        skipRedirectResolve: effectiveSkipRedirectResolve,
+        splitOverride: effectiveSplitOverride,
+      };
+    } else if (provenance.sourceProvider === 'openlist') {
+      if (!provenance.openlistPath) {
+        throw new DownloadError(
+          'OPENLIST_PATH_MISSING',
+          'OpenList download is missing its logical path and cannot be retried automatically',
+          400,
+        );
+      }
+      let canonicalPath: string;
+      try {
+        canonicalPath = normalizeOpenListPath(provenance.openlistPath);
+      } catch (err) {
+        if (err instanceof OpenListError) {
+          throw new DownloadError(err.code, err.message, err.statusCode === 401 ? 403 : err.statusCode);
+        }
+        throw err;
+      }
+      // Lazy OpenList retry (`V07`): re-enqueue sourceRef without minting an ephemeral URL upfront
+      // and preserve `openlist:<path>` in `source_url_redacted`.
+      redactedUrl = `openlist:${canonicalPath}`;
+      dispatchPayload = {
+        sourceRef: { kind: 'openlist', path: canonicalPath },
+        headers: {},
+        skipRedirectResolve: effectiveSkipRedirectResolve,
+        splitOverride: effectiveSplitOverride,
+      };
+    } else if (provenance.sourceProvider === 'direct_url') {
+      // Never fall back to AIOStreams on direct_url downloads (`Proof 4`, `R08`).
+      throw new DownloadError(
+        'FRESH_URL_REQUIRED',
+        'A fresh download URL is required to retry a direct URL download',
+        400,
+      );
+    } else {
+      const retryResolver =
+        this.sourceResolverRegistry?.get('aiostreams')?.resolveRetry ?? this.resolveFreshStreamUrl;
+      if (!retryResolver) {
+        throw new DownloadError(
+          'FRESH_URL_REQUIRED',
+          'A fresh stream URL is required to retry this download',
+          400,
+        );
+      }
+      const resolved = await retryResolver(toDownloadDTO(row));
       if (!resolved || !resolved.url) {
         throw new DownloadError(
           'FRESH_URL_UNAVAILABLE',
@@ -1795,17 +2145,18 @@ export class DownloadManager {
           400,
         );
       }
-      freshUrl = validateHttpUrl(resolved.url);
-      freshHeaders = validateProxyHeaders(resolved.headers);
+      const freshUrl = validateHttpUrl(resolved.url);
+      const freshHeaders = validateProxyHeaders(resolved.headers);
       if (resolved.expectedBytes !== undefined) {
         expectedBytes = resolved.expectedBytes;
       }
-    } else {
-      throw new DownloadError(
-        'FRESH_URL_REQUIRED',
-        'A fresh stream URL is required to retry this download',
-        400,
-      );
+      redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
+      dispatchPayload = {
+        url: freshUrl,
+        headers: freshHeaders,
+        skipRedirectResolve: effectiveSkipRedirectResolve,
+        splitOverride: effectiveSplitOverride,
+      };
     }
 
     // Re-validate destination confinement and collision before clean restart
@@ -1830,44 +2181,51 @@ export class DownloadManager {
     mkdirSync(row.staging_dir, { recursive: true });
 
     const now = this.now();
-    const redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
-    const fingerprintJson =
-      input.sourceFingerprint !== undefined
-        ? input.sourceFingerprint
-          ? JSON.stringify(input.sourceFingerprint)
-          : null
-        : row.source_fingerprint_json;
+    // Preserve server-owned provenance keys across retries (`V06`)
+    const mergedFingerprint = mergeFingerprintPreservingProvenance(
+      row.source_fingerprint_json,
+      input.sourceFingerprint,
+      {
+        skipRedirectResolve: input.skipRedirectResolve,
+        splitOverride: input.splitOverride,
+      },
+    );
+    const fingerprintJson = mergedFingerprint ? JSON.stringify(mergedFingerprint) : null;
 
     const retryLinkedRollups = withImmediateTx(this.db, () => {
-      const allLinked = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id);
-      const originByReqId = this.getRequestOriginsInTx(allLinked.map((item) => item.request_id));
-      const existingLinked = allLinked.filter(
-        (item) =>
-          item.status === 'pending' ||
-          item.status === 'failed' ||
-          (item.status === 'cancelled' && originByReqId.get(item.request_id) === 'direct'),
-      );
-      const matchingItems = this.findMatchingActionableRequestItemsInTx(
-        row.media_type,
-        row.imdb_id,
-        row.season_key,
-        row.episode_key,
-      );
-
       const itemsToLink = new Map<number, number>();
-      for (const item of existingLinked) {
-        itemsToLink.set(item.id, item.request_id);
-      }
-      for (const item of matchingItems) {
-        itemsToLink.set(item.id, item.request_id);
-      }
+      let nextRequestId = isUncategorized ? null : row.request_id;
+      let nextRequestItemId = isUncategorized ? null : row.request_item_id;
 
-      let nextRequestId = row.request_id;
-      let nextRequestItemId = row.request_item_id;
-      if (nextRequestItemId == null && itemsToLink.size > 0) {
-        const first = itemsToLink.entries().next().value as [number, number];
-        nextRequestItemId = first[0];
-        nextRequestId = first[1];
+      // Uncategorized downloads stay completely isolated from requests on retry (`V02`)
+      if (!isUncategorized) {
+        const allLinked = this.getLinkedRequestItemsInTx(downloadId, row.request_item_id);
+        const originByReqId = this.getRequestOriginsInTx(allLinked.map((item) => item.request_id));
+        const existingLinked = allLinked.filter(
+          (item) =>
+            item.status === 'pending' ||
+            item.status === 'failed' ||
+            (item.status === 'cancelled' && originByReqId.get(item.request_id) === 'direct'),
+        );
+        const matchingItems = this.findMatchingActionableRequestItemsInTx(
+          row.media_type,
+          row.imdb_id,
+          row.season_key,
+          row.episode_key,
+        );
+
+        for (const item of existingLinked) {
+          itemsToLink.set(item.id, item.request_id);
+        }
+        for (const item of matchingItems) {
+          itemsToLink.set(item.id, item.request_id);
+        }
+
+        if (nextRequestItemId == null && itemsToLink.size > 0) {
+          const first = itemsToLink.entries().next().value as [number, number];
+          nextRequestItemId = first[0];
+          nextRequestId = first[1];
+        }
       }
 
       this.db
@@ -1914,10 +2272,7 @@ export class DownloadManager {
 
     emitAutoUnhideEvents(this.db, this.eventBus, retryLinkedRollups);
 
-    const dispatched = await this.dispatchPreparedDownload(downloadId, {
-      url: freshUrl,
-      headers: freshHeaders,
-    });
+    const dispatched = await this.dispatchPreparedDownload(downloadId, dispatchPayload);
     this.emitRequestRollups(retryLinkedRollups, { emitAutoUnhide: false });
     return dispatched;
   }
@@ -1974,10 +2329,7 @@ export class DownloadManager {
 
       if (!taskStatus) {
         // GID missing in aria2: check if a valid completed file already sits in staging
-        const check = validateStagedMedia(row.staging_dir, {
-          minSizeBytes: this.minMediaBytes,
-          expectedBytes: row.expected_bytes,
-        });
+        const check = this.validateStagedForRow(row);
         if (check.ok) {
           await this.finalizeDownload(row);
         } else {
@@ -2008,7 +2360,7 @@ export class DownloadManager {
           const nextRetryCount = meta.retryCount + 1;
           const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, null);
           const nextSplit = Math.max(1, Math.floor(meta.splitUsed / 2));
-          const sourceHost = extractHostname(meta.url);
+          const sourceHost = this.getPendingHostKey(meta);
           const resolvedHost = extractHostname(meta.resolvedUrl);
           this.recordHostCooldown(sourceHost, backoffMs);
           if (resolvedHost && resolvedHost !== sourceHost) {
@@ -2027,11 +2379,13 @@ export class DownloadManager {
           });
 
           this.pendingDispatch.set(row.id, {
-            url: meta.url,
+            ...(meta.url ? { url: meta.url } : {}),
+            ...(meta.sourceRef ? { sourceRef: meta.sourceRef } : {}),
             headers: meta.headers,
             notBeforeMs: now + backoffMs,
             retryCount: nextRetryCount,
             splitOverride: nextSplit,
+            skipRedirectResolve: meta.skipRedirectResolve,
           });
 
           console.warn(
@@ -2213,10 +2567,7 @@ export class DownloadManager {
           }
         }
 
-        const validation = validateStagedMedia(row.staging_dir, {
-          minSizeBytes: this.minMediaBytes,
-          expectedBytes: row.expected_bytes,
-        });
+        const validation = this.validateStagedForRow(row);
         if (validation.ok) {
           const ok = await this.finalizeDownload(row);
           if (ok) {
@@ -2237,6 +2588,28 @@ export class DownloadManager {
 
       // queued, downloading, paused
       if (!row.aria2_gid) {
+        const prov = extractDownloadProvenance(row.source_fingerprint_json);
+        if (
+          prov.sourceProvider === 'openlist' &&
+          prov.openlistPath &&
+          (row.status === 'queued' || row.status === 'paused')
+        ) {
+          try {
+            const canonicalPath = normalizeOpenListPath(prov.openlistPath);
+            this.pendingDispatch.set(row.id, {
+              sourceRef: { kind: 'openlist', path: canonicalPath },
+              headers: {},
+              notBeforeMs: 0,
+              retryCount: 0,
+              skipRedirectResolve: prov.skipRedirectResolve,
+              ...(prov.splitOverride !== null ? { splitOverride: prov.splitOverride } : {}),
+            });
+            summary.active += 1;
+            continue;
+          } catch {
+            // Fall through to mark failed if stored path is invalid
+          }
+        }
         this.cleanupStagingDir(row.staging_dir);
         this.markDownloadFailed(
           row,
@@ -2289,10 +2662,7 @@ export class DownloadManager {
       }
 
       // GID no longer exists in aria2: check if staging already holds a valid completed file
-      const validation = validateStagedMedia(row.staging_dir, {
-        minSizeBytes: this.minMediaBytes,
-        expectedBytes: row.expected_bytes,
-      });
+      const validation = this.validateStagedForRow(row);
       if (validation.ok) {
         const ok = await this.finalizeDownload(row);
         if (ok) summary.completed += 1;
@@ -2340,10 +2710,7 @@ export class DownloadManager {
         .query("UPDATE downloads SET status = 'validating', speed_bytes = 0, updated_at = ? WHERE id = ?")
         .run(validatingAt, row.id);
 
-      const validation = validateStagedMedia(row.staging_dir, {
-        minSizeBytes: this.minMediaBytes,
-        expectedBytes: row.expected_bytes,
-      });
+      const validation = this.validateStagedForRow(row);
 
       if (!validation.ok) {
         this.cleanupStagingDir(row.staging_dir);

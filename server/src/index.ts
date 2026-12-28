@@ -29,6 +29,7 @@ import { createCatalogRouter } from './routes/catalog';
 import { createCreditsRouter } from './routes/credits';
 import { createDownloadsRouter } from './routes/downloads';
 import { createEmailTestRouter } from './routes/email-test';
+import { createExternalSourcesRouter } from './routes/external-sources';
 import { createFilesRouter } from './routes/files';
 import {
   createJellyfinAdminRouter,
@@ -37,6 +38,8 @@ import {
 } from './routes/jellyfin';
 import { createNotificationTargetsRouter } from './routes/notification-targets';
 import { createNotificationsRouter } from './routes/notifications';
+import { createOpenListRouter } from './routes/openlist';
+import { createOpenListTestRouter } from './routes/openlist-test';
 import { createOpenSubtitlesTestRouter } from './routes/opensubtitles-test';
 import { createOutboxRouter } from './routes/outbox';
 import { createRequestsRouter } from './routes/requests';
@@ -53,7 +56,12 @@ import {
 } from './services/aria2';
 import { CinemetaService, type FetchLike } from './services/cinemeta';
 import { CreditsService } from './services/credits';
-import { DownloadError, DownloadManager } from './services/downloader';
+import {
+  DownloadError,
+  DownloadManager,
+  DownloadSourceResolverRegistry,
+} from './services/downloader';
+import { EpisodeMapperService } from './services/episode-mapper';
 import { getCanonicalMediaRoots, getEffectiveMediaRoots } from './services/filesystem';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
 import {
@@ -64,6 +72,7 @@ import { NotificationDigestService } from './services/notification-digest';
 import { EmailNotifier } from './services/notifiers/email';
 import type { EmailProviderFactory, SmtpTransportFactory } from './services/notifiers/email-providers';
 import { NotifierRegistry } from './services/notifiers/registry';
+import { OpenListError, OpenListService } from './services/openlist';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 import { OpenSubtitlesProvider } from './services/subtitles/opensubtitles';
 import type { SubtitleProvider } from './services/subtitles/provider';
@@ -122,6 +131,8 @@ export interface AppRuntimeContext {
   notificationDigestService: NotificationDigestService;
   notificationsService: NotificationsService;
   downloadManager: DownloadManager;
+  openlistService: OpenListService;
+  episodeMapperService: EpisodeMapperService;
   subtitleProvider: SubtitleProvider;
   subtitlesService: SubtitlesService;
   requestsService: RequestsService;
@@ -158,6 +169,11 @@ export interface CreateAppOptions {
   onNotificationDeliveriesQueued?: OnDeliveriesQueuedCallback;
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
+  openlistService?: OpenListService;
+  openlistFetch?: typeof fetch;
+  episodeMapperService?: EpisodeMapperService;
+  probeFetch?: typeof fetch;
+  externalSubtitleFetch?: typeof fetch;
   opensubtitlesFetch?: typeof fetch;
   subtitleProvider?: SubtitleProvider;
   subtitlesService?: SubtitlesService;
@@ -376,6 +392,108 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
         })
       : new UnconfiguredDownloaderAdapter());
 
+  const jellyfinAvailabilityCache =
+    options.jellyfinAvailabilityCache ?? new JellyfinAvailabilityCache();
+
+  const openlistService =
+    options.openlistService ??
+    new OpenListService({
+      db,
+      config,
+      fetchFn: options.openlistFetch,
+    });
+
+  const episodeMapperService =
+    options.episodeMapperService ??
+    new EpisodeMapperService({
+      db,
+      jellyfinAvailabilityCache,
+      jellyfinFetch: options.jellyfinFetch,
+    });
+
+  const sourceResolverRegistry = new DownloadSourceResolverRegistry();
+  sourceResolverRegistry.register({
+    provider: 'openlist',
+    resolveRef: async (ref) => {
+      try {
+        const target = await openlistService.resolveDownloadTarget(ref.path);
+        return {
+          url: target.url,
+          headers: target.headers,
+          expectedBytes: target.sizeBytes,
+        };
+      } catch (err) {
+        if (err instanceof OpenListError) {
+          throw new DownloadError(
+            err.code,
+            err.message,
+            err.statusCode === 401 ? 403 : err.statusCode,
+          );
+        }
+        throw err;
+      }
+    },
+  });
+
+  const resolveAioStreamsRetry = async (download: Parameters<NonNullable<ConstructorParameters<typeof DownloadManager>[0]['resolveFreshStreamUrl']>>[0]) => {
+    const rawSettings = getRawSettings(db);
+    const manifestUrl = rawSettings.aiostreamsManifestUrl;
+    if (!manifestUrl) return null;
+
+    const stremioId =
+      download.mediaType === 'series' && download.seasonKey >= 0 && download.episodeKey >= 0
+        ? `${download.imdbId}:${download.seasonKey}:${download.episodeKey}`
+        : download.imdbId;
+
+    const fpRaw = (download.sourceFingerprint ?? {}) as Partial<SourceFingerprint>;
+    const fingerprint: SourceFingerprint = {
+      releaseGroup: typeof fpRaw.releaseGroup === 'string' ? fpRaw.releaseGroup : null,
+      resolution: typeof fpRaw.resolution === 'string' ? fpRaw.resolution : null,
+      codec: typeof fpRaw.codec === 'string' ? fpRaw.codec : null,
+      hdr: Array.isArray(fpRaw.hdr)
+        ? fpRaw.hdr.filter((item): item is string => typeof item === 'string')
+        : [],
+      audio: Array.isArray(fpRaw.audio)
+        ? fpRaw.audio.filter((item): item is string => typeof item === 'string')
+        : [],
+      sizeBytes: typeof fpRaw.sizeBytes === 'number' ? fpRaw.sizeBytes : download.expectedBytes,
+      bingeGroup: typeof fpRaw.bingeGroup === 'string' ? fpRaw.bingeGroup : null,
+      filename: typeof fpRaw.filename === 'string' ? fpRaw.filename : null,
+      cacheStatus: fpRaw.cacheStatus,
+    };
+
+    const knownSecrets = [...getSecrets(), manifestUrl];
+    try {
+      const match = await aiostreamsService.matchSourceForRetry(
+        manifestUrl,
+        download.mediaType,
+        stremioId,
+        fingerprint,
+        {
+          preferCached: rawSettings.cachedOnlyDefault,
+          knownSecrets,
+        },
+      );
+      if (!match.matchedStream?.url) return null;
+      return {
+        url: match.matchedStream.url,
+        headers: match.matchedStream.proxyHeaders,
+        expectedBytes: match.matchedStream.sizeBytes,
+      };
+    } catch (err) {
+      const safeMessage = sanitizeErrorMessage(err, knownSecrets);
+      if (err instanceof AioStreamsError) {
+        throw new DownloadError(err.code, safeMessage, err.status);
+      }
+      throw new DownloadError('UPSTREAM_ERROR', safeMessage, 502);
+    }
+  };
+
+  sourceResolverRegistry.register({
+    provider: 'aiostreams',
+    resolveRetry: resolveAioStreamsRetry,
+  });
+
   const downloadManager =
     options.downloadManager ??
     new DownloadManager({
@@ -386,63 +504,9 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       minMediaBytes: options.minMediaBytes,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
       denylistedSystemRoots: options.denylistedSystemRoots,
-      resolveFreshStreamUrl: async (download) => {
-        const rawSettings = getRawSettings(db);
-        const manifestUrl = rawSettings.aiostreamsManifestUrl;
-        if (!manifestUrl) return null;
-
-        const stremioId =
-          download.mediaType === 'series' && download.seasonKey >= 0 && download.episodeKey >= 0
-            ? `${download.imdbId}:${download.seasonKey}:${download.episodeKey}`
-            : download.imdbId;
-
-        const fpRaw = (download.sourceFingerprint ?? {}) as Partial<SourceFingerprint>;
-        const fingerprint: SourceFingerprint = {
-          releaseGroup: typeof fpRaw.releaseGroup === 'string' ? fpRaw.releaseGroup : null,
-          resolution: typeof fpRaw.resolution === 'string' ? fpRaw.resolution : null,
-          codec: typeof fpRaw.codec === 'string' ? fpRaw.codec : null,
-          hdr: Array.isArray(fpRaw.hdr)
-            ? fpRaw.hdr.filter((item): item is string => typeof item === 'string')
-            : [],
-          audio: Array.isArray(fpRaw.audio)
-            ? fpRaw.audio.filter((item): item is string => typeof item === 'string')
-            : [],
-          sizeBytes: typeof fpRaw.sizeBytes === 'number' ? fpRaw.sizeBytes : download.expectedBytes,
-          bingeGroup: typeof fpRaw.bingeGroup === 'string' ? fpRaw.bingeGroup : null,
-          filename: typeof fpRaw.filename === 'string' ? fpRaw.filename : null,
-          cacheStatus: fpRaw.cacheStatus,
-        };
-
-        const knownSecrets = [...getSecrets(), manifestUrl];
-        try {
-          const match = await aiostreamsService.matchSourceForRetry(
-            manifestUrl,
-            download.mediaType,
-            stremioId,
-            fingerprint,
-            {
-              preferCached: rawSettings.cachedOnlyDefault,
-              knownSecrets,
-            },
-          );
-          if (!match.matchedStream?.url) return null;
-          return {
-            url: match.matchedStream.url,
-            headers: match.matchedStream.proxyHeaders,
-            expectedBytes: match.matchedStream.sizeBytes,
-          };
-        } catch (err) {
-          const safeMessage = sanitizeErrorMessage(err, knownSecrets);
-          if (err instanceof AioStreamsError) {
-            throw new DownloadError(err.code, safeMessage, err.status);
-          }
-          throw new DownloadError('UPSTREAM_ERROR', safeMessage, 502);
-        }
-      },
+      sourceResolverRegistry,
+      resolveFreshStreamUrl: resolveAioStreamsRetry,
     });
-
-  const jellyfinAvailabilityCache =
-    options.jellyfinAvailabilityCache ?? new JellyfinAvailabilityCache();
 
   const subtitleProvider =
     options.subtitleProvider ??
@@ -472,6 +536,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       eventBus,
       creditsService,
       subtitlesService,
+      openlistService,
+      externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
@@ -512,6 +578,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     notificationDigestService,
     notificationsService,
     downloadManager,
+    openlistService,
+    episodeMapperService,
     subtitleProvider,
     subtitlesService,
     requestsService,
@@ -618,6 +686,27 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     createOpenSubtitlesTestRouter({ db, subtitleProvider }),
   );
   app.route(
+    '/api/settings/test-openlist',
+    createOpenListTestRouter({ db, openlistService }),
+  );
+  app.route(
+    '/api/openlist',
+    createOpenListRouter({ db, openlistService }),
+  );
+  app.route(
+    '/api/external',
+    createExternalSourcesRouter({
+      db,
+      config,
+      episodeMapperService,
+      openlistService,
+      probeFetch: options.probeFetch,
+      externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
+      jellyfinDebounceMs: options.jellyfinDebounceMs,
+      denylistedSystemRoots: options.denylistedSystemRoots,
+    }),
+  );
+  app.route(
     '/api/settings',
     createSettingsRouter({
       db,
@@ -661,7 +750,18 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   );
   app.route(
     '/api/downloads',
-    createDownloadsRouter({ db, downloadManager, sseBroker, subtitlesService, requestsService }),
+    createDownloadsRouter({
+      db,
+      config,
+      downloadManager,
+      sseBroker,
+      subtitlesService,
+      requestsService,
+      openlistService,
+      externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
+      jellyfinDebounceMs: options.jellyfinDebounceMs,
+      denylistedSystemRoots: options.denylistedSystemRoots,
+    }),
   );
   app.route('/api/subtitles', createSubtitlesRouter({ db, subtitlesService }));
   app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
