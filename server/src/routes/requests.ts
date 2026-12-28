@@ -18,6 +18,10 @@ import {
   type RequestVisibility,
   type RequestsService,
 } from '../services/requests';
+import {
+  downloadSourceRefSchema,
+  externalSubtitleInputSchema,
+} from './external-sources';
 import { parsePaginationQuery } from './pagination';
 import { subtitleSelectionInputSchema } from './subtitles';
 
@@ -120,7 +124,11 @@ const createRequestSchema = z
 
 const streamInputSchema = z
   .object({
-    url: z.string().trim().min(1, 'stream.url is required').max(4096),
+    url: z.string().trim().min(1).max(4096).nullable().optional(),
+    sourceRef: downloadSourceRefSchema.nullable().optional(),
+    sourceProvider: z.enum(['aiostreams', 'openlist', 'direct_url']).optional(),
+    skipRedirectResolve: z.boolean().optional(),
+    splitOverride: z.number().int().min(1).max(16).nullable().optional(),
     headers: z.record(z.string(), z.string()).nullable().optional(),
     sourceName: z.string().max(1024).nullable().optional(),
     expectedBytes: z.number().int().positive().nullable().optional(),
@@ -128,7 +136,17 @@ const streamInputSchema = z
     originalFilename: z.string().max(1024).nullable().optional(),
     extension: z.string().max(16).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    const hasRef = Boolean(data.sourceRef);
+    const hasUrl = typeof data.url === 'string' && data.url.trim().length > 0;
+    if (!hasRef && !hasUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'stream requires either url or sourceRef',
+      });
+    }
+  });
 
 const destinationInputSchema = z
   .object({
@@ -146,6 +164,7 @@ const dispositionSchema = z
     stream: streamInputSchema.optional(),
     destination: destinationInputSchema.optional(),
     subtitles: z.array(subtitleSelectionInputSchema).max(20).optional(),
+    externalSubtitles: z.array(externalSubtitleInputSchema).max(20).optional(),
     note: z.string().max(1000).nullable().optional(),
     reason: z.string().max(1000).nullable().optional(),
   })
@@ -164,11 +183,19 @@ const dispositionSchema = z
           message: 'destination is required for download disposition',
         });
       }
-    } else if (data.subtitles && data.subtitles.length > 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'subtitles are only valid for download dispositions',
-      });
+    } else {
+      if (data.subtitles && data.subtitles.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'subtitles are only valid for download dispositions',
+        });
+      }
+      if (data.externalSubtitles && data.externalSubtitles.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'externalSubtitles are only valid for download dispositions',
+        });
+      }
     }
     if (data.action === 'decline' && (!data.reason || data.reason.trim().length === 0)) {
       ctx.addIssue({

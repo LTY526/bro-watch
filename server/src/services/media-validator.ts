@@ -389,4 +389,71 @@ export function validateStagedMedia(
   };
 }
 
+/**
+ * Validates staged raw/uncategorized files (`D14`): enforces staging directory safety,
+ * absence of symlinks and `.aria2` control files, and non-empty file size without
+ * restricting extensions or container magic bytes.
+ */
+export function validateStagedRawFile(stagingDir: string): MediaValidationResult {
+  if (!existsSync(stagingDir)) {
+    return {
+      ok: false,
+      code: 'STAGING_DIR_MISSING',
+      reason: 'Staging directory does not exist',
+    };
+  }
+
+  const dirStat = lstatSync(stagingDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    return {
+      ok: false,
+      code: 'STAGING_DIR_MISSING',
+      reason: 'Staging path is not a valid directory',
+    };
+  }
+
+  const scanned = collectStagedEntries(stagingDir);
+  if (scanned.hasSymlink) {
+    return {
+      ok: false,
+      code: 'SYMLINK_IN_STAGING',
+      reason: 'Staging directory contains a symbolic link',
+    };
+  }
+
+  if (scanned.hasAria2) {
+    return {
+      ok: false,
+      code: 'INCOMPLETE_ARIA2_CONTROL_FILE',
+      reason: 'Staging directory still contains an active .aria2 control file',
+    };
+  }
+
+  if (scanned.files.length === 0) {
+    return {
+      ok: false,
+      code: 'NO_STAGED_FILE',
+      reason: 'No completed file found in staging directory',
+    };
+  }
+
+  scanned.files.sort((a, b) => b.sizeBytes - a.sizeBytes);
+  const candidate = scanned.files[0]!;
+
+  if (candidate.sizeBytes <= 0) {
+    return {
+      ok: false,
+      code: 'FILE_TOO_SMALL',
+      reason: 'Downloaded file is empty (0 bytes)',
+    };
+  }
+
+  return {
+    ok: true,
+    filePath: candidate.filePath,
+    sizeBytes: candidate.sizeBytes,
+    detectedFormat: 'raw',
+  };
+}
+
 export const validateCompletedMedia = validateStagedMedia;

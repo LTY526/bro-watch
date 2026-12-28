@@ -12,6 +12,7 @@ import {
   browseFilesystemDir,
   browseMediaDir,
   buildDestinationPath,
+  buildUncategorizedDestinationPath,
   checkDestinationCollision,
   createMediaDir,
   getEffectiveMediaRoots,
@@ -42,6 +43,7 @@ const previewPathSchema = z.object({
   useJellyfinNaming: z.boolean().default(true),
   smartNaming: z.boolean().optional(),
   collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).default('error'),
+  fileRole: z.enum(['video', 'uncategorized']).optional(),
 });
 
 function handleFsError(err: unknown): { body: Record<string, unknown>; status: 400 | 403 | 404 | 409 } | null {
@@ -169,7 +171,7 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
     }
 
     try {
-      const built = buildDestinationPath({
+      const pathInput = {
         baseDir: parsed.data.baseDir,
         mediaRoots: resolveEffectiveRoots(),
         mediaType: parsed.data.mediaType,
@@ -182,7 +184,11 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
         extension: parsed.data.extension,
         useJellyfinNaming: parsed.data.useJellyfinNaming,
         smartNaming: parsed.data.smartNaming,
-      });
+      };
+      const built =
+        parsed.data.fileRole === 'uncategorized'
+          ? buildUncategorizedDestinationPath(pathInput)
+          : buildDestinationPath(pathInput);
 
       let exists = false;
       let resolvedPath = built.fullPath;

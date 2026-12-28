@@ -6,26 +6,38 @@ import {
   createRequireAuth,
   type AuthVariables,
 } from '../auth';
+import type { AppConfig } from '../config';
 import type { DownloadStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
 import {
   DownloadError,
   type DownloadManager,
 } from '../services/downloader';
+import type { OpenListService } from '../services/openlist';
 import type { RequestDTO, RequestsService } from '../services/requests';
+import { attachExternalSubtitlesToDownload } from '../services/subtitles/external';
 import type {
   SubtitleWarningDTO,
   SubtitlesService,
 } from '../services/subtitles/service';
+import {
+  downloadSourceRefSchema,
+  externalSubtitleInputSchema,
+} from './external-sources';
 import { parsePaginationQuery } from './pagination';
 import { subtitleSelectionInputSchema } from './subtitles';
 
 export interface DownloadsRouterDeps {
   db: Database;
+  config?: AppConfig;
   downloadManager: DownloadManager;
   sseBroker: SseBroker;
   subtitlesService?: SubtitlesService;
   requestsService?: RequestsService;
+  openlistService?: OpenListService;
+  externalSubtitleFetch?: typeof fetch;
+  jellyfinDebounceMs?: number;
+  denylistedSystemRoots?: readonly string[];
 }
 
 const VALID_STATUSES = new Set<DownloadStatus>([
@@ -56,29 +68,56 @@ const httpUrlOrEmptySchema = z
     { message: 'posterUrl must be a valid http:// or https:// URL' },
   );
 
-const enqueueItemSchema = z.object({
-  requestId: z.number().int().positive().nullable().optional(),
-  requestItemId: z.number().int().positive().nullable().optional(),
-  mediaType: z.enum(['movie', 'series']),
-  imdbId: z.string().trim().min(1, 'imdbId is required').max(64),
-  title: z.string().trim().min(1, 'title is required').max(512),
-  year: z.union([z.string(), z.number()]).nullable().optional(),
-  posterUrl: httpUrlOrEmptySchema.nullable().optional(),
-  season: z.number().int().min(0).max(9999).nullable().optional(),
-  episode: z.number().int().min(0).max(9999).nullable().optional(),
-  episodeTitle: z.string().max(512).nullable().optional(),
-  sourceUrl: z.string().trim().min(1, 'sourceUrl is required').max(4096),
-  sourceHeaders: z.record(z.string(), z.string()).nullable().optional(),
-  sourceFingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
-  destinationBaseDir: z.string().trim().min(1, 'destinationBaseDir is required').max(1024),
-  originalFilename: z.string().max(1024).nullable().optional(),
-  extension: z.string().max(16).nullable().optional(),
-  useJellyfinNaming: z.boolean().optional(),
-  smartNaming: z.boolean().optional(),
-  collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
-  expectedBytes: z.number().int().positive().nullable().optional(),
-  subtitles: z.array(subtitleSelectionInputSchema).max(20).optional(),
-});
+const enqueueItemSchema = z
+  .object({
+    requestId: z.number().int().positive().nullable().optional(),
+    requestItemId: z.number().int().positive().nullable().optional(),
+    mediaType: z.enum(['movie', 'series']),
+    imdbId: z.string().trim().min(1, 'imdbId is required').max(64),
+    title: z.string().trim().min(1, 'title is required').max(512),
+    year: z.union([z.string(), z.number()]).nullable().optional(),
+    posterUrl: httpUrlOrEmptySchema.nullable().optional(),
+    season: z.number().int().min(0).max(9999).nullable().optional(),
+    episode: z.number().int().min(0).max(9999).nullable().optional(),
+    episodeTitle: z.string().max(512).nullable().optional(),
+    sourceUrl: z.string().trim().min(1).max(4096).nullable().optional(),
+    sourceRef: downloadSourceRefSchema.nullable().optional(),
+    sourceProvider: z.enum(['aiostreams', 'openlist', 'direct_url']).optional(),
+    fileRole: z.enum(['video', 'uncategorized']).optional(),
+    skipRedirectResolve: z.boolean().optional(),
+    splitOverride: z.number().int().min(1).max(16).nullable().optional(),
+    sourceHeaders: z.record(z.string(), z.string()).nullable().optional(),
+    sourceFingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
+    destinationBaseDir: z.string().trim().min(1, 'destinationBaseDir is required').max(1024),
+    originalFilename: z.string().max(1024).nullable().optional(),
+    extension: z.string().max(16).nullable().optional(),
+    useJellyfinNaming: z.boolean().optional(),
+    smartNaming: z.boolean().optional(),
+    collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
+    expectedBytes: z.number().int().positive().nullable().optional(),
+    subtitles: z.array(subtitleSelectionInputSchema).max(20).optional(),
+    externalSubtitles: z.array(externalSubtitleInputSchema).max(20).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasRef = Boolean(data.sourceRef);
+    const hasUrl = typeof data.sourceUrl === 'string' && data.sourceUrl.trim().length > 0;
+    if (!hasRef && !hasUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Either sourceUrl or sourceRef is required',
+      });
+    }
+    if (
+      data.fileRole === 'uncategorized' &&
+      ((data.externalSubtitles && data.externalSubtitles.length > 0) ||
+        (data.subtitles && data.subtitles.length > 0))
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Subtitles cannot be attached to uncategorized downloads',
+      });
+    }
+  });
 
 const batchEnqueueSchema = z.object({
   items: z.array(enqueueItemSchema).min(1, 'At least one download item is required').max(100),
@@ -91,6 +130,8 @@ const retrySchema = z
     expectedBytes: z.number().int().positive().nullable().optional(),
     collisionPolicy: z.enum(['error', 'suffix', 'overwrite']).optional(),
     sourceFingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
+    skipRedirectResolve: z.boolean().optional(),
+    splitOverride: z.number().int().min(1).max(16).nullable().optional(),
   })
   .strict();
 
@@ -119,7 +160,18 @@ function handleDownloadError(
 export function createDownloadsRouter(
   deps: DownloadsRouterDeps,
 ): Hono<{ Variables: AuthVariables }> {
-  const { db, downloadManager, sseBroker, subtitlesService, requestsService } = deps;
+  const {
+    db,
+    config,
+    downloadManager,
+    sseBroker,
+    subtitlesService,
+    requestsService,
+    openlistService,
+    externalSubtitleFetch,
+    jellyfinDebounceMs,
+    denylistedSystemRoots,
+  } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
@@ -194,23 +246,42 @@ export function createDownloadsRouter(
           );
         }
         const downloads = await downloadManager.enqueueBatch(
-          parsedBatch.data.items.map(({ subtitles: _subtitles, ...item }) => ({
-            ...item,
-            createdBy: user.id,
-          })),
+          parsedBatch.data.items.map(
+            ({ subtitles: _subtitles, externalSubtitles: _extSubtitles, ...item }) => ({
+              ...item,
+              createdBy: user.id,
+            }),
+          ),
         );
         const subtitleWarnings: SubtitleWarningDTO[] = [];
-        if (subtitlesService) {
-          for (let i = 0; i < downloads.length; i++) {
-            const download = downloads[i]!;
-            const subtitles = parsedBatch.data.items[i]?.subtitles;
-            if (subtitles && subtitles.length > 0) {
-              const warnings = await subtitlesService.attachSubtitlesToDownload(
-                download.id,
-                subtitles,
-              );
-              subtitleWarnings.push(...warnings);
-            }
+        for (let i = 0; i < downloads.length; i++) {
+          const download = downloads[i]!;
+          if (download.status === 'failed' || download.status === 'cancelled') {
+            continue;
+          }
+          const subtitles = parsedBatch.data.items[i]?.subtitles;
+          if (subtitlesService && subtitles && subtitles.length > 0) {
+            const warnings = await subtitlesService.attachSubtitlesToDownload(
+              download.id,
+              subtitles,
+            );
+            subtitleWarnings.push(...warnings);
+          }
+          const externalSubtitles = parsedBatch.data.items[i]?.externalSubtitles;
+          if (config && externalSubtitles && externalSubtitles.length > 0) {
+            const warnings = await attachExternalSubtitlesToDownload(
+              download.id,
+              externalSubtitles,
+              {
+                db,
+                config,
+                openlistService,
+                fetchFn: externalSubtitleFetch,
+                jellyfinDebounceMs,
+                denylistedSystemRoots,
+              },
+            );
+            subtitleWarnings.push(...warnings);
           }
         }
         const requests: RequestDTO[] = [];
@@ -245,15 +316,31 @@ export function createDownloadsRouter(
         );
       }
 
-      const { subtitles, ...downloadInput } = parsedSingle.data;
+      const { subtitles, externalSubtitles, ...downloadInput } = parsedSingle.data;
       const download = await downloadManager.enqueueDownload({
         ...downloadInput,
         createdBy: user.id,
       });
-      const subtitleWarnings =
-        subtitlesService && subtitles && subtitles.length > 0
-          ? await subtitlesService.attachSubtitlesToDownload(download.id, subtitles)
-          : [];
+      const subtitleWarnings: SubtitleWarningDTO[] = [];
+      if (subtitlesService && subtitles && subtitles.length > 0) {
+        const warnings = await subtitlesService.attachSubtitlesToDownload(download.id, subtitles);
+        subtitleWarnings.push(...warnings);
+      }
+      if (config && externalSubtitles && externalSubtitles.length > 0) {
+        const warnings = await attachExternalSubtitlesToDownload(
+          download.id,
+          externalSubtitles,
+          {
+            db,
+            config,
+            openlistService,
+            fetchFn: externalSubtitleFetch,
+            jellyfinDebounceMs,
+            denylistedSystemRoots,
+          },
+        );
+        subtitleWarnings.push(...warnings);
+      }
       let request: RequestDTO | undefined;
       if (requestsService && download.requestId !== null) {
         try {
