@@ -112,7 +112,8 @@ describe('T01: Canonical Episode Mapper (R04, V02, V12, V13)', () => {
       tier: 3,
     });
 
-    // V12 regression #3: [2025][Show][01] skips year 2025 and extracts 01
+    // V12 regression #3: [2025][Show][01] skips year 2025 and extracts 01;
+    // unpadded bit-depth bracket tags [8] and [10] are skipped even when sole candidate
     expect(parseEpisodeFromFilename('[2025][Show][01].mkv')).toMatchObject({
       season: null,
       episode: 1,
@@ -123,11 +124,19 @@ describe('T01: Canonical Episode Mapper (R04, V02, V12, V13)', () => {
       episode: 4,
       tier: 4,
     });
-    expect(parseEpisodeFromFilename('[SubGroup][Anime][10][1080p][10bit].mkv')).toMatchObject({
+    expect(parseEpisodeFromFilename('[SubGroup][Anime][08][1080p][10bit].mkv')).toMatchObject({
       season: null,
-      episode: 10,
+      episode: 8,
       tier: 4,
     });
+    expect(parseEpisodeFromFilename('[SubGroup][Anime][10][01].mkv')).toMatchObject({
+      season: null,
+      episode: 1,
+      tier: 4,
+    });
+    expect(parseEpisodeFromFilename('[Group] Show [8].mkv')).toBeNull();
+    expect(parseEpisodeFromFilename('[Group] Show [10].mkv')).toBeNull();
+    expect(parseEpisodeFromFilename('[Group] Show [10][1080p].mkv')).toBeNull();
     expect(parseEpisodeFromFilename('[SubGroup] Anime - 06v2 [1080p].mkv')).toMatchObject({
       season: null,
       episode: 6,

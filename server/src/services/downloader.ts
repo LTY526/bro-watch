@@ -1433,8 +1433,8 @@ export class DownloadManager {
       this.dispatchedMeta.delete(downloadId);
       this.cleanupStagingDir(row.staging_dir);
       const safeError = sanitizeErrorMessage(err, this.collectSecrets(dynamicSecrets));
-      this.markDownloadFailed(row, safeError);
-      if (options.propagateFatalError) {
+      const markedFailed = this.markDownloadFailed(row, safeError);
+      if (markedFailed && options.propagateFatalError) {
         if (err instanceof DownloadError) {
           throw new DownloadError(err.code, safeError, err.statusCode, err.details);
         }
@@ -2890,17 +2890,32 @@ export class DownloadManager {
     this.emitResolvedEvents(outcome.resolvedEvents);
   }
 
-  private markDownloadFailed(row: DownloadRow, redactedError: string): void {
+  private markDownloadFailed(row: DownloadRow, redactedError: string): boolean {
     const now = this.now();
     const outcome = withImmediateTx(this.db, () => {
-      this.db
+      const current = this.db
+        .query<Pick<DownloadRow, 'status'>, [number]>('SELECT status FROM downloads WHERE id = ?')
+        .get(row.id);
+      if (
+        !current ||
+        current.status === 'cancelled' ||
+        current.status === 'completed' ||
+        current.status === 'failed'
+      ) {
+        return null;
+      }
+
+      const updateRes = this.db
         .query(
           `UPDATE downloads
            SET status = 'failed', aria2_gid = NULL, speed_bytes = 0, eta_seconds = NULL,
                error_message = ?, updated_at = ?
-           WHERE id = ?`,
+           WHERE id = ? AND status NOT IN ('cancelled', 'completed', 'failed')`,
         )
         .run(redactedError, now, row.id);
+      if (updateRes.changes === 0) {
+        return null;
+      }
 
       const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
       const itemsToUpdate = linkedItems.filter(
@@ -2925,6 +2940,10 @@ export class DownloadManager {
     this.lastSseBroadcastAt.delete(row.id);
     this.lastDbPersistAt.delete(row.id);
 
+    if (!outcome) {
+      return false;
+    }
+
     this.eventBus.emit('download.failed', {
       downloadId: row.id,
       requestId: row.request_id,
@@ -2934,6 +2953,7 @@ export class DownloadManager {
 
     this.emitRequestRollups(outcome.requestRollups);
     this.emitResolvedEvents(outcome.resolvedEvents);
+    return true;
   }
 
   private cleanupStagingDir(stagingDir: string): void {

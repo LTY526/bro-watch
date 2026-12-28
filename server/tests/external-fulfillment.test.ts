@@ -932,4 +932,83 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
       .get();
     expect(totalDownloads?.count).toBe(1);
   });
+
+  test('cancel-during-OpenList-resolution race never flips cancelled download to failed when late resolution rejects', async () => {
+    let releaseResolve!: () => void;
+    let rejectResolve!: (err: Error) => void;
+    const resolveEntered = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const pendingResolution = new Promise<Response>((_, reject) => {
+      rejectResolve = reject;
+    });
+
+    const mockOpenlistFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('/api/fs/get')) {
+        releaseResolve();
+        return pendingResolution;
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+        CONFIG_DIR: path.join(tempRoot, 'config'),
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: new ControlledFakeAdapter(),
+      openlistFetch: mockOpenlistFetch,
+    });
+    runtimes.push(runtime);
+    const { app, db, downloadManager } = runtime;
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        openlistEnabled: true,
+        openlistUrl: 'http://openlist.local:5244',
+        openlistToken: 'ol-token',
+      }),
+    });
+
+    const enqueuePromise = downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt9292929',
+      title: 'Race Cancel Test',
+      year: '2025',
+      sourceRef: { kind: 'openlist', path: '/quark/Race/movie.mkv' },
+      destinationBaseDir: mediaRoot,
+      createdBy: 1,
+    });
+
+    await resolveEntered;
+    const dlRow = db
+      .query<DownloadRow, []>('SELECT * FROM downloads ORDER BY id DESC LIMIT 1')
+      .get()!;
+    expect(dlRow.status).toBe('queued');
+
+    // Cancel while OpenList /api/fs/get is still in flight
+    const cancelled = await downloadManager.cancelDownload(dlRow.id);
+    expect(cancelled.status).toBe('cancelled');
+
+    // Now reject the in-flight OpenList resolution
+    rejectResolve(new Error('upstream exploded'));
+    const enqueueOutcome = await enqueuePromise;
+    expect(enqueueOutcome.status).toBe('cancelled');
+    expect(enqueueOutcome.errorMessage).toBeNull();
+
+    const finalRow = downloadManager.getDownload(dlRow.id)!;
+    expect(finalRow.status).toBe('cancelled');
+    expect(finalRow.errorMessage).toBeNull();
+
+    const linkedItem = db
+      .query<{ status: string }, [number]>('SELECT status FROM request_items WHERE id = ?')
+      .get(dlRow.request_item_id!);
+    expect(linkedItem?.status).toBe('cancelled');
+  });
 });

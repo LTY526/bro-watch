@@ -428,4 +428,95 @@ describe('T01: Paired & Standalone External Subtitles and Uncategorized Target E
     expect(targetsRes.targets).toHaveLength(1);
     expect(targetsRes.targets[0]?.videoPath).toBe(videoFile);
   });
+
+  test('enforces fetch timeout across stalled response bodies and strips auth headers on cross-origin redirects', async () => {
+    const { installStandaloneExternalSubtitles } = await import(
+      '../src/services/subtitles/external'
+    );
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+        CONFIG_DIR: path.join(tempRoot, 'config'),
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: makeFakeAdapter(),
+    });
+    runtimes.push(runtime);
+
+    let abortFired = false;
+    let bodyCancelled = false;
+    let redirectedHeaders: Record<string, string> = {};
+
+    const stalledFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('stalled.srt')) {
+        init?.signal?.addEventListener('abort', () => {
+          abortFired = true;
+        });
+        const stalledStream = new ReadableStream({
+          start() {
+            // Never enqueue or close
+          },
+          cancel() {
+            bodyCancelled = true;
+          },
+        });
+        return new Response(stalledStream, { status: 200 });
+      }
+      if (url.startsWith('https://origin-a.example/sub.srt')) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://cdn-b.example/sub.srt' },
+        });
+      }
+      if (url.startsWith('https://cdn-b.example/sub.srt')) {
+        redirectedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        return new Response('1\n00:00:01,000 --> 00:00:02,000\nRedirected\n', { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const outcome = await installStandaloneExternalSubtitles(
+      {
+        mediaType: 'movie',
+        imdbId: 'tt8884444',
+        title: 'Timeout Test',
+        year: '2025',
+        destinationBaseDir: mediaRoot,
+        useJellyfinNaming: true,
+        items: [
+          {
+            language: 'en',
+            sourceUrl: 'https://slow.example/stalled.srt',
+          },
+          {
+            language: 'zh-cn',
+            sourceUrl: 'https://origin-a.example/sub.srt',
+            sourceHeaders: { Cookie: 'sid=secret', 'User-Agent': 'SubUA' },
+          },
+        ],
+      },
+      {
+        db: runtime.db,
+        config: runtime.config,
+        fetchFn: stalledFetch,
+        timeoutMs: 80,
+      },
+    );
+
+    expect(abortFired).toBe(true);
+    expect(bodyCancelled).toBe(true);
+    expect(outcome.results[0]).toMatchObject({
+      status: 'failed',
+      code: 'SUBTITLE_FETCH_TIMEOUT',
+    });
+    expect(outcome.results[1]).toMatchObject({
+      status: 'saved',
+      language: 'zh-cn',
+    });
+    expect(redirectedHeaders.cookie).toBeUndefined();
+    expect(redirectedHeaders['user-agent']).toBe('SubUA');
+  });
 });

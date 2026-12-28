@@ -324,31 +324,17 @@ export function parseEpisodeFromFilename(
     };
   }
 
-  // Tier 4: Anime brackets and separators (global matchAll skipping years, resolutions, codecs, bit-depths per V12)
-  const bracketCandidates: Array<{ num: number; isBitDepthCandidate: boolean }> = [];
+  // Tier 4: Anime brackets and separators (global matchAll skipping years, resolutions, codecs, and bit-depths per V12)
   for (const match of stem.matchAll(/\[(\d{1,4})(?:v\d+)?\]/gi)) {
     const rawNum = match[1];
     if (!rawNum) continue;
     const num = Number.parseInt(rawNum, 10);
     if (isIgnoredNumber(num)) continue;
-    // Bare `[8]` or `[10]` without leading zero may be a bit-depth tag; deprioritize if another bracket exists
-    const isBitDepthCandidate = KNOWN_BIT_DEPTHS.has(num) && !rawNum.startsWith('0');
-    bracketCandidates.push({ num, isBitDepthCandidate });
-  }
-  const preferredBracket = bracketCandidates.find((c) => !c.isBitDepthCandidate);
-  if (preferredBracket) {
+    // Skip unpadded bit-depth bracket tags `[8]` and `[10]` (keep zero-padded `[08]` as episode 8)
+    if (KNOWN_BIT_DEPTHS.has(num) && !rawNum.startsWith('0')) continue;
     return {
       season: null,
-      episode: preferredBracket.num,
-      tier: 4,
-      confidence: 'medium',
-      isEpisodeOnly: true,
-    };
-  }
-  if (bracketCandidates.length === 1 && bracketCandidates[0]) {
-    return {
-      season: null,
-      episode: bracketCandidates[0].num,
+      episode: num,
       tier: 4,
       confidence: 'medium',
       isEpisodeOnly: true,

@@ -161,7 +161,7 @@ async function sendProbeRequest(
   method: 'HEAD' | 'GET',
   options: {
     fetchFn: typeof fetch;
-    timeoutMs: number;
+    deadlineMs: number;
     maxRedirects: number;
   },
 ): Promise<{ response: Response; finalUrl: string }> {
@@ -169,9 +169,13 @@ async function sendProbeRequest(
   let currentHeaders: Record<string, string> = { ...initialHeaders };
 
   for (let hop = 0; hop <= options.maxRedirects; hop++) {
+    const remainingMs = options.deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error('URL probe timed out');
+    }
     const parsedCurrent = new URL(currentUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), remainingMs);
 
     try {
       const reqHeaders: Record<string, string> = { ...currentHeaders };
@@ -276,10 +280,11 @@ async function probeSingleUrl(
   }
 
   try {
+    const deadlineMs = Date.now() + options.timeoutMs;
     let usedRangeFallback = false;
     let { response, finalUrl } = await sendProbeRequest(trimmedUrl, headers, 'HEAD', {
       fetchFn: options.fetchFn,
-      timeoutMs: options.timeoutMs,
+      deadlineMs,
       maxRedirects: options.maxRedirects,
     });
 
@@ -287,7 +292,7 @@ async function probeSingleUrl(
       usedRangeFallback = true;
       const fallback = await sendProbeRequest(trimmedUrl, headers, 'GET', {
         fetchFn: options.fetchFn,
-        timeoutMs: options.timeoutMs,
+        deadlineMs,
         maxRedirects: options.maxRedirects,
       });
       response = fallback.response;

@@ -92,10 +92,28 @@ export interface ExternalSubtitlesDeps {
   config: AppConfig;
   openlistService?: OpenListService;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
   jellyfinDebounceMs?: number;
   denylistedSystemRoots?: readonly string[];
   fsOps?: MoveFsOps;
   now?: () => number;
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_EXTERNAL_SUBTITLE_REDIRECTS = 5;
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+]);
+
+function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
+  const filtered: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    if (CROSS_ORIGIN_STRIPPED_HEADERS.has(key.toLowerCase())) continue;
+    filtered[key] = value;
+  }
+  return filtered;
 }
 
 function getErrCode(err: unknown): string | undefined {
@@ -169,7 +187,13 @@ function isHtmlErrorPayload(bytes: Buffer, contentType: string | null): boolean 
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => {});
+    throw new SubtitleError('SUBTITLE_FETCH_TIMEOUT', 'External subtitle download timed out', 502);
+  }
+
   const contentLength = response.headers.get('content-length');
   if (contentLength && /^\d+$/.test(contentLength.trim())) {
     const declared = Number.parseInt(contentLength.trim(), 10);
@@ -185,6 +209,9 @@ async function readBoundedResponseBytes(
 
   if (!response.body) {
     const arr = await response.arrayBuffer();
+    if (signal?.aborted) {
+      throw new SubtitleError('SUBTITLE_FETCH_TIMEOUT', 'External subtitle download timed out', 502);
+    }
     if (arr.byteLength > maxBytes) {
       throw new SubtitleError(
         'SUBTITLE_TOO_LARGE',
@@ -199,9 +226,40 @@ async function readBoundedResponseBytes(
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
 
+  let onAbort: (() => void) | undefined;
+  const abortPromise = signal
+    ? new Promise<never>((_, reject) => {
+        onAbort = () => {
+          reject(
+            new SubtitleError(
+              'SUBTITLE_FETCH_TIMEOUT',
+              'External subtitle download timed out',
+              502,
+            ),
+          );
+          void reader.cancel().catch(() => {});
+        };
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
+    : null;
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const readPromise = reader.read();
+      const { done, value } = abortPromise
+        ? await Promise.race([readPromise, abortPromise])
+        : await readPromise;
+      if (signal?.aborted) {
+        throw new SubtitleError(
+          'SUBTITLE_FETCH_TIMEOUT',
+          'External subtitle download timed out',
+          502,
+        );
+      }
       if (done) break;
       if (!value) continue;
       totalBytes += value.byteLength;
@@ -216,6 +274,9 @@ async function readBoundedResponseBytes(
       chunks.push(value);
     }
   } finally {
+    if (signal && onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
     reader.releaseLock();
   }
 
@@ -321,8 +382,9 @@ async function fetchExternalSubtitleBytes(
   });
 
   const fetchFn = deps.fetchFn ?? fetch;
+  const timeoutMs = Math.max(1, deps.timeoutMs ?? EXTERNAL_SUBTITLE_TIMEOUT_MS);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), EXTERNAL_SUBTITLE_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const secrets = [
     ...getKnownSecrets(deps.db, deps.config),
     resolvedUrl,
@@ -331,14 +393,69 @@ async function fetchExternalSubtitleBytes(
   ];
 
   let response: Response;
+  let bytes: Buffer;
   try {
-    response = await fetchFn(resolvedUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal,
-    });
+    let currentUrl = resolvedUrl;
+    let currentHeaders = { ...headers };
+    let finalResponse: Response | null = null;
+
+    for (let hop = 0; hop <= MAX_EXTERNAL_SUBTITLE_REDIRECTS; hop++) {
+      const parsedCurrent = new URL(currentUrl);
+      const res = await fetchFn(currentUrl, {
+        method: 'GET',
+        headers: currentHeaders,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      if (REDIRECT_STATUSES.has(res.status)) {
+        void res.body?.cancel().catch(() => {});
+        const location = res.headers.get('location');
+        if (!location || hop === MAX_EXTERNAL_SUBTITLE_REDIRECTS) {
+          throw new SubtitleError('SUBTITLE_FETCH_FAILED', 'Too many redirects fetching subtitle', 502);
+        }
+        const nextParsed = new URL(location, currentUrl);
+        if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+          throw new SubtitleError('INVALID_SUBTITLE_URL', 'Subtitle redirect must use http:// or https://', 400);
+        }
+        if (nextParsed.origin !== parsedCurrent.origin) {
+          currentHeaders = stripCrossOriginHeaders(currentHeaders);
+        }
+        currentUrl = nextParsed.toString();
+        secrets.push(currentUrl);
+        continue;
+      }
+
+      finalResponse = res;
+      break;
+    }
+
+    if (!finalResponse) {
+      throw new SubtitleError('SUBTITLE_FETCH_FAILED', 'Failed to fetch external subtitle', 502);
+    }
+    response = finalResponse;
+
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      throw new SubtitleError(
+        'SUBTITLE_FETCH_FAILED',
+        `External subtitle download returned HTTP ${response.status}`,
+        502,
+      );
+    }
+
+    bytes = await readBoundedResponseBytes(
+      response,
+      MAX_EXTERNAL_SUBTITLE_BYTES,
+      controller.signal,
+    );
   } catch (err) {
+    if (err instanceof SubtitleError) {
+      throw err;
+    }
+    if (controller.signal.aborted) {
+      throw new SubtitleError('SUBTITLE_FETCH_TIMEOUT', 'External subtitle download timed out', 502);
+    }
     throw new SubtitleError(
       'SUBTITLE_FETCH_FAILED',
       sanitizeErrorMessage(err, secrets) || 'Failed to fetch external subtitle',
@@ -348,16 +465,6 @@ async function fetchExternalSubtitleBytes(
     clearTimeout(timer);
   }
 
-  if (!response.ok) {
-    void response.body?.cancel().catch(() => {});
-    throw new SubtitleError(
-      'SUBTITLE_FETCH_FAILED',
-      `External subtitle download returned HTTP ${response.status}`,
-      502,
-    );
-  }
-
-  const bytes = await readBoundedResponseBytes(response, MAX_EXTERNAL_SUBTITLE_BYTES);
   if (bytes.length === 0) {
     throw new SubtitleError('EMPTY_SUBTITLE_FILE', 'Downloaded external subtitle is empty', 502);
   }
