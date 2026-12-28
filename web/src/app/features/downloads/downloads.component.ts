@@ -12,19 +12,27 @@ import { RouterLink } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
+  lucideChevronDown,
+  lucideChevronUp,
+  lucideCloud,
   lucideDownload,
+  lucideFile,
+  lucideLink,
   lucidePause,
   lucidePlay,
   lucideRefreshCw,
   lucideRotateCcw,
   lucideTrash2,
+  lucideX,
   lucideXCircle,
 } from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription } from '@spartan-ng/helm/alert';
 import { HlmBadge } from '@spartan-ng/helm/badge';
 import { HlmButton } from '@spartan-ng/helm/button';
 import { HlmCard } from '@spartan-ng/helm/card';
+import { HlmInput } from '@spartan-ng/helm/input';
 import { HlmProgress, HlmProgressIndicator } from '@spartan-ng/helm/progress';
+import { HlmSwitch } from '@spartan-ng/helm/switch';
 import { ApiError, ApiService } from '../../core/api.service';
 import {
   DownloadsStoreService,
@@ -35,6 +43,13 @@ import type { DownloadDTO, DownloadsListResponse } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import { PaginationComponent } from '../../shared/pagination.component';
 import { formatBytes, formatEpisodeCode, formatEta } from '../requests/requests.utils';
+import {
+  buildDirectUrlRetryPayload,
+  isDirectUrlDownload,
+  isOpenListDownload,
+  isUncategorizedDownload,
+  resolveDownloadProviderBadgeLabel,
+} from '../title/external-fulfillment.utils';
 
 const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
 
@@ -48,17 +63,25 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
     HlmBadge,
     HlmButton,
     HlmCard,
+    HlmInput,
     HlmProgress,
     HlmProgressIndicator,
+    HlmSwitch,
     NgIcon,
     PaginationComponent,
   ],
   viewProviders: [
     provideIcons({
+      lucideChevronDown,
+      lucideChevronUp,
+      lucideCloud,
       lucideDownload,
+      lucideFile,
+      lucideLink,
       lucideRefreshCw,
       lucidePause,
       lucidePlay,
+      lucideX,
       lucideXCircle,
       lucideRotateCcw,
       lucideTrash2,
@@ -159,6 +182,35 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                       {{ formatEp(dl.seasonKey, dl.episodeKey) }}
                     </span>
                   }
+                  @if (providerBadge(dl); as providerLabel) {
+                    <span
+                      hlmBadge
+                      variant="secondary"
+                      class="gap-1 font-mono text-[10px]"
+                      [class.bg-indigo-500/15]="dl.sourceProvider === 'openlist'"
+                      [class.text-indigo-600]="dl.sourceProvider === 'openlist'"
+                      [class.dark:text-indigo-400]="dl.sourceProvider === 'openlist'"
+                      [class.bg-amber-500/15]="dl.sourceProvider === 'direct_url'"
+                      [class.text-amber-600]="dl.sourceProvider === 'direct_url'"
+                      [class.dark:text-amber-400]="dl.sourceProvider === 'direct_url'"
+                    >
+                      <ng-icon
+                        [name]="dl.sourceProvider === 'openlist' ? 'lucideCloud' : 'lucideLink'"
+                        size="10"
+                      />
+                      {{ providerLabel }}
+                    </span>
+                  }
+                  @if (isExtraFile(dl)) {
+                    <span
+                      hlmBadge
+                      variant="outline"
+                      class="gap-1 font-mono text-[10px]"
+                    >
+                      <ng-icon name="lucideFile" size="10" />
+                      Extra
+                    </span>
+                  }
                   <span
                     hlmBadge
                     class="font-mono text-[10px]"
@@ -223,16 +275,29 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                 }
 
                 @if (dl.status === 'failed' || dl.status === 'cancelled') {
-                  <button
-                    hlmBtn
-                    type="button"
-                    size="sm"
-                    [disabled]="busyId() === dl.id"
-                    (click)="retry(dl)"
-                  >
-                    <ng-icon name="lucideRotateCcw" size="13" />
-                    Retry (Re-fetch URL)
-                  </button>
+                  @if (isDirectUrl(dl)) {
+                    <button
+                      hlmBtn
+                      type="button"
+                      size="sm"
+                      [disabled]="busyId() === dl.id"
+                      (click)="openDirectRetryModal(dl)"
+                    >
+                      <ng-icon name="lucideRotateCcw" size="13" />
+                      Retry with Fresh URL
+                    </button>
+                  } @else {
+                    <button
+                      hlmBtn
+                      type="button"
+                      size="sm"
+                      [disabled]="busyId() === dl.id"
+                      (click)="retry(dl)"
+                    >
+                      <ng-icon name="lucideRotateCcw" size="13" />
+                      {{ isOpenList(dl) ? 'Retry (Re-resolve)' : 'Retry (Re-fetch URL)' }}
+                    </button>
+                  }
                 }
 
                 @if (isTerminal(dl.status)) {
@@ -307,6 +372,173 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
           (pageChange)="onHistoryPageChange($event)"
         />
       }
+
+      <!-- Direct URL Retry with Fresh URL Modal -->
+      @if (directRetryTarget(); as retryTarget) {
+        <div
+          class="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-xs sm:items-center sm:p-4"
+          (click)="closeDirectRetryModal()"
+        >
+          <div
+            class="flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden rounded-t-2xl border border-border bg-card pb-safe shadow-2xl sm:rounded-2xl sm:pb-0"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Retry with Fresh URL"
+            (click)="$event.stopPropagation()"
+          >
+            <div class="mx-auto mt-2 h-1 w-10 rounded-full bg-muted-foreground/30 sm:hidden"></div>
+
+            <div class="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <div class="min-w-0">
+                <h2 class="truncate text-base font-semibold text-foreground">Retry with Fresh URL</h2>
+                <p class="truncate text-xs text-muted-foreground">
+                  {{ retryTarget.title }}
+                  @if (retryTarget.mediaType === 'series' && retryTarget.seasonKey >= 0 && retryTarget.episodeKey >= 0) {
+                    · {{ formatEp(retryTarget.seasonKey, retryTarget.episodeKey) }}
+                  }
+                </p>
+              </div>
+              <button
+                hlmBtn
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Close retry modal"
+                (click)="closeDirectRetryModal()"
+              >
+                <ng-icon name="lucideX" size="16" />
+              </button>
+            </div>
+
+            <div class="flex-1 space-y-3.5 overflow-y-auto p-5">
+              <div class="space-y-1.5">
+                <label for="retry-fresh-url" class="text-xs font-semibold text-foreground">
+                  Replacement HTTP(S) URL
+                </label>
+                <input
+                  id="retry-fresh-url"
+                  hlmInput
+                  type="url"
+                  class="font-mono text-xs"
+                  placeholder="https://..."
+                  [value]="directRetryUrl()"
+                  (input)="directRetryUrl.set($any($event.target).value); directRetryError.set(null)"
+                />
+              </div>
+
+              <div class="rounded-xl border border-border bg-muted/20">
+                <button
+                  type="button"
+                  class="flex w-full items-center justify-between gap-2 px-3.5 py-2 text-left text-xs font-semibold text-foreground hover:bg-muted/40"
+                  [attr.aria-expanded]="directRetryHeadersOpen()"
+                  (click)="directRetryHeadersOpen.set(!directRetryHeadersOpen())"
+                >
+                  <span>Optional Request Headers</span>
+                  <ng-icon
+                    [name]="directRetryHeadersOpen() ? 'lucideChevronUp' : 'lucideChevronDown'"
+                    size="14"
+                    class="text-muted-foreground"
+                  />
+                </button>
+
+                @if (directRetryHeadersOpen()) {
+                  <div class="space-y-2.5 border-t border-border/70 p-3.5">
+                    <div class="space-y-1">
+                      <label for="retry-ua" class="text-[11px] font-medium text-muted-foreground">
+                        User-Agent
+                      </label>
+                      <input
+                        id="retry-ua"
+                        hlmInput
+                        class="h-8 text-xs"
+                        placeholder="Mozilla/5.0 ..."
+                        [value]="directRetryUserAgent()"
+                        (input)="directRetryUserAgent.set($any($event.target).value)"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="retry-cookie" class="text-[11px] font-medium text-muted-foreground">
+                        Cookie
+                      </label>
+                      <input
+                        id="retry-cookie"
+                        hlmInput
+                        type="password"
+                        class="h-8 text-xs"
+                        placeholder="Optional cookie string..."
+                        [value]="directRetryCookie()"
+                        (input)="directRetryCookie.set($any($event.target).value)"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="retry-referer" class="text-[11px] font-medium text-muted-foreground">
+                        Referer
+                      </label>
+                      <input
+                        id="retry-referer"
+                        hlmInput
+                        class="h-8 text-xs"
+                        placeholder="https://..."
+                        [value]="directRetryReferer()"
+                        (input)="directRetryReferer.set($any($event.target).value)"
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <label for="retry-custom-headers" class="text-[11px] font-medium text-muted-foreground">
+                        Additional Headers (<code class="font-mono">Header-Name: value</code>)
+                      </label>
+                      <textarea
+                        id="retry-custom-headers"
+                        rows="2"
+                        class="w-full rounded-lg border border-input bg-background px-3 py-1.5 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+                        placeholder="Authorization: Bearer ..."
+                        [value]="directRetryCustomHeaders()"
+                        (input)="directRetryCustomHeaders.set($any($event.target).value)"
+                      ></textarea>
+                    </div>
+                  </div>
+                }
+              </div>
+
+              <label class="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <hlm-switch
+                  [checked]="directRetrySkipRedirect()"
+                  (checkedChange)="directRetrySkipRedirect.set($event)"
+                />
+                <span>Skip redirect pre-probe (recommended for signed / single-use links)</span>
+              </label>
+
+              @if (directRetryError()) {
+                <div hlmAlert variant="destructive">
+                  <ng-icon name="lucideAlertCircle" size="15" />
+                  <div hlmAlertDescription class="text-xs">{{ directRetryError() }}</div>
+                </div>
+              }
+            </div>
+
+            <div class="flex justify-end gap-2 border-t border-border bg-card px-5 py-3">
+              <button
+                hlmBtn
+                type="button"
+                variant="outline"
+                [disabled]="directRetrySubmitting()"
+                (click)="closeDirectRetryModal()"
+              >
+                Cancel
+              </button>
+              <button
+                hlmBtn
+                type="button"
+                [disabled]="directRetrySubmitting() || directRetryUrl().trim().length === 0"
+                (click)="submitDirectRetry()"
+              >
+                <ng-icon name="lucideRotateCcw" size="14" />
+                {{ directRetrySubmitting() ? 'Queueing...' : 'Retry Download' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      }
     </div>
   `,
 })
@@ -319,6 +551,17 @@ export class DownloadsComponent implements OnInit, OnDestroy {
 
   protected readonly activeTab = signal<'active' | 'history'>('active');
   protected readonly busyId = signal<number | null>(null);
+
+  protected readonly directRetryTarget = signal<DownloadDTO | null>(null);
+  protected readonly directRetryUrl = signal<string>('');
+  protected readonly directRetryHeadersOpen = signal<boolean>(false);
+  protected readonly directRetryUserAgent = signal<string>('');
+  protected readonly directRetryCookie = signal<string>('');
+  protected readonly directRetryReferer = signal<string>('');
+  protected readonly directRetryCustomHeaders = signal<string>('');
+  protected readonly directRetrySkipRedirect = signal<boolean>(true);
+  protected readonly directRetrySubmitting = signal<boolean>(false);
+  protected readonly directRetryError = signal<string | null>(null);
 
   protected readonly historyDownloads = signal<DownloadDTO[]>([]);
   protected readonly historyPage = signal<number>(1);
@@ -471,6 +714,74 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     return formatBytes(bytes);
   }
 
+  protected providerBadge(dl: DownloadDTO): 'OpenList' | 'Direct URL' | null {
+    return resolveDownloadProviderBadgeLabel(dl.sourceProvider);
+  }
+
+  protected isDirectUrl(dl: DownloadDTO): boolean {
+    return isDirectUrlDownload(dl);
+  }
+
+  protected isOpenList(dl: DownloadDTO): boolean {
+    return isOpenListDownload(dl);
+  }
+
+  protected isExtraFile(dl: DownloadDTO): boolean {
+    return isUncategorizedDownload(dl);
+  }
+
+  protected openDirectRetryModal(dl: DownloadDTO): void {
+    this.directRetryTarget.set(dl);
+    this.directRetryUrl.set('');
+    this.directRetryHeadersOpen.set(false);
+    this.directRetryUserAgent.set('');
+    this.directRetryCookie.set('');
+    this.directRetryReferer.set('');
+    this.directRetryCustomHeaders.set('');
+    this.directRetrySkipRedirect.set(true);
+    this.directRetryError.set(null);
+  }
+
+  protected closeDirectRetryModal(): void {
+    if (this.directRetrySubmitting()) return;
+    this.directRetryTarget.set(null);
+    this.directRetryError.set(null);
+  }
+
+  protected async submitDirectRetry(): Promise<void> {
+    const target = this.directRetryTarget();
+    if (!target || this.directRetrySubmitting()) return;
+
+    const built = buildDirectUrlRetryPayload({
+      url: this.directRetryUrl(),
+      userAgent: this.directRetryUserAgent(),
+      cookie: this.directRetryCookie(),
+      referer: this.directRetryReferer(),
+      customHeaders: this.directRetryCustomHeaders(),
+      skipRedirectResolve: this.directRetrySkipRedirect(),
+    });
+    if (!built.payload || built.errors.length > 0) {
+      this.directRetryError.set(built.errors[0] ?? 'Invalid retry parameters.');
+      return;
+    }
+
+    this.directRetrySubmitting.set(true);
+    this.directRetryError.set(null);
+    try {
+      await this.store.retryDownload(target.id, built.payload);
+      this.directRetryTarget.set(null);
+      this.activeTab.set('active');
+      this.toast.success(`Re-queued ${target.title} with fresh Direct URL`);
+      void this.loadHistoryPage(this.historyPage(), { silent: true });
+    } catch (err) {
+      this.directRetryError.set(
+        err instanceof ApiError ? err.message : 'Unable to retry download with the supplied URL.',
+      );
+    } finally {
+      this.directRetrySubmitting.set(false);
+    }
+  }
+
   protected statusTelemetry(dl: DownloadDTO): string {
     if (dl.status === 'downloading') {
       const parts: string[] = [];
@@ -526,12 +837,20 @@ export class DownloadsComponent implements OnInit, OnDestroy {
   }
 
   protected async retry(dl: DownloadDTO): Promise<void> {
+    if (this.isDirectUrl(dl)) {
+      this.openDirectRetryModal(dl);
+      return;
+    }
     if (this.busyId() !== null) return;
     this.busyId.set(dl.id);
     try {
       await this.store.retryDownload(dl.id);
       this.activeTab.set('active');
-      this.toast.success(`Re-queued ${dl.title} with fresh stream URL`);
+      this.toast.success(
+        this.isOpenList(dl)
+          ? `Re-queued ${dl.title} (OpenList will re-resolve link on dispatch)`
+          : `Re-queued ${dl.title} with fresh stream URL`,
+      );
       void this.loadHistoryPage(this.historyPage(), { silent: true });
     } catch (err) {
       const msg =

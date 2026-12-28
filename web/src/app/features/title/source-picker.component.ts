@@ -16,9 +16,11 @@ import {
   lucideCheckCircle2,
   lucideChevronDown,
   lucideChevronUp,
+  lucideCloud,
   lucideDownload,
   lucideFolder,
   lucideLanguages,
+  lucideLink,
   lucideRefreshCw,
   lucideSearch,
   lucideShieldCheck,
@@ -56,6 +58,7 @@ import type {
   SettingsResponse,
   SourcePickerPreferencesResponse,
   SourcePickerResolution,
+  StandaloneExternalSubtitlesResponse,
   StreamsResponse,
   SubtitleCandidateDTO,
   SubtitleQuotaInfo,
@@ -65,7 +68,17 @@ import type {
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
 import { formatBytes, formatEpisodeCode } from '../requests/requests.utils';
+import { DirectUrlsInputComponent } from './direct-urls-input.component';
+import { ExternalEpisodeMapperComponent } from './external-episode-mapper.component';
+import {
+  type ExternalMapperSubmissionPlan,
+  type ExternalSourceCandidate,
+  MAX_DIRECT_DOWNLOAD_BATCH,
+  MAX_STANDALONE_SUBTITLE_BATCH,
+  chunkArray,
+} from './external-fulfillment.utils';
 import { FolderBrowserComponent } from './folder-browser.component';
+import { OpenListBrowserComponent } from './openlist-browser.component';
 import {
   type BatchEpisodeSelection,
   type BatchReviewRow,
@@ -144,6 +157,9 @@ export interface SourcePickerContext {
     HlmSwitch,
     NgIcon,
     FolderBrowserComponent,
+    OpenListBrowserComponent,
+    DirectUrlsInputComponent,
+    ExternalEpisodeMapperComponent,
   ],
   viewProviders: [
     provideIcons({
@@ -153,9 +169,11 @@ export interface SourcePickerContext {
       lucideCheckCircle2,
       lucideChevronDown,
       lucideChevronUp,
+      lucideCloud,
       lucideDownload,
       lucideFolder,
       lucideLanguages,
+      lucideLink,
       lucideRefreshCw,
       lucideSearch,
       lucideShieldCheck,
@@ -223,6 +241,94 @@ export interface SourcePickerContext {
 
           <!-- Body -->
           <div class="flex-1 space-y-4 overflow-y-auto p-5">
+            <!-- Multi-Source Fulfillment Switcher (AIOStreams | OpenList | Direct URLs) -->
+            <div
+              class="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-muted/35 p-1.5"
+              role="tablist"
+              aria-label="Fulfillment source"
+            >
+              <button
+                hlmBtn
+                type="button"
+                role="tab"
+                size="sm"
+                class="h-8 flex-1 sm:flex-none"
+                [attr.aria-selected]="activeSource() === 'aiostreams'"
+                [variant]="activeSource() === 'aiostreams' ? 'default' : 'ghost'"
+                [disabled]="submitting()"
+                (click)="selectSourceTab('aiostreams')"
+              >
+                <ng-icon name="lucideSparkles" size="13" />
+                AIOStreams
+              </button>
+              <button
+                hlmBtn
+                type="button"
+                role="tab"
+                size="sm"
+                class="h-8 flex-1 sm:flex-none"
+                [attr.aria-selected]="activeSource() === 'openlist'"
+                [variant]="activeSource() === 'openlist' ? 'default' : 'ghost'"
+                [disabled]="submitting()"
+                (click)="selectSourceTab('openlist')"
+              >
+                <ng-icon name="lucideCloud" size="13" />
+                OpenList
+                @if (openlistConfigured()) {
+                  <span class="h-1.5 w-1.5 rounded-full bg-emerald-500"></span>
+                }
+              </button>
+              <button
+                hlmBtn
+                type="button"
+                role="tab"
+                size="sm"
+                class="h-8 flex-1 sm:flex-none"
+                [attr.aria-selected]="activeSource() === 'direct_url'"
+                [variant]="activeSource() === 'direct_url' ? 'default' : 'ghost'"
+                [disabled]="submitting()"
+                (click)="selectSourceTab('direct_url')"
+              >
+                <ng-icon name="lucideLink" size="13" />
+                Direct URLs
+              </button>
+            </div>
+
+            @if (activeSource() !== 'aiostreams') {
+              @if (externalCandidates(); as cands) {
+                <app-external-episode-mapper
+                  [context]="ctx"
+                  [candidates]="cands"
+                  [destinationDir]="destinationDir()"
+                  [rememberedDestinationDir]="rememberedDestinationDir()"
+                  [useJellyfinNaming]="useJellyfinNaming()"
+                  [smartNaming]="smartNaming()"
+                  [collisionPolicy]="collisionPolicy()"
+                  [rootPresets]="rootPresets()"
+                  [preferredSubtitleLanguages]="settings()?.subtitlePreferredLanguages ?? []"
+                  [submitting]="submitting()"
+                  [submitError]="submitError()"
+                  (back)="clearExternalCandidates()"
+                  (destinationDirChange)="selectDestinationDir($event)"
+                  (useJellyfinNamingChange)="onNamingToggle($event)"
+                  (smartNamingChange)="onSmartNamingToggle($event)"
+                  (collisionPolicyChange)="setCollisionPolicy($event)"
+                  (openFolderBrowser)="folderBrowserOpen.set(true)"
+                  (submitPlan)="submitExternalPlan($event)"
+                />
+              } @else if (activeSource() === 'openlist') {
+                <app-openlist-browser
+                  [openlistEnabled]="settings()?.openlistEnabled ?? false"
+                  [openlistUrl]="settings()?.openlistUrl ?? null"
+                  (proceedToMapper)="onExternalFilesSelected($event)"
+                />
+              } @else {
+                <app-direct-urls-input
+                  [mediaType]="ctx.mediaType"
+                  (proceedToMapper)="onExternalFilesSelected($event)"
+                />
+              }
+            } @else {
             <!-- Season Selector Bar (Multi-Season Batch Mode) -->
             @if (isMultiEpisode() && seasonGroups().length > 1) {
               <div class="flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-muted/35 p-2.5">
@@ -1291,11 +1397,24 @@ export interface SourcePickerContext {
                 }
               </div>
             }
+            }
           </div>
 
           <!-- Footer -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card px-5 py-3">
-            @if (step() === 'anchor') {
+            @if (activeSource() !== 'aiostreams') {
+              <span class="text-xs text-muted-foreground">
+                @if (externalCandidates(); as cands) {
+                  Mapping {{ cands.length }} file{{ cands.length === 1 ? '' : 's' }} from
+                  <strong class="text-foreground">{{ activeSource() === 'openlist' ? 'OpenList' : 'Direct URLs' }}</strong>
+                } @else {
+                  {{ activeSource() === 'openlist' ? 'Browse OpenList folders and select files to map.' : 'Paste Direct HTTP(S) URLs to map and queue.' }}
+                }
+              </span>
+              <button hlmBtn type="button" variant="outline" [disabled]="submitting()" (click)="close()">
+                Cancel
+              </button>
+            } @else if (step() === 'anchor') {
               <span class="text-xs text-muted-foreground">
                 @if (selectedStream(); as sel) {
                   Selected: <strong class="text-foreground">{{ sel.resolution || 'HTTP' }}</strong>
@@ -1454,9 +1573,14 @@ export class SourcePickerComponent {
 
   protected readonly resolutionChoices = SOURCE_PICKER_RESOLUTIONS;
 
+  protected readonly activeSource = signal<'aiostreams' | 'openlist' | 'direct_url'>('aiostreams');
+  protected readonly externalCandidates = signal<ExternalSourceCandidate[] | null>(null);
   protected readonly step = signal<'anchor' | 'review'>('anchor');
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
+  protected readonly openlistConfigured = computed(
+    () => Boolean(this.settings()?.openlistEnabled && this.settings()?.openlistUrl?.trim()),
+  );
 
   protected readonly activeSeason = signal<number>(1);
   protected readonly anchorEpisodeBySeason = signal<Record<number, number>>({});
@@ -1488,7 +1612,8 @@ export class SourcePickerComponent {
   protected readonly submitting = signal<boolean>(false);
   protected readonly submitError = signal<string | null>(null);
   protected readonly collisionModalMessage = signal<string | null>(null);
-  protected readonly lastSubmitMode = signal<'single' | 'batch'>('single');
+  protected readonly lastSubmitMode = signal<'single' | 'batch' | 'external'>('single');
+  private lastExternalPlan: ExternalMapperSubmissionPlan | null = null;
   protected readonly fallbackReason = signal<string>('');
   protected readonly triggerJellyfinRefresh = signal<boolean>(false);
 
@@ -1947,6 +2072,186 @@ export class SourcePickerComponent {
     const rows = this.batchRowsBySeason()[season];
     if (!rows) return 0;
     return rows.filter((r) => r.action === 'download' && Boolean(r.selectedStream)).length;
+  }
+
+  protected selectSourceTab(source: 'aiostreams' | 'openlist' | 'direct_url'): void {
+    if (this.submitting() || this.activeSource() === source) return;
+    this.activeSource.set(source);
+    this.externalCandidates.set(null);
+    this.lastExternalPlan = null;
+    this.submitError.set(null);
+    this.collisionModalMessage.set(null);
+  }
+
+  protected onExternalFilesSelected(candidates: ExternalSourceCandidate[]): void {
+    this.externalCandidates.set(candidates);
+    this.submitError.set(null);
+  }
+
+  protected clearExternalCandidates(): void {
+    this.externalCandidates.set(null);
+    this.lastExternalPlan = null;
+    this.submitError.set(null);
+  }
+
+  protected async submitExternalPlan(plan: ExternalMapperSubmissionPlan): Promise<void> {
+    const ctx = this.context();
+    if (!ctx || this.submitting()) return;
+    if (plan.errors.length > 0 || plan.counts.actionableTotal === 0) {
+      this.submitError.set(plan.errors[0] ?? 'Nothing selected to submit.');
+      return;
+    }
+
+    this.lastSubmitMode.set('external');
+    const workingPlan: ExternalMapperSubmissionPlan = {
+      fulfillPayload: plan.fulfillPayload
+        ? {
+            ...plan.fulfillPayload,
+            dispositions: plan.fulfillPayload.dispositions.map((d) => ({
+              ...d,
+              ...(d.destination ? { destination: { ...d.destination } } : {}),
+            })),
+          }
+        : null,
+      directDownloads: plan.directDownloads.map((item) => ({ ...item })),
+      standaloneSubtitlesRequest: plan.standaloneSubtitlesRequest
+        ? { ...plan.standaloneSubtitlesRequest, items: [...plan.standaloneSubtitlesRequest.items] }
+        : null,
+      counts: { ...plan.counts },
+      errors: [...plan.errors],
+    };
+    this.lastExternalPlan = workingPlan;
+    this.submitting.set(true);
+    this.submitError.set(null);
+
+    try {
+      const allWarnings: SubtitleWarningDTO[] = [];
+      let queuedDownloadsCount = 0;
+      let savedStandaloneSubsCount = 0;
+      let failedStandaloneSubsCount = 0;
+      let touchedRequests = false;
+
+      if (workingPlan.fulfillPayload && ctx.requestId) {
+        const res = await this.api.post<FulfillRequestResponse>(
+          `/api/requests/${ctx.requestId}/fulfill`,
+          workingPlan.fulfillPayload,
+          { headers: { 'Idempotency-Key': createIdempotencyKey('fulfill') } },
+        );
+        workingPlan.fulfillPayload = null;
+        this.store.upsertRequest(res.request);
+        queuedDownloadsCount += res.queuedDownloads.length;
+        touchedRequests = true;
+        if (res.subtitleWarnings?.length) {
+          allWarnings.push(...res.subtitleWarnings);
+        }
+      }
+
+      if (workingPlan.directDownloads.length > 0) {
+        const chunks = chunkArray(workingPlan.directDownloads, MAX_DIRECT_DOWNLOAD_BATCH);
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i]!;
+          if (chunk.length === 1 && chunks.length === 1) {
+            const singleRes = await this.api.post<DownloadResponse>('/api/downloads', chunk[0]);
+            workingPlan.directDownloads = workingPlan.directDownloads.slice(chunk.length);
+            this.store.upsertDownload(singleRes.download);
+            queuedDownloadsCount += 1;
+            if (singleRes.request) {
+              this.store.upsertRequest(singleRes.request);
+              touchedRequests = true;
+            } else if (singleRes.download.requestId != null) {
+              touchedRequests = true;
+            }
+            if (singleRes.subtitleWarnings?.length) {
+              allWarnings.push(...singleRes.subtitleWarnings);
+            }
+          } else {
+            const batchRes = await this.api.post<BatchDownloadResponse>('/api/downloads', {
+              items: chunk,
+            });
+            workingPlan.directDownloads = workingPlan.directDownloads.slice(chunk.length);
+            for (const dl of batchRes.downloads) {
+              this.store.upsertDownload(dl);
+            }
+            queuedDownloadsCount += batchRes.downloads.length;
+            for (const req of batchRes.requests ?? []) {
+              this.store.upsertRequest(req);
+              touchedRequests = true;
+            }
+            if (batchRes.downloads.some((d) => d.requestId != null)) {
+              touchedRequests = true;
+            }
+            if (batchRes.subtitleWarnings?.length) {
+              allWarnings.push(...batchRes.subtitleWarnings);
+            }
+          }
+        }
+      }
+
+      if (workingPlan.standaloneSubtitlesRequest) {
+        const subReqBase = workingPlan.standaloneSubtitlesRequest;
+        const subChunks = chunkArray(subReqBase.items, MAX_STANDALONE_SUBTITLE_BATCH);
+        let remainingItems = [...subReqBase.items];
+        for (const subChunk of subChunks) {
+          const subRes = await this.api.post<StandaloneExternalSubtitlesResponse>(
+            '/api/external/subtitles',
+            {
+              ...subReqBase,
+              items: subChunk,
+            },
+          );
+          remainingItems = remainingItems.slice(subChunk.length);
+          workingPlan.standaloneSubtitlesRequest =
+            remainingItems.length > 0 ? { ...subReqBase, items: remainingItems } : null;
+          for (const item of subRes.results) {
+            if (item.status === 'saved') savedStandaloneSubsCount += 1;
+            else failedStandaloneSubsCount += 1;
+          }
+          if (subRes.warnings?.length) {
+            allWarnings.push(...subRes.warnings);
+          }
+        }
+      }
+
+      if (queuedDownloadsCount > 0) {
+        void this.store.refreshDownloads();
+      }
+      if (touchedRequests) {
+        void this.store.refreshRequests();
+      }
+
+      const summaryParts: string[] = [];
+      if (queuedDownloadsCount > 0) {
+        summaryParts.push(
+          `Queued ${queuedDownloadsCount} download${queuedDownloadsCount === 1 ? '' : 's'}`,
+        );
+      }
+      if (savedStandaloneSubsCount > 0) {
+        summaryParts.push(
+          `Installed ${savedStandaloneSubsCount} subtitle${savedStandaloneSubsCount === 1 ? '' : 's'}`,
+        );
+      }
+      if (summaryParts.length > 0) {
+        this.toast.success(
+          summaryParts.join(' · '),
+          failedStandaloneSubsCount > 0
+            ? `${failedStandaloneSubsCount} standalone subtitle(s) failed`
+            : undefined,
+        );
+      } else if (failedStandaloneSubsCount > 0) {
+        this.toast.warning(
+          `Standalone subtitle install finished with ${failedStandaloneSubsCount} failure${failedStandaloneSubsCount === 1 ? '' : 's'}`,
+        );
+      }
+
+      this.notifySubtitleWarnings(allWarnings);
+      this.lastExternalPlan = null;
+      this.completed.emit();
+      this.closed.emit();
+    } catch (err) {
+      this.handleSubmitError(err);
+    } finally {
+      this.submitting.set(false);
+    }
   }
 
   protected close(): void {
@@ -2466,6 +2771,27 @@ export class SourcePickerComponent {
   protected resolveCollisionAndRetry(policy: 'suffix' | 'overwrite'): void {
     this.collisionModalMessage.set(null);
     this.collisionPolicy.set(policy);
+    if (this.lastSubmitMode() === 'external' && this.lastExternalPlan) {
+      const updatedPlan: ExternalMapperSubmissionPlan = {
+        ...this.lastExternalPlan,
+        fulfillPayload: this.lastExternalPlan.fulfillPayload
+          ? {
+              ...this.lastExternalPlan.fulfillPayload,
+              dispositions: this.lastExternalPlan.fulfillPayload.dispositions.map((d) =>
+                d.destination
+                  ? { ...d, destination: { ...d.destination, collisionPolicy: policy } }
+                  : d,
+              ),
+            }
+          : null,
+        directDownloads: this.lastExternalPlan.directDownloads.map((item) => ({
+          ...item,
+          collisionPolicy: policy,
+        })),
+      };
+      void this.submitExternalPlan(updatedPlan);
+      return;
+    }
     if (this.lastSubmitMode() === 'batch') {
       void this.submitBatch();
     } else {
@@ -2548,6 +2874,9 @@ export class SourcePickerComponent {
     const initSeq = ++this.contextInitSeq;
     this.userEditedPrefFields = new Set();
 
+    this.activeSource.set('aiostreams');
+    this.externalCandidates.set(null);
+    this.lastExternalPlan = null;
     this.step.set('anchor');
     this.allStreams.set([]);
     this.selectedStreamId.set(null);

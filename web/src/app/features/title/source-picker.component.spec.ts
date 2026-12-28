@@ -9,17 +9,24 @@ import {
 } from '@angular/core';
 import { SIGNAL, signalSetFn } from '@angular/core/primitives/signals';
 import { describe, expect, it } from 'bun:test';
-import { ApiService } from '../../core/api.service';
+import { ApiError, ApiService } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
   BatchDownloadResponse,
   DownloadDTO,
   DownloadResponse,
+  FulfillRequestResponse,
   ParsedStreamDTO,
   RequestDTO,
+  StandaloneExternalSubtitlesResponse,
 } from '../../core/models';
 import { ToastService } from '../../core/toast.service';
+import {
+  type EditableExternalMapperRow,
+  type ExternalMapperSubmissionPlan,
+  partitionExternalMapperSubmission,
+} from './external-fulfillment.utils';
 import { SourcePickerComponent, type SourcePickerContext } from './source-picker.component';
 import type { BatchReviewRow } from './source-picker.utils';
 
@@ -72,6 +79,8 @@ function makeDownload(overrides: Partial<DownloadDTO> = {}): DownloadDTO {
     aria2Gid: null,
     sourceUrlRedacted: 'https://cdn.example.com/[REDACTED]',
     sourceFingerprint: null,
+    sourceProvider: 'aiostreams',
+    fileRole: 'video',
     destinationRoot: '/media/movies',
     destinationPath: '/media/movies/Inception (2010)/Inception (2010).mkv',
     stagingDir: '/media/movies/.incomplete/1',
@@ -132,8 +141,11 @@ interface InspectableSourcePicker {
   selectedStreamId: { set: (id: string | null) => void };
   destinationDir: { set: (dir: string) => void };
   batchRowsBySeason: { set: (rows: Record<number, BatchReviewRow[]>) => void };
+  collisionModalMessage: () => string | null;
   submitSingle: () => Promise<void>;
   submitBatch: () => Promise<void>;
+  submitExternalPlan: (plan: ExternalMapperSubmissionPlan) => Promise<void>;
+  resolveCollisionAndRetry: (policy: 'suffix' | 'overwrite') => void;
 }
 
 function createSourcePickerHarness(options: {
@@ -348,5 +360,376 @@ describe('SourcePickerComponent direct-download tracking (T04)', () => {
         detail: 'Tracked in Requests',
       },
     ]);
+  });
+});
+
+describe('SourcePickerComponent external multi-source fulfillment (T03)', () => {
+  it('executes Request fulfillment + uncategorized direct download + standalone subtitles in one plan while keeping strict DTO boundaries', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'JDrama',
+      year: '2025',
+      posterUrl: 'https://images.example.com/jdrama.jpg',
+      episodes: [
+        { season: 1, episode: 1, episodeTitle: 'Ep 1', requestItemId: 101 },
+        { season: 1, episode: 2, episodeTitle: 'Ep 2', requestItemId: 102 },
+      ],
+      requestId: 10,
+      expectedVersion: 5,
+    };
+
+    const rows: EditableExternalMapperRow[] = [
+      {
+        id: 'v1',
+        sourceProvider: 'openlist',
+        sourceRef: { kind: 'openlist', path: '/quark/JDrama/E01.mp4' },
+        filename: 'E01.mp4',
+        sizeBytes: 1_200_000_000,
+        extension: '.mp4',
+        role: 'video',
+        season: 1,
+        episode: 1,
+        rawParsedEpisode: 1,
+        subtitleLanguage: null,
+        requestItemId: 101,
+        confidence: 'high',
+        inLibrary: false,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download',
+      },
+      {
+        id: 's1',
+        sourceProvider: 'openlist',
+        sourceRef: { kind: 'openlist', path: '/quark/JDrama/E01.chs.ass' },
+        filename: 'E01.chs.ass',
+        sizeBytes: 90_000,
+        extension: '.ass',
+        role: 'subtitle',
+        season: 1,
+        episode: 1,
+        rawParsedEpisode: 1,
+        subtitleLanguage: 'zh-cn',
+        requestItemId: 101,
+        confidence: 'high',
+        inLibrary: false,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download',
+      },
+      {
+        id: 's2',
+        sourceProvider: 'openlist',
+        sourceRef: { kind: 'openlist', path: '/quark/JDrama/E02.cht.srt' },
+        filename: 'E02.cht.srt',
+        sizeBytes: 75_000,
+        extension: '.srt',
+        role: 'subtitle',
+        season: 1,
+        episode: 2,
+        rawParsedEpisode: 2,
+        subtitleLanguage: 'zh-tw',
+        requestItemId: 102,
+        confidence: 'high',
+        inLibrary: true,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download',
+      },
+      {
+        id: 'x1',
+        sourceProvider: 'openlist',
+        sourceRef: { kind: 'openlist', path: '/quark/JDrama/README.txt' },
+        filename: 'README.txt',
+        sizeBytes: 1024,
+        extension: '.txt',
+        role: 'uncategorized',
+        season: null,
+        episode: null,
+        rawParsedEpisode: null,
+        subtitleLanguage: null,
+        requestItemId: null,
+        confidence: 'none',
+        inLibrary: false,
+        alreadyDownloaded: false,
+        skipReason: 'uncategorized',
+        action: 'download',
+      },
+    ];
+
+    const plan = partitionExternalMapperSubmission(rows, ctx, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      smartNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    const { component, postCalls, toastSuccessCalls } = createSourcePickerHarness({
+      context: ctx,
+      postResponder: (path) => {
+        if (path === '/api/requests/10/fulfill') {
+          const res: FulfillRequestResponse = {
+            request: makeRequest({ id: 10, origin: 'request', status: 'downloading' }),
+            queuedDownloads: [makeDownload({ id: 301, sourceProvider: 'openlist' })],
+          };
+          return res;
+        }
+        if (path === '/api/downloads') {
+          const res: DownloadResponse = {
+            download: makeDownload({
+              id: 302,
+              requestId: null,
+              sourceProvider: 'openlist',
+              fileRole: 'uncategorized',
+            }),
+          };
+          return res;
+        }
+        if (path === '/api/external/subtitles') {
+          const res: StandaloneExternalSubtitlesResponse = {
+            results: [
+              {
+                status: 'saved',
+                season: 1,
+                episode: 2,
+                language: 'zh-tw',
+                extension: '.srt',
+                matchedExistingVideo: true,
+                finalPath: '/media/tv/JDrama (2025)/Season 01/JDrama - S01E02.zh-tw.srt',
+              },
+            ],
+            warnings: [],
+          };
+          return res;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    await component.submitExternalPlan(plan);
+
+    expect(postCalls.map((c) => c.path)).toEqual([
+      '/api/requests/10/fulfill',
+      '/api/downloads',
+      '/api/external/subtitles',
+    ]);
+    expect(toastSuccessCalls[0]?.message).toContain('Queued 2 downloads');
+    expect(toastSuccessCalls[0]?.message).toContain('Installed 1 subtitle');
+  });
+
+  it('skips POST /api/requests/:id/fulfill when Request mode has only standalone subtitles or extras (V13)', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'JDrama',
+      year: '2025',
+      posterUrl: null,
+      episodes: [{ season: 1, episode: 1, requestItemId: 101 }],
+      requestId: 10,
+      expectedVersion: 2,
+    };
+
+    const rows: EditableExternalMapperRow[] = [
+      {
+        id: 's1',
+        sourceProvider: 'direct_url',
+        sourceUrl: 'https://cdn.example.com/E01.zh.srt',
+        filename: 'E01.zh.srt',
+        sizeBytes: 50_000,
+        extension: '.srt',
+        role: 'subtitle',
+        season: 1,
+        episode: 1,
+        rawParsedEpisode: 1,
+        subtitleLanguage: 'zh-cn',
+        requestItemId: 101,
+        confidence: 'high',
+        inLibrary: true,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download',
+      },
+    ];
+
+    const plan = partitionExternalMapperSubmission(rows, ctx, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      smartNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    const { component, postCalls } = createSourcePickerHarness({
+      context: ctx,
+      postResponder: (path) => {
+        if (path === '/api/external/subtitles') {
+          const res: StandaloneExternalSubtitlesResponse = {
+            results: [{ status: 'saved', season: 1, episode: 1, language: 'zh-cn' }],
+            warnings: [],
+          };
+          return res;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    await component.submitExternalPlan(plan);
+
+    expect(postCalls.map((c) => c.path)).toEqual(['/api/external/subtitles']);
+  });
+
+  it('handles 409 DESTINATION_EXISTS on external plan and retries remaining step with updated collisionPolicy', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'movie',
+      imdbId: 'tt1375666',
+      title: 'Inception',
+      year: '2010',
+      posterUrl: null,
+      episodes: [],
+    };
+    const rows: EditableExternalMapperRow[] = [
+      {
+        id: 'm1',
+        sourceProvider: 'openlist',
+        sourceRef: { kind: 'openlist', path: '/baidu/Inception.mkv' },
+        filename: 'Inception.mkv',
+        sizeBytes: 4_000_000_000,
+        extension: '.mkv',
+        role: 'video',
+        season: null,
+        episode: null,
+        rawParsedEpisode: null,
+        subtitleLanguage: null,
+        requestItemId: null,
+        confidence: 'high',
+        inLibrary: false,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download',
+      },
+    ];
+
+    const plan = partitionExternalMapperSubmission(rows, ctx, {
+      destinationDir: '/media/movies',
+      useJellyfinNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    let attempt = 0;
+    const { component, postCalls } = createSourcePickerHarness({
+      context: ctx,
+      postResponder: (_path, body) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new ApiError('File already exists', 409, { code: 'DESTINATION_EXISTS' });
+        }
+        expect((body as Record<string, unknown>)['collisionPolicy']).toBe('suffix');
+        return {
+          download: makeDownload({ id: 401, sourceProvider: 'openlist', collisionPolicy: 'suffix' }),
+        } satisfies DownloadResponse;
+      },
+    });
+
+    await component.submitExternalPlan(plan);
+    expect(component.collisionModalMessage()).toBe('File already exists');
+
+    component.resolveCollisionAndRetry('suffix');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(postCalls.length).toBe(2);
+    expect((postCalls[1].body as Record<string, unknown>)['collisionPolicy']).toBe('suffix');
+  });
+
+  it('chunks >100 directDownloads and >100 standaloneSubtitles into <=100 backend requests (B2)', async () => {
+    const ctx: SourcePickerContext = {
+      mediaType: 'series',
+      imdbId: 'tt1234567',
+      title: 'LongShow',
+      year: '2025',
+      posterUrl: null,
+      episodes: [],
+    };
+
+    const videoRows: EditableExternalMapperRow[] = Array.from({ length: 125 }, (_, idx) => ({
+      id: `v-${idx + 1}`,
+      sourceProvider: 'openlist' as const,
+      sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/E${idx + 1}.mp4` },
+      filename: `E${idx + 1}.mp4`,
+      sizeBytes: 1_000_000,
+      extension: '.mp4',
+      role: 'video' as const,
+      season: 1,
+      episode: idx + 1,
+      rawParsedEpisode: idx + 1,
+      subtitleLanguage: null,
+      requestItemId: null,
+      confidence: 'high' as const,
+      inLibrary: false,
+      alreadyDownloaded: false,
+      skipReason: null,
+      action: 'download' as const,
+    }));
+
+    const standaloneSubRows: EditableExternalMapperRow[] = Array.from({ length: 125 }, (_, idx) => ({
+      id: `s-${idx + 1}`,
+      sourceProvider: 'openlist' as const,
+      sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/S02E${idx + 1}.srt` },
+      filename: `S02E${idx + 1}.srt`,
+      sizeBytes: 50_000,
+      extension: '.srt',
+      role: 'subtitle' as const,
+      season: 2,
+      episode: idx + 1,
+      rawParsedEpisode: idx + 1,
+      subtitleLanguage: 'zh-cn',
+      requestItemId: null,
+      confidence: 'high' as const,
+      inLibrary: true,
+      alreadyDownloaded: false,
+      skipReason: null,
+      action: 'download' as const,
+    }));
+
+    const plan = partitionExternalMapperSubmission([...videoRows, ...standaloneSubRows], ctx, {
+      destinationDir: '/media/tv',
+      useJellyfinNaming: true,
+      smartNaming: true,
+      collisionPolicy: 'error',
+    });
+
+    const { component, postCalls } = createSourcePickerHarness({
+      context: ctx,
+      postResponder: (path, body) => {
+        if (path === '/api/downloads') {
+          const items = (body as { items: unknown[] }).items;
+          const res: BatchDownloadResponse = {
+            downloads: items.map((_, i) => makeDownload({ id: i + 1, sourceProvider: 'openlist' })),
+          };
+          return res;
+        }
+        if (path === '/api/external/subtitles') {
+          const items = (body as { items: unknown[] }).items;
+          const res: StandaloneExternalSubtitlesResponse = {
+            results: items.map((_, i) => ({
+              status: 'saved',
+              season: 2,
+              episode: i + 1,
+              language: 'zh-cn',
+            })),
+            warnings: [],
+          };
+          return res;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      },
+    });
+
+    await component.submitExternalPlan(plan);
+
+    const downloadCalls = postCalls.filter((c) => c.path === '/api/downloads');
+    const subtitleCalls = postCalls.filter((c) => c.path === '/api/external/subtitles');
+    expect(downloadCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
+    expect(subtitleCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
   });
 });
