@@ -250,11 +250,8 @@ export class Aria2Adapter implements DownloaderAdapter {
       Math.max(1, Math.min(16, Math.floor(input.maxConnectionPerServer ?? split))),
     );
 
-    if (input.maxDownloadLimit) {
-      const normalized = normalizeAria2SpeedLimit(input.maxDownloadLimit);
-      if (normalized !== '0') {
-        aria2Options['max-download-limit'] = normalized;
-      }
+    if (input.maxDownloadLimit !== undefined && input.maxDownloadLimit.trim().length > 0) {
+      aria2Options['max-download-limit'] = normalizeAria2SpeedLimit(input.maxDownloadLimit);
     }
 
     const headerLines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);

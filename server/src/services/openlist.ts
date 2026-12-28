@@ -380,10 +380,17 @@ export class OpenListService {
     perPage?: number;
   }): Promise<OpenListListResult> {
     const raw = getRawSettings(this.db);
-    if (!raw.openlistEnabled || !raw.openlistUrl) {
+    if (!raw.openlistUrl) {
       throw new OpenListError(
         'OPENLIST_NOT_CONFIGURED',
         'OpenList integration is not enabled or configured',
+        400,
+      );
+    }
+    if (!raw.openlistEnabled) {
+      throw new OpenListError(
+        'PROVIDER_DISABLED',
+        'OpenList provider is disabled',
         400,
       );
     }
@@ -457,12 +464,22 @@ export class OpenListService {
     };
   }
 
-  async resolveDownloadTarget(rawPath: string): Promise<OpenListResolvedTarget> {
+  async resolveDownloadTarget(
+    rawPath: string,
+    options?: { allowWhenDisabled?: boolean },
+  ): Promise<OpenListResolvedTarget> {
     const raw = getRawSettings(this.db);
-    if (!raw.openlistEnabled || !raw.openlistUrl) {
+    if (!raw.openlistUrl) {
       throw new OpenListError(
         'OPENLIST_NOT_CONFIGURED',
         'OpenList integration is not enabled or configured',
+        400,
+      );
+    }
+    if (!options?.allowWhenDisabled && !raw.openlistEnabled) {
+      throw new OpenListError(
+        'PROVIDER_DISABLED',
+        'OpenList provider is disabled',
         400,
       );
     }

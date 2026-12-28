@@ -18,6 +18,7 @@ import {
   type RequestVisibility,
   type RequestsService,
 } from '../services/requests';
+import { PROVIDER_ID_PATTERN } from '../services/providers/registry';
 import {
   downloadSourceRefSchema,
   externalSubtitleInputSchema,
@@ -126,7 +127,13 @@ const streamInputSchema = z
   .object({
     url: z.string().trim().min(1).max(4096).nullable().optional(),
     sourceRef: downloadSourceRefSchema.nullable().optional(),
-    sourceProvider: z.enum(['aiostreams', 'openlist', 'direct_url']).optional(),
+    sourceProvider: z
+      .string()
+      .trim()
+      .min(1, 'sourceProvider cannot be empty')
+      .max(64, 'sourceProvider is too long')
+      .regex(PROVIDER_ID_PATTERN, 'Invalid sourceProvider')
+      .optional(),
     skipRedirectResolve: z.boolean().optional(),
     splitOverride: z.number().int().min(1).max(16).nullable().optional(),
     headers: z.record(z.string(), z.string()).nullable().optional(),

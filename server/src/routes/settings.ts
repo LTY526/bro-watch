@@ -17,6 +17,13 @@ import {
   validateLibraryRootPath,
 } from '../services/filesystem';
 import {
+  PROVIDER_SECRETS_KEY_PREFIX,
+  providerConfigSettingKey,
+  providerSecretsSettingKey,
+  readStoredProviderConfigRecord,
+  readStoredProviderSecrets,
+} from '../services/providers/registry';
+import {
   SUBTITLE_LANGUAGE_PATTERN,
   normalizeSubtitlePreferredLanguages,
 } from '../services/subtitles/naming';
@@ -910,21 +917,50 @@ export function toPublicSettings(raw: RawSettings): PublicSettings {
 }
 
 export function getKnownSecrets(db: Database, config?: AppConfig): string[] {
+  const seen = new Set<string>();
   const secrets: string[] = [];
+  const pushSecret = (value: unknown): void => {
+    if (typeof value !== 'string') return;
+    if (value.length === 0 || seen.has(value)) return;
+    seen.add(value);
+    secrets.push(value);
+  };
+
   try {
     const raw = getRawSettings(db);
-    if (raw.aiostreamsManifestUrl) secrets.push(raw.aiostreamsManifestUrl);
-    if (raw.jellyfinApiKey) secrets.push(raw.jellyfinApiKey);
-    if (raw.resendApiKey) secrets.push(raw.resendApiKey);
-    if (raw.smtpPass) secrets.push(raw.smtpPass);
-    if (raw.opensubtitlesApiKey) secrets.push(raw.opensubtitlesApiKey);
-    if (raw.opensubtitlesPassword) secrets.push(raw.opensubtitlesPassword);
-    if (raw.openlistToken) secrets.push(raw.openlistToken);
+    pushSecret(raw.aiostreamsManifestUrl);
+    pushSecret(raw.jellyfinApiKey);
+    pushSecret(raw.resendApiKey);
+    pushSecret(raw.smtpPass);
+    pushSecret(raw.opensubtitlesApiKey);
+    pushSecret(raw.opensubtitlesPassword);
+    pushSecret(raw.openlistToken);
+
+    const providerSecretRows = db
+      .query<Pick<SettingRow, 'value_json'>, [string]>(
+        'SELECT value_json FROM settings WHERE key LIKE ?',
+      )
+      .all(`${PROVIDER_SECRETS_KEY_PREFIX}%`);
+
+    for (const row of providerSecretRows) {
+      try {
+        const parsed = JSON.parse(row.value_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const val of Object.values(parsed as Record<string, unknown>)) {
+            if (typeof val === 'string' && val.trim().length > 0) {
+              pushSecret(val.trim());
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed JSON
+      }
+    }
   } catch {
     // Database may be closed during shutdown
   }
-  if (config?.adminPassword) secrets.push(config.adminPassword);
-  if (config?.aria2RpcSecret) secrets.push(config.aria2RpcSecret);
+  pushSecret(config?.adminPassword);
+  pushSecret(config?.aria2RpcSecret);
   return secrets;
 }
 
@@ -1270,6 +1306,82 @@ export function createSettingsRouter(
 
       for (const [key, value] of Object.entries(next)) {
         upsertSetting(db, key, value, now);
+      }
+
+      // Bidirectional sync into dynamic provider store (`R03`, `V08`)
+      const setNonEmptyManifestUrl =
+        typeof input.aiostreamsManifestUrl === 'string' &&
+        input.aiostreamsManifestUrl.trim().length > 0;
+      const touchedAioStreams =
+        setNonEmptyManifestUrl ||
+        input.clearAIOStreamsUrl === true ||
+        input.cachedOnlyDefault !== undefined;
+
+      if (touchedAioStreams) {
+        const storedAio = readStoredProviderConfigRecord(db, 'aiostreams');
+        const nextAioEnabled = setNonEmptyManifestUrl
+          ? true
+          : storedAio.hasExplicitEnabled
+            ? Boolean(storedAio.enabled)
+            : true;
+        upsertSetting(
+          db,
+          providerConfigSettingKey('aiostreams'),
+          {
+            enabled: nextAioEnabled,
+            config: {
+              ...storedAio.config,
+              cachedOnlyDefault: next.cachedOnlyDefault,
+            },
+          },
+          now,
+        );
+        const existingAioSecrets = readStoredProviderSecrets(db, 'aiostreams');
+        const nextAioSecrets: Record<string, string> = {};
+        for (const [k, v] of Object.entries(existingAioSecrets)) {
+          if (v) nextAioSecrets[k] = v;
+        }
+        if (next.aiostreamsManifestUrl) {
+          nextAioSecrets.manifestUrl = next.aiostreamsManifestUrl;
+        } else {
+          delete nextAioSecrets.manifestUrl;
+        }
+        upsertSetting(db, providerSecretsSettingKey('aiostreams'), nextAioSecrets, now);
+      }
+
+      const touchedOpenList =
+        input.openlistEnabled !== undefined ||
+        input.openlistUrl !== undefined ||
+        input.openlistToken !== undefined ||
+        input.clearOpenlistToken === true ||
+        input.openlistDownloadMode !== undefined;
+
+      if (touchedOpenList) {
+        const storedOpenlist = readStoredProviderConfigRecord(db, 'openlist');
+        upsertSetting(
+          db,
+          providerConfigSettingKey('openlist'),
+          {
+            enabled: next.openlistEnabled,
+            config: {
+              ...storedOpenlist.config,
+              url: next.openlistUrl,
+              downloadMode: next.openlistDownloadMode,
+            },
+          },
+          now,
+        );
+        const existingOpenlistSecrets = readStoredProviderSecrets(db, 'openlist');
+        const nextOpenlistSecrets: Record<string, string> = {};
+        for (const [k, v] of Object.entries(existingOpenlistSecrets)) {
+          if (v) nextOpenlistSecrets[k] = v;
+        }
+        if (next.openlistToken) {
+          nextOpenlistSecrets.token = next.openlistToken;
+        } else {
+          delete nextOpenlistSecrets.token;
+        }
+        upsertSetting(db, providerSecretsSettingKey('openlist'), nextOpenlistSecrets, now);
       }
 
       return {

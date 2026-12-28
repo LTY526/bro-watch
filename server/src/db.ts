@@ -121,6 +121,7 @@ export interface DownloadRow {
   aria2_gid: string | null;
   source_url_redacted: string | null;
   source_fingerprint_json: string | null;
+  source_provider: string;
   destination_root: string;
   destination_base_dir: string | null;
   destination_path: string;
@@ -668,6 +669,33 @@ export const MIGRATIONS: readonly Migration[] = [
           "ALTER TABLE requests ADD COLUMN origin TEXT NOT NULL DEFAULT 'request' CHECK (origin IN ('request', 'direct'));",
         );
       }
+    },
+  },
+  {
+    version: 10,
+    name: '010_download_source_provider',
+    up(db) {
+      const columns = db
+        .query<{ name: string }, []>('PRAGMA table_info(downloads)')
+        .all()
+        .map((c) => c.name);
+      if (!columns.includes('source_provider')) {
+        db.run(
+          "ALTER TABLE downloads ADD COLUMN source_provider TEXT NOT NULL DEFAULT 'aiostreams';",
+        );
+      }
+      db.run(`
+        UPDATE downloads
+        SET source_provider = CASE
+          WHEN json_valid(source_fingerprint_json)
+            AND json_type(source_fingerprint_json, '$.provider') = 'text'
+            AND length(trim(json_extract(source_fingerprint_json, '$.provider'))) > 0
+          THEN trim(json_extract(source_fingerprint_json, '$.provider'))
+          ELSE 'aiostreams'
+        END;
+        CREATE INDEX IF NOT EXISTS idx_downloads_provider_status_created
+          ON downloads(source_provider, status, created_at DESC, id DESC);
+      `);
     },
   },
 ];

@@ -503,7 +503,7 @@ describe('Subtitle Routes, Admin RBAC, Atomic Status Re-check, Downloads & Fulfi
       subtitleWarnings?: Array<{ requestItemId?: number; providerFileId: string }>;
     };
     expect(body1.queuedDownloads).toHaveLength(2);
-    expect(body1.queuedDownloads[0]!.status).toBe('queued');
+    expect(body1.queuedDownloads[0]!.status).toBe('downloading');
     expect(body1.queuedDownloads[1]!.status).toBe('failed');
     expect(body1.subtitleWarnings).toHaveLength(1);
     expect(body1.subtitleWarnings![0]!.requestItemId).toBe(item1Id);

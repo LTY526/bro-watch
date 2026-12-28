@@ -74,6 +74,14 @@ import {
 } from './download-provenance';
 import { OpenListError, normalizeOpenListPath } from './openlist';
 import {
+  computeTaskSpeedLimitBytes,
+  formatBytesForAria2SpeedLimit,
+  parseSpeedLimitToBytesPerSec,
+  readStoredProviderLimits,
+  type FulfillmentProviderRegistry,
+} from './providers/registry';
+import { ProviderError, type ProviderDownloadLimitsDTO } from './providers/types';
+import {
   cleanupStagedSubtitles,
   finalizeStagedSubtitles,
 } from './subtitles/staging';
@@ -252,6 +260,7 @@ export interface DownloadManagerOptions {
   denylistedSystemRoots?: readonly string[];
   resolveFreshStreamUrl?: FreshStreamUrlResolver;
   sourceResolverRegistry?: DownloadSourceResolverRegistry;
+  providerRegistry?: FulfillmentProviderRegistry;
   resolveRedirects?: boolean;
   redirectFetchFn?: typeof fetch;
   hostDispatchIntervalMs?: number;
@@ -325,7 +334,12 @@ export function toDownloadDTO(row: DownloadRow): DownloadDTO {
     }
   }
 
-  const provenance = extractDownloadProvenance(fingerprint);
+  const rowProvider =
+    typeof row.source_provider === 'string' && row.source_provider.trim().length > 0
+      ? row.source_provider.trim()
+      : undefined;
+  const provenance = extractDownloadProvenance(fingerprint, rowProvider);
+  const sourceProvider = rowProvider ?? provenance.sourceProvider;
 
   return {
     id: row.id,
@@ -340,7 +354,7 @@ export function toDownloadDTO(row: DownloadRow): DownloadDTO {
     aria2Gid: row.aria2_gid,
     sourceUrlRedacted: row.source_url_redacted,
     sourceFingerprint: fingerprint,
-    sourceProvider: provenance.sourceProvider,
+    sourceProvider,
     fileRole: provenance.fileRole,
     destinationRoot: row.destination_root,
     destinationBaseDir: row.destination_base_dir ?? null,
@@ -396,6 +410,7 @@ export class DownloadManager {
   private readonly denylistedSystemRoots?: readonly string[];
   private readonly resolveFreshStreamUrl?: FreshStreamUrlResolver;
   private readonly sourceResolverRegistry?: DownloadSourceResolverRegistry;
+  private readonly providerRegistry?: FulfillmentProviderRegistry;
   private readonly resolveRedirects: boolean;
   private readonly redirectFetchFn?: typeof fetch;
   private readonly hostDispatchIntervalMs: number;
@@ -411,6 +426,7 @@ export class DownloadManager {
   private engineSettingsSynced = false;
   private readonly finalizingIds = new Set<number>();
   private readonly dispatchingIds = new Set<number>();
+  private readonly dispatchingProviders = new Map<number, string>();
   private readonly pendingDispatch = new Map<number, PendingDispatchEntry>();
   private readonly dispatchedMeta = new Map<number, DispatchedSourceMeta>();
   private readonly hostNextAllowedAt = new Map<string, number>();
@@ -430,6 +446,7 @@ export class DownloadManager {
     this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.resolveFreshStreamUrl = options.resolveFreshStreamUrl;
     this.sourceResolverRegistry = options.sourceResolverRegistry;
+    this.providerRegistry = options.providerRegistry;
     this.resolveRedirects =
       options.resolveRedirects ??
       (options.redirectFetchFn !== undefined || options.adapter instanceof Aria2Adapter);
@@ -478,12 +495,26 @@ export class DownloadManager {
     });
   }
 
-  private getPendingHostKey(entry: {
-    url?: string;
-    sourceRef?: DownloadSourceRef;
-  }): string | null {
-    if (entry.sourceRef?.kind === 'openlist') {
-      return 'openlist';
+  private getProviderLimits(providerId: string): ProviderDownloadLimitsDTO {
+    if (this.providerRegistry) {
+      return this.providerRegistry.getDownloadLimits(this.db, providerId);
+    }
+    return readStoredProviderLimits(this.db, providerId);
+  }
+
+  private getPendingHostKey(
+    providerId: string,
+    entry: {
+      url?: string;
+      sourceRef?: DownloadSourceRef;
+    },
+  ): string | null {
+    const def = this.providerRegistry?.get(providerId);
+    if (def?.hostPacingKey) {
+      return def.hostPacingKey(entry);
+    }
+    if (entry.sourceRef) {
+      return entry.sourceRef.kind;
     }
     if (entry.url) {
       return extractHostname(entry.url);
@@ -491,9 +522,140 @@ export class DownloadManager {
     return null;
   }
 
+  private countActiveSlots(): { total: number; byProvider: Map<string, number> } {
+    const rows = this.db
+      .query<{ id: number; source_provider: string }, []>(
+        "SELECT id, source_provider FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL",
+      )
+      .all();
+
+    const occupied = new Map<number, string>();
+    for (const row of rows) {
+      occupied.set(row.id, row.source_provider || 'aiostreams');
+    }
+    for (const [id, providerId] of this.dispatchingProviders.entries()) {
+      occupied.set(id, providerId || 'aiostreams');
+    }
+
+    const byProvider = new Map<string, number>();
+    for (const providerId of occupied.values()) {
+      byProvider.set(providerId, (byProvider.get(providerId) ?? 0) + 1);
+    }
+
+    return { total: occupied.size, byProvider };
+  }
+
+  private hasCapacityForProvider(
+    slots: { total: number; byProvider: Map<string, number> },
+    providerId: string,
+    globalMaxConcurrent: number,
+  ): boolean {
+    if (slots.total >= globalMaxConcurrent) {
+      return false;
+    }
+    const providerLimits = this.getProviderLimits(providerId);
+    if (
+      providerLimits.maxConcurrentDownloads !== null &&
+      (slots.byProvider.get(providerId) ?? 0) >= providerLimits.maxConcurrentDownloads
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private computeInitialSpeedLimitForProvider(
+    providerId: string,
+    excludeDownloadId: number,
+    rawSettings: ReturnType<typeof getRawSettings>,
+  ): { addUriMaxDownloadLimit: string | undefined; existingActiveCount: number } {
+    const existingRow = this.db
+      .query<{ count: number }, [string, number]>(
+        "SELECT COUNT(*) AS count FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL AND source_provider = ? AND id != ?",
+      )
+      .get(providerId, excludeDownloadId);
+    const existingActiveCount = Number(existingRow?.count ?? 0);
+
+    const providerLimits = this.getProviderLimits(providerId);
+    const providerMaxSpeedBytes = parseSpeedLimitToBytesPerSec(providerLimits.maxSpeedLimit);
+    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(
+      rawSettings.downloadPerFileSpeedLimit,
+    );
+
+    const computed = computeTaskSpeedLimitBytes({
+      providerMaxSpeedBytes,
+      providerPerFileLimit: providerLimits.perFileSpeedLimit,
+      globalPerFileBytes,
+      activeCountForProvider: existingActiveCount + 1,
+    });
+
+    let addUriMaxDownloadLimit: string | undefined;
+    if (computed.limitBytes > 0) {
+      addUriMaxDownloadLimit = formatBytesForAria2SpeedLimit(computed.limitBytes);
+    } else if (computed.explicitUnlimited) {
+      addUriMaxDownloadLimit = '0';
+    }
+
+    return { addUriMaxDownloadLimit, existingActiveCount };
+  }
+
+  async rebalanceProviderSpeedLimits(providerId?: string): Promise<void> {
+    if (typeof this.adapter.changeOption !== 'function') {
+      return;
+    }
+
+    const rawSettings = getRawSettings(this.db);
+    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(
+      rawSettings.downloadPerFileSpeedLimit,
+    );
+
+    const rows = providerId
+      ? this.db
+          .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'source_provider'>, [string]>(
+            "SELECT id, aria2_gid, source_provider FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL AND source_provider = ? ORDER BY created_at ASC, id ASC",
+          )
+          .all(providerId)
+      : this.db
+          .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'source_provider'>, []>(
+            "SELECT id, aria2_gid, source_provider FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
+          )
+          .all();
+
+    const byProvider = new Map<string, Array<{ id: number; gid: string }>>();
+    for (const row of rows) {
+      if (!row.aria2_gid) continue;
+      const pid = row.source_provider || 'aiostreams';
+      const list = byProvider.get(pid) ?? [];
+      list.push({ id: row.id, gid: row.aria2_gid });
+      byProvider.set(pid, list);
+    }
+
+    for (const [pid, items] of byProvider.entries()) {
+      const providerLimits = this.getProviderLimits(pid);
+      const providerMaxSpeedBytes = parseSpeedLimitToBytesPerSec(providerLimits.maxSpeedLimit);
+      const computed = computeTaskSpeedLimitBytes({
+        providerMaxSpeedBytes,
+        providerPerFileLimit: providerLimits.perFileSpeedLimit,
+        globalPerFileBytes,
+        activeCountForProvider: items.length,
+      });
+      const limitStr =
+        computed.limitBytes > 0 ? formatBytesForAria2SpeedLimit(computed.limitBytes) : '0';
+
+      for (const item of items) {
+        try {
+          await this.adapter.changeOption(item.gid, {
+            maxDownloadLimit: limitStr,
+          });
+        } catch {
+          // Best-effort per-task sync
+        }
+      }
+    }
+  }
+
   /**
-   * Synchronizes persisted downloader settings (`maxConcurrentDownloads`, `downloadSpeedLimit`)
-   * to the live download engine so changes affect ongoing downloads immediately.
+   * Synchronizes persisted downloader settings (`maxConcurrentDownloads`, `downloadSpeedLimit`,
+   * and per-provider limits) to the live download engine so changes affect ongoing downloads immediately.
    */
   async syncEngineSettings(options?: {
     enforceConcurrency?: boolean;
@@ -507,47 +669,70 @@ export class DownloadManager {
         maxDownloadLimit: rawSettings.downloadPerFileSpeedLimit,
       });
 
-      const activeRows = this.db
-        .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'status'>, []>(
-          "SELECT id, aria2_gid, status FROM downloads WHERE status IN ('queued', 'downloading', 'paused') AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
-        )
-        .all();
-
-      if (typeof this.adapter.changeOption === 'function') {
-        for (const row of activeRows) {
-          if (!row.aria2_gid) continue;
-          try {
-            // Apply current individual per-download speed limit live to every ongoing task
-            await this.adapter.changeOption(row.aria2_gid, {
-              maxDownloadLimit: rawSettings.downloadPerFileSpeedLimit,
-            });
-          } catch {
-            // Best-effort per-task sync
-          }
-        }
-      }
-
       if (options?.enforceConcurrency) {
-        const runningRows: Array<{ id: number; gid: string }> = [];
-        for (const row of activeRows) {
-          if (!row.aria2_gid || row.status === 'paused') continue;
+        const downloadingRows = this.db
+          .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'source_provider'>, []>(
+            "SELECT id, aria2_gid, source_provider FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
+          )
+          .all();
+
+        const runningRows: Array<{ id: number; gid: string; providerId: string }> = [];
+        for (const row of downloadingRows) {
+          if (!row.aria2_gid) continue;
           try {
             const task = await this.adapter.tellStatus(row.aria2_gid);
             if (task?.status === 'active') {
-              runningRows.push({ id: row.id, gid: row.aria2_gid });
+              runningRows.push({
+                id: row.id,
+                gid: row.aria2_gid,
+                providerId: row.source_provider || 'aiostreams',
+              });
             }
           } catch {
             // Best-effort status check
           }
         }
 
-        if (runningRows.length > rawSettings.maxConcurrentDownloads) {
-          const excess = runningRows.slice(rawSettings.maxConcurrentDownloads);
-          const now = this.now();
-          for (const item of excess) {
+        const trimmedIds = new Set<number>();
+        const now = this.now();
+
+        // 1. Trim per-provider excess first (pause ONLY — never unpause immediately; V01, Proof 5)
+        const byProvider = new Map<string, Array<{ id: number; gid: string; providerId: string }>>();
+        for (const item of runningRows) {
+          const list = byProvider.get(item.providerId) ?? [];
+          list.push(item);
+          byProvider.set(item.providerId, list);
+        }
+
+        for (const [pid, items] of byProvider.entries()) {
+          const cap = this.getProviderLimits(pid).maxConcurrentDownloads;
+          if (cap !== null && items.length > cap) {
+            const excess = items.slice(cap);
+            for (const item of excess) {
+              try {
+                await this.adapter.pause(item.gid);
+                withImmediateTx(this.db, () => {
+                  this.db
+                    .query(
+                      "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ? AND status = 'downloading'",
+                    )
+                    .run(now, item.id);
+                });
+                trimmedIds.add(item.id);
+              } catch {
+                // Best-effort pause-and-queue
+              }
+            }
+          }
+        }
+
+        // 2. Trim remaining global excess (pause ONLY)
+        const remainingRunning = runningRows.filter((item) => !trimmedIds.has(item.id));
+        if (remainingRunning.length > rawSettings.maxConcurrentDownloads) {
+          const globalExcess = remainingRunning.slice(rawSettings.maxConcurrentDownloads);
+          for (const item of globalExcess) {
             try {
               await this.adapter.pause(item.gid);
-              await this.adapter.unpause(item.gid);
               withImmediateTx(this.db, () => {
                 this.db
                   .query(
@@ -555,12 +740,15 @@ export class DownloadManager {
                   )
                   .run(now, item.id);
               });
+              trimmedIds.add(item.id);
             } catch {
-              // Best-effort requeue
+              // Best-effort pause-and-queue
             }
           }
         }
       }
+
+      await this.rebalanceProviderSpeedLimits();
 
       this.engineSettingsSynced = true;
       if (options?.drainPending !== false) {
@@ -807,20 +995,92 @@ export class DownloadManager {
     let sourceUrl: string | null = null;
     let sourceRef: DownloadSourceRef | null = null;
     let openlistPath: string | null = null;
+    let sourceRefPath: string | null = null;
+    let defaultRefFilename: string | null = null;
+    let sourceUrlRedacted: string;
     let sourceProvider: DownloadSourceProvider;
     let headers: Record<string, string>;
 
-    if (input.sourceRef?.kind === 'openlist') {
-      try {
-        openlistPath = normalizeOpenListPath(input.sourceRef.path);
-      } catch (err) {
-        if (err instanceof OpenListError) {
-          throw new DownloadError(err.code, err.message, err.statusCode === 401 ? 403 : err.statusCode);
-        }
-        throw err;
+    if (input.sourceRef) {
+      sourceProvider = input.sourceRef.kind.trim();
+    } else {
+      const fpProvider =
+        typeof input.sourceFingerprint?.provider === 'string' &&
+        input.sourceFingerprint.provider.trim().length > 0
+          ? input.sourceFingerprint.provider.trim()
+          : null;
+      sourceProvider =
+        (typeof input.sourceProvider === 'string' && input.sourceProvider.trim().length > 0
+          ? input.sourceProvider.trim()
+          : null) ??
+        fpProvider ??
+        'aiostreams';
+    }
+
+    const providerDef = this.providerRegistry?.get(sourceProvider);
+    if (this.providerRegistry) {
+      if (!providerDef) {
+        throw new DownloadError(
+          'UNKNOWN_PROVIDER',
+          `Unknown fulfillment provider "${sourceProvider}"`,
+          400,
+        );
       }
-      sourceRef = { kind: 'openlist', path: openlistPath };
-      sourceProvider = 'openlist';
+      if (!this.providerRegistry.isEnabled(this.db, providerDef.id)) {
+        throw new DownloadError(
+          'PROVIDER_DISABLED',
+          `Provider "${providerDef.displayName}" is disabled`,
+          400,
+        );
+      }
+    }
+
+    if (input.sourceRef) {
+      if (providerDef?.normalizeSourceRef) {
+        try {
+          const normalized = providerDef.normalizeSourceRef(input.sourceRef);
+          sourceRef = normalized.sourceRef;
+          sourceUrlRedacted = normalized.redactedUrl;
+          defaultRefFilename = normalized.defaultFilename;
+          sourceRefPath = normalized.persistedPath;
+          if (sourceProvider === 'openlist') {
+            openlistPath = normalized.persistedPath;
+          }
+        } catch (err) {
+          if (err instanceof ProviderError) {
+            throw new DownloadError(
+              err.code,
+              err.message,
+              err.statusCode === 401 ? 403 : err.statusCode,
+              err.details,
+            );
+          }
+          throw err;
+        }
+      } else if (input.sourceRef.kind === 'openlist') {
+        try {
+          openlistPath = normalizeOpenListPath(input.sourceRef.path);
+        } catch (err) {
+          if (err instanceof OpenListError) {
+            throw new DownloadError(
+              err.code,
+              err.message,
+              err.statusCode === 401 ? 403 : err.statusCode,
+            );
+          }
+          throw err;
+        }
+        sourceRef = { kind: 'openlist', path: openlistPath };
+        sourceRefPath = openlistPath;
+        sourceUrlRedacted = `openlist:${openlistPath}`;
+        defaultRefFilename = path.posix.basename(openlistPath) || null;
+      } else {
+        throw new DownloadError(
+          'SOURCE_RESOLVER_UNAVAILABLE',
+          `No source reference resolver configured for provider "${sourceProvider}"`,
+          400,
+        );
+      }
       headers = {};
     } else {
       if (!input.sourceUrl || input.sourceUrl.trim().length === 0) {
@@ -831,13 +1091,7 @@ export class DownloadManager {
         );
       }
       sourceUrl = validateHttpUrl(input.sourceUrl);
-      sourceProvider =
-        input.sourceProvider ??
-        (input.sourceFingerprint?.provider === 'direct_url'
-          ? 'direct_url'
-          : input.sourceFingerprint?.provider === 'openlist'
-            ? 'openlist'
-            : 'aiostreams');
+      sourceUrlRedacted = redactSecrets(sourceUrl, this.collectSecrets());
       try {
         headers = validateProxyHeaders(input.sourceHeaders);
       } catch (err) {
@@ -851,7 +1105,7 @@ export class DownloadManager {
 
     const skipRedirectResolve =
       input.skipRedirectResolve ??
-      (sourceProvider === 'openlist' || sourceProvider === 'direct_url');
+      (providerDef ? providerDef.defaultSkipRedirectResolve : sourceProvider !== 'aiostreams');
     const splitOverride =
       typeof input.splitOverride === 'number' &&
       Number.isInteger(input.splitOverride) &&
@@ -875,9 +1129,7 @@ export class DownloadManager {
         season: input.season,
         episode: input.episode,
         episodeTitle: input.episodeTitle,
-        originalFilename:
-          input.originalFilename ??
-          (openlistPath ? path.posix.basename(openlistPath) : null),
+        originalFilename: input.originalFilename ?? defaultRefFilename,
         extension: input.extension,
         useJellyfinNaming,
         smartNaming: input.smartNaming,
@@ -903,14 +1155,12 @@ export class DownloadManager {
       isUncategorized || input.mediaType !== 'series'
         ? -1
         : Math.max(0, Math.floor(input.episode ?? 1));
-    const sourceUrlRedacted = openlistPath
-      ? `openlist:${openlistPath}`
-      : redactSecrets(sourceUrl!, this.collectSecrets());
     const persistedFingerprint = buildPersistedFingerprint(input.sourceFingerprint, {
       sourceProvider,
       fileRole,
       validationMode,
       openlistPath,
+      sourceRefPath,
       skipRedirectResolve,
       splitOverride,
     });
@@ -1053,11 +1303,11 @@ export class DownloadManager {
         .query(
           `INSERT INTO downloads (
             request_id, request_item_id, media_type, imdb_id, title, season_key, episode_key,
-            status, aria2_gid, source_url_redacted, source_fingerprint_json,
+            status, aria2_gid, source_url_redacted, source_fingerprint_json, source_provider,
             destination_root, destination_base_dir, destination_path, staging_dir, collision_policy, jellyfin_naming,
             expected_bytes, downloaded_bytes, total_bytes, speed_bytes, eta_seconds,
             error_message, created_by, created_at, updated_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, ?, ?, ?, NULL)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, ?, ?, ?, NULL)`,
         )
         .run(
           effectiveRequestId,
@@ -1069,6 +1319,7 @@ export class DownloadManager {
           episodeKey,
           sourceUrlRedacted,
           fingerprintJson,
+          sourceProvider,
           built.mountRoot,
           built.baseDir,
           finalDestPath,
@@ -1224,19 +1475,6 @@ export class DownloadManager {
     return (this.hostNextAllowedAt.get(host) ?? 0) <= nowMs;
   }
 
-  private countActiveDispatchedSlots(): number {
-    const rows = this.db
-      .query<{ id: number }, []>(
-        "SELECT id FROM downloads WHERE status IN ('queued', 'downloading') AND aria2_gid IS NOT NULL",
-      )
-      .all();
-    const occupied = new Set<number>(rows.map((r) => r.id));
-    for (const id of this.dispatchingIds) {
-      occupied.add(id);
-    }
-    return occupied.size;
-  }
-
   private async dispatchPendingEntry(
     downloadId: number,
     options: { propagateFatalError: boolean },
@@ -1259,8 +1497,10 @@ export class DownloadManager {
       return row ? toDownloadDTO(row) : null;
     }
 
+    const providerId = row.source_provider || 'aiostreams';
     this.dispatchingIds.add(downloadId);
-    const sourceHost = this.getPendingHostKey(entry);
+    this.dispatchingProviders.set(downloadId, providerId);
+    const sourceHost = this.getPendingHostKey(providerId, entry);
     const dynamicSecrets: string[] = [
       ...(entry.url ? [entry.url] : []),
       ...Object.values(entry.headers ?? {}),
@@ -1279,15 +1519,43 @@ export class DownloadManager {
       let targetHeaders: Record<string, string> | undefined = entry.headers;
 
       if (entry.sourceRef) {
-        const resolver = this.sourceResolverRegistry?.get(entry.sourceRef.kind);
-        if (!resolver?.resolveRef) {
-          throw new DownloadError(
-            'SOURCE_RESOLVER_UNAVAILABLE',
-            `No resolver configured for source provider "${entry.sourceRef.kind}"`,
-            400,
-          );
+        const providerDef = this.providerRegistry?.get(entry.sourceRef.kind);
+        let resolvedRef: {
+          url: string;
+          headers?: Record<string, string> | null;
+          expectedBytes?: number | null;
+        };
+
+        if (providerDef?.resolveRef) {
+          try {
+            // Pass allowWhenDisabled: true so already-queued transfers complete even if toggled off (`V05`)
+            resolvedRef = await providerDef.resolveRef(entry.sourceRef, {
+              allowWhenDisabled: true,
+              download: toDownloadDTO(row),
+            });
+          } catch (err) {
+            if (err instanceof ProviderError) {
+              throw new DownloadError(
+                err.code,
+                err.message,
+                err.statusCode === 401 ? 403 : err.statusCode,
+                err.details,
+              );
+            }
+            throw err;
+          }
+        } else {
+          const resolver = this.sourceResolverRegistry?.get(entry.sourceRef.kind);
+          if (!resolver?.resolveRef) {
+            throw new DownloadError(
+              'SOURCE_RESOLVER_UNAVAILABLE',
+              `No resolver configured for source provider "${entry.sourceRef.kind}"`,
+              400,
+            );
+          }
+          resolvedRef = await resolver.resolveRef(entry.sourceRef, toDownloadDTO(row));
         }
-        const resolvedRef = await resolver.resolveRef(entry.sourceRef, toDownloadDTO(row));
+
         targetUrl = validateHttpUrl(resolvedRef.url);
         targetHeaders = validateProxyHeaders(resolvedRef.headers);
         dynamicSecrets.push(targetUrl, ...Object.values(targetHeaders));
@@ -1375,10 +1643,15 @@ export class DownloadManager {
         return latestBeforeAdd ? toDownloadDTO(latestBeforeAdd) : null;
       }
 
+      const providerLimits = this.getProviderLimits(providerId);
+      const baseSplit = providerLimits.split ?? rawSettings.downloadSplit;
       const effectiveSplit =
         entry.splitOverride !== undefined
-          ? Math.max(1, Math.min(rawSettings.downloadSplit, entry.splitOverride))
-          : rawSettings.downloadSplit;
+          ? Math.max(1, Math.min(baseSplit, entry.splitOverride))
+          : baseSplit;
+
+      const { addUriMaxDownloadLimit, existingActiveCount } =
+        this.computeInitialSpeedLimitForProvider(providerId, downloadId, rawSettings);
 
       const gid = await this.adapter.addUri({
         url: targetUrl,
@@ -1387,17 +1660,18 @@ export class DownloadManager {
         headers: targetHeaders,
         split: effectiveSplit,
         maxConnectionPerServer: effectiveSplit,
-        maxDownloadLimit:
-          rawSettings.downloadPerFileSpeedLimit !== '0'
-            ? rawSettings.downloadPerFileSpeedLimit
-            : undefined,
+        ...(addUriMaxDownloadLimit !== undefined
+          ? { maxDownloadLimit: addUriMaxDownloadLimit }
+          : {}),
       });
 
+      // V01 / D09: transition freshly dispatched rows to 'downloading' immediately on addUri success
+      // so `status = 'queued' AND aria2_gid IS NOT NULL` exclusively marks scheduler-held paused GIDs.
       const now = this.now();
       const txOutcome = withImmediateTx(this.db, () => {
         const updateRes = this.db
           .query(
-            "UPDATE downloads SET aria2_gid = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+            "UPDATE downloads SET aria2_gid = ?, status = 'downloading', updated_at = ? WHERE id = ? AND status = 'queued'",
           )
           .run(gid, now, downloadId);
         const current = this.db
@@ -1427,6 +1701,11 @@ export class DownloadManager {
         skipRedirectResolve: entry.skipRedirectResolve,
       });
 
+      // Rebalance peer active tasks of the same provider when this task joins (`D04`, `D10`)
+      if (existingActiveCount > 0) {
+        await this.rebalanceProviderSpeedLimits(providerId);
+      }
+
       return toDownloadDTO(txOutcome.current!);
     } catch (err) {
       this.pendingDispatch.delete(downloadId);
@@ -1443,44 +1722,75 @@ export class DownloadManager {
       return this.getDownload(downloadId);
     } finally {
       this.dispatchingIds.delete(downloadId);
+      this.dispatchingProviders.delete(downloadId);
     }
   }
 
   /**
-   * Dispatches queued downloads held in memory up to `maxConcurrentDownloads`,
-   * enforcing per-host pacing and 429 cooldown windows.
+   * Dispatches queued downloads (both scheduler-held paused GIDs and undispatched pending entries)
+   * up to global and per-provider `maxConcurrentDownloads`, scanning past capped providers
+   * so other providers are never starved (`V01`, `R08`).
    */
   async drainPendingDispatches(): Promise<void> {
-    if (this.drainingPending || this.pendingDispatch.size === 0) return;
+    if (this.drainingPending) return;
     this.drainingPending = true;
 
     try {
       const rawSettings = getRawSettings(this.db);
       const maxConcurrent = rawSettings.maxConcurrentDownloads;
-      let activeSlots = this.countActiveDispatchedSlots();
-      if (activeSlots >= maxConcurrent) return;
+      let slots = this.countActiveSlots();
+      if (slots.total >= maxConcurrent) return;
 
       const queuedRows = this.db
-        .query<{ id: number }, []>(
-          "SELECT id FROM downloads WHERE status = 'queued' AND aria2_gid IS NULL ORDER BY created_at ASC, id ASC",
+        .query<{ id: number; source_provider: string; aria2_gid: string | null }, []>(
+          "SELECT id, source_provider, aria2_gid FROM downloads WHERE status = 'queued' ORDER BY created_at ASC, id ASC",
         )
         .all();
 
-      for (const { id } of queuedRows) {
-        if (activeSlots >= maxConcurrent) break;
-        if (this.dispatchingIds.has(id)) continue;
+      for (const row of queuedRows) {
+        if (slots.total >= maxConcurrent) break;
+        if (this.dispatchingIds.has(row.id)) continue;
 
-        const entry = this.pendingDispatch.get(id);
+        const providerId = row.source_provider || 'aiostreams';
+        if (!this.hasCapacityForProvider(slots, providerId, maxConcurrent)) {
+          // Never break on per-provider cap — continue so other providers are not starved
+          continue;
+        }
+
+        if (row.aria2_gid !== null) {
+          // Scheduler-held paused GID waiting for a concurrency slot
+          try {
+            await this.adapter.unpause(row.aria2_gid);
+            const now = this.now();
+            const resumed = withImmediateTx(this.db, () => {
+              const res = this.db
+                .query(
+                  "UPDATE downloads SET status = 'downloading', updated_at = ? WHERE id = ? AND status = 'queued' AND aria2_gid = ?",
+                )
+                .run(now, row.id, row.aria2_gid);
+              return res.changes > 0;
+            });
+            if (resumed) {
+              await this.rebalanceProviderSpeedLimits(providerId);
+            }
+          } catch {
+            // Best-effort unpause; will retry on next poll tick
+          }
+          slots = this.countActiveSlots();
+          continue;
+        }
+
+        const entry = this.pendingDispatch.get(row.id);
         if (!entry) continue;
 
         const now = this.now();
         if (entry.notBeforeMs > now) continue;
 
-        const sourceHost = this.getPendingHostKey(entry);
+        const sourceHost = this.getPendingHostKey(providerId, entry);
         if (!this.isHostReady(sourceHost, now)) continue;
 
-        await this.dispatchPendingEntry(id, { propagateFatalError: false });
-        activeSlots = this.countActiveDispatchedSlots();
+        await this.dispatchPendingEntry(row.id, { propagateFatalError: false });
+        slots = this.countActiveSlots();
       }
     } finally {
       this.drainingPending = false;
@@ -1530,11 +1840,12 @@ export class DownloadManager {
     const entry = this.registerPendingDispatch(row, payload);
     const rawSettings = getRawSettings(this.db);
     const now = this.now();
-    const sourceHost = this.getPendingHostKey(entry);
-    const activeSlots = this.countActiveDispatchedSlots();
+    const providerId = row.source_provider || 'aiostreams';
+    const sourceHost = this.getPendingHostKey(providerId, entry);
+    const slots = this.countActiveSlots();
 
     if (
-      activeSlots < rawSettings.maxConcurrentDownloads &&
+      this.hasCapacityForProvider(slots, providerId, rawSettings.maxConcurrentDownloads) &&
       this.isHostReady(sourceHost, now)
     ) {
       const dispatched = await this.dispatchPendingEntry(downloadId, {
@@ -1572,11 +1883,12 @@ export class DownloadManager {
 
     const rawSettings = getRawSettings(this.db);
     for (const item of registered) {
-      const activeSlots = this.countActiveDispatchedSlots();
+      const slots = this.countActiveSlots();
       const now = this.now();
-      const sourceHost = this.getPendingHostKey(item.entry);
+      const providerId = item.row.source_provider || 'aiostreams';
+      const sourceHost = this.getPendingHostKey(providerId, item.entry);
       if (
-        activeSlots < rawSettings.maxConcurrentDownloads &&
+        this.hasCapacityForProvider(slots, providerId, rawSettings.maxConcurrentDownloads) &&
         this.isHostReady(sourceHost, now)
       ) {
         await this.dispatchPendingEntry(item.downloadId, {
@@ -1643,11 +1955,17 @@ export class DownloadManager {
     }
   }
 
-  listDownloads(options?: { status?: DownloadStatus[]; limit?: number; offset?: number }): DownloadDTO[] {
+  listDownloads(options?: {
+    status?: DownloadStatus[];
+    sourceProviders?: string[];
+    limit?: number;
+    offset?: number;
+  }): DownloadDTO[] {
     const pageSize = Math.max(1, Math.min(MAX_LEGACY_LIMIT, Math.floor(options?.limit ?? 200)));
     const offset = Math.max(0, Math.floor(options?.offset ?? 0));
     return this.listDownloadsPaginated({
       status: options?.status,
+      sourceProviders: options?.sourceProviders,
       page: Math.floor(offset / pageSize) + 1,
       pageSize,
       offset,
@@ -1656,6 +1974,7 @@ export class DownloadManager {
 
   listDownloadsPaginated(options?: {
     status?: DownloadStatus[];
+    sourceProviders?: string[];
     page?: number;
     pageSize?: number;
     offset?: number;
@@ -1670,38 +1989,37 @@ export class DownloadManager {
         ? Math.max(0, Math.floor(options.offset))
         : (page - 1) * pageSize;
     const statuses = options?.status && options.status.length > 0 ? options.status : null;
+    const sourceProviders =
+      options?.sourceProviders && options.sourceProviders.length > 0
+        ? options.sourceProviders
+        : null;
 
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (sourceProviders) {
+      clauses.push(`source_provider IN (${sourceProviders.map(() => '?').join(', ')})`);
+      params.push(...sourceProviders);
+    }
     if (statuses) {
-      const placeholders = statuses.map(() => '?').join(', ');
-      const countRow = this.db
-        .query<{ count: number }, DownloadStatus[]>(
-          `SELECT COUNT(*) AS count FROM downloads WHERE status IN (${placeholders})`,
-        )
-        .get(...statuses);
-      const total = Number(countRow?.count ?? 0);
-
-      const rows = this.db
-        .query<DownloadRow, [...DownloadStatus[], number, number]>(
-          `SELECT * FROM downloads WHERE status IN (${placeholders}) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-        )
-        .all(...statuses, pageSize, offset);
-
-      return {
-        downloads: rows.map(toDownloadDTO),
-        pagination: buildPaginationMeta(page, pageSize, total),
-      };
+      clauses.push(`status IN (${statuses.map(() => '?').join(', ')})`);
+      params.push(...statuses);
     }
 
+    const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+
     const countRow = this.db
-      .query<{ count: number }, []>('SELECT COUNT(*) AS count FROM downloads')
-      .get();
+      .query<{ count: number }, (string | number)[]>(
+        `SELECT COUNT(*) AS count FROM downloads ${whereClause}`,
+      )
+      .get(...params);
     const total = Number(countRow?.count ?? 0);
 
     const rows = this.db
-      .query<DownloadRow, [number, number]>(
-        'SELECT * FROM downloads ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      .query<DownloadRow, (string | number)[]>(
+        `SELECT * FROM downloads ${whereClause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
       )
-      .all(pageSize, offset);
+      .all(...params, pageSize, offset);
 
     return {
       downloads: rows.map(toDownloadDTO),
@@ -1820,6 +2138,7 @@ export class DownloadManager {
       throw new DownloadError('INVALID_STATE', `Cannot pause download in "${row.status}" state`, 409);
     }
 
+    const wasDownloading = row.status === 'downloading' && Boolean(row.aria2_gid);
     if (row.aria2_gid) {
       await this.adapter.pause(row.aria2_gid);
     }
@@ -1838,6 +2157,12 @@ export class DownloadManager {
         .get(downloadId)!;
     });
 
+    // V03: pausing an active download frees a slot and increases peer shares
+    if (wasDownloading) {
+      await this.rebalanceProviderSpeedLimits(row.source_provider || 'aiostreams');
+      await this.drainPendingDispatches();
+    }
+
     return toDownloadDTO(updated);
   }
 
@@ -1851,6 +2176,8 @@ export class DownloadManager {
     if (row.status !== 'paused') {
       throw new DownloadError('INVALID_STATE', `Cannot resume download in "${row.status}" state`, 409);
     }
+
+    const providerId = row.source_provider || 'aiostreams';
 
     if (!row.aria2_gid) {
       if (this.pendingDispatch.has(downloadId)) {
@@ -1873,6 +2200,36 @@ export class DownloadManager {
       );
     }
 
+    const rawSettings = getRawSettings(this.db);
+    const slots = this.countActiveSlots();
+    const hasCapacity = this.hasCapacityForProvider(
+      slots,
+      providerId,
+      rawSettings.maxConcurrentDownloads,
+    );
+
+    if (!hasCapacity) {
+      // D09 / Proof 3: hold paused GID in DB 'queued' state until a global & per-provider slot opens
+      const now = this.now();
+      const queued = withImmediateTx(this.db, () => {
+        this.db
+          .query(
+            "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ?",
+          )
+          .run(now, downloadId);
+        return this.db
+          .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+          .get(downloadId)!;
+      });
+      this.eventBus.emit('download.queued', {
+        downloadId: queued.id,
+        requestId: queued.request_id,
+        requestItemId: queued.request_item_id,
+        title: queued.title,
+      });
+      return toDownloadDTO(queued);
+    }
+
     await this.adapter.unpause(row.aria2_gid);
 
     const now = this.now();
@@ -1884,6 +2241,8 @@ export class DownloadManager {
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId)!;
     });
+
+    await this.rebalanceProviderSpeedLimits(providerId);
 
     return toDownloadDTO(updated);
   }
@@ -2042,7 +2401,8 @@ export class DownloadManager {
 
     this.emitRequestRollups(outcome.requestRollups);
 
-    if (hadEngineGid) {
+    if (hadEngineGid || row.status === 'downloading') {
+      await this.rebalanceProviderSpeedLimits(row.source_provider || 'aiostreams');
       await this.drainPendingDispatches();
     }
 
@@ -2064,7 +2424,31 @@ export class DownloadManager {
       );
     }
 
-    const provenance = extractDownloadProvenance(row.source_fingerprint_json);
+    const rowProvider =
+      typeof row.source_provider === 'string' && row.source_provider.trim().length > 0
+        ? row.source_provider.trim()
+        : undefined;
+    const provenance = extractDownloadProvenance(row.source_fingerprint_json, rowProvider);
+    const sourceProvider = rowProvider ?? provenance.sourceProvider;
+    const providerDef = this.providerRegistry?.get(sourceProvider);
+
+    if (this.providerRegistry) {
+      if (!providerDef) {
+        throw new DownloadError(
+          'UNKNOWN_PROVIDER',
+          `Unknown fulfillment provider "${sourceProvider}"`,
+          400,
+        );
+      }
+      if (!this.providerRegistry.isEnabled(this.db, providerDef.id)) {
+        throw new DownloadError(
+          'PROVIDER_DISABLED',
+          `Provider "${providerDef.displayName}" is disabled`,
+          400,
+        );
+      }
+    }
+
     const isUncategorized = provenance.fileRole === 'uncategorized';
     const effectiveSkipRedirectResolve =
       input.skipRedirectResolve ?? provenance.skipRedirectResolve;
@@ -2094,7 +2478,95 @@ export class DownloadManager {
         skipRedirectResolve: effectiveSkipRedirectResolve,
         splitOverride: effectiveSplitOverride,
       };
-    } else if (provenance.sourceProvider === 'openlist') {
+    } else if (providerDef) {
+      if (providerDef.retryStrategy === 'auto_resolve_ref') {
+        if (!providerDef.buildRetrySourceRef) {
+          throw new DownloadError(
+            'SOURCE_RESOLVER_UNAVAILABLE',
+            `Provider "${providerDef.displayName}" cannot build a retry reference`,
+            400,
+          );
+        }
+        try {
+          const builtRef = providerDef.buildRetrySourceRef(provenance);
+          if (!builtRef) {
+            throw new DownloadError(
+              'SOURCE_REF_MISSING',
+              `Download is missing its ${providerDef.displayName} path and cannot be retried automatically`,
+              400,
+            );
+          }
+          redactedUrl = builtRef.redactedUrl;
+          dispatchPayload = {
+            sourceRef: builtRef.sourceRef,
+            headers: {},
+            skipRedirectResolve: effectiveSkipRedirectResolve,
+            splitOverride: effectiveSplitOverride,
+          };
+        } catch (err) {
+          if (err instanceof ProviderError) {
+            throw new DownloadError(
+              err.code,
+              err.message,
+              err.statusCode === 401 ? 403 : err.statusCode,
+              err.details,
+            );
+          }
+          throw err;
+        }
+      } else if (providerDef.retryStrategy === 'fresh_url_required') {
+        throw new DownloadError(
+          'FRESH_URL_REQUIRED',
+          `A fresh download URL is required to retry a ${providerDef.displayName} download`,
+          400,
+        );
+      } else {
+        const retryResolver =
+          providerDef.resolveRetry ??
+          this.sourceResolverRegistry?.get(sourceProvider)?.resolveRetry ??
+          this.resolveFreshStreamUrl;
+        if (!retryResolver) {
+          throw new DownloadError(
+            'FRESH_URL_REQUIRED',
+            'A fresh stream URL is required to retry this download',
+            400,
+          );
+        }
+        let resolved: ResolvedFreshStream | null;
+        try {
+          resolved = await retryResolver(toDownloadDTO(row));
+        } catch (err) {
+          if (err instanceof ProviderError) {
+            throw new DownloadError(
+              err.code,
+              err.message,
+              err.statusCode === 401 ? 403 : err.statusCode,
+              err.details,
+            );
+          }
+          throw err;
+        }
+        if (!resolved || !resolved.url) {
+          throw new DownloadError(
+            'FRESH_URL_UNAVAILABLE',
+            'Could not resolve a fresh stream URL for retry',
+            400,
+          );
+        }
+        const freshUrl = validateHttpUrl(resolved.url);
+        const freshHeaders = validateProxyHeaders(resolved.headers);
+        if (resolved.expectedBytes !== undefined) {
+          expectedBytes = resolved.expectedBytes;
+        }
+        redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
+        dispatchPayload = {
+          url: freshUrl,
+          headers: freshHeaders,
+          skipRedirectResolve: effectiveSkipRedirectResolve,
+          splitOverride: effectiveSplitOverride,
+        };
+      }
+    } else if (sourceProvider === 'openlist') {
       if (!provenance.openlistPath) {
         throw new DownloadError(
           'OPENLIST_PATH_MISSING',
@@ -2107,12 +2579,14 @@ export class DownloadManager {
         canonicalPath = normalizeOpenListPath(provenance.openlistPath);
       } catch (err) {
         if (err instanceof OpenListError) {
-          throw new DownloadError(err.code, err.message, err.statusCode === 401 ? 403 : err.statusCode);
+          throw new DownloadError(
+            err.code,
+            err.message,
+            err.statusCode === 401 ? 403 : err.statusCode,
+          );
         }
         throw err;
       }
-      // Lazy OpenList retry (`V07`): re-enqueue sourceRef without minting an ephemeral URL upfront
-      // and preserve `openlist:<path>` in `source_url_redacted`.
       redactedUrl = `openlist:${canonicalPath}`;
       dispatchPayload = {
         sourceRef: { kind: 'openlist', path: canonicalPath },
@@ -2120,8 +2594,7 @@ export class DownloadManager {
         skipRedirectResolve: effectiveSkipRedirectResolve,
         splitOverride: effectiveSplitOverride,
       };
-    } else if (provenance.sourceProvider === 'direct_url') {
-      // Never fall back to AIOStreams on direct_url downloads (`Proof 4`, `R08`).
+    } else if (sourceProvider === 'direct_url') {
       throw new DownloadError(
         'FRESH_URL_REQUIRED',
         'A fresh download URL is required to retry a direct URL download',
@@ -2129,7 +2602,8 @@ export class DownloadManager {
       );
     } else {
       const retryResolver =
-        this.sourceResolverRegistry?.get('aiostreams')?.resolveRetry ?? this.resolveFreshStreamUrl;
+        this.sourceResolverRegistry?.get(sourceProvider)?.resolveRetry ??
+        this.resolveFreshStreamUrl;
       if (!retryResolver) {
         throw new DownloadError(
           'FRESH_URL_REQUIRED',
@@ -2188,6 +2662,7 @@ export class DownloadManager {
       {
         skipRedirectResolve: input.skipRedirectResolve,
         splitOverride: input.splitOverride,
+        fallbackProvider: sourceProvider,
       },
     );
     const fingerprintJson = mergedFingerprint ? JSON.stringify(mergedFingerprint) : null;
@@ -2232,7 +2707,7 @@ export class DownloadManager {
         .query(
           `UPDATE downloads
            SET request_id = ?, request_item_id = ?,
-               status = 'queued', aria2_gid = NULL, source_url_redacted = ?, source_fingerprint_json = ?,
+               status = 'queued', aria2_gid = NULL, source_url_redacted = ?, source_fingerprint_json = ?, source_provider = ?,
                destination_path = ?, collision_policy = ?, expected_bytes = ?,
                downloaded_bytes = 0, total_bytes = ?, speed_bytes = 0, eta_seconds = NULL,
                error_message = NULL, completed_at = NULL, updated_at = ?
@@ -2243,6 +2718,7 @@ export class DownloadManager {
           nextRequestItemId,
           redactedUrl,
           fingerprintJson,
+          sourceProvider,
           nextDestPath,
           collisionPolicy,
           expectedBytes ?? null,
@@ -2315,9 +2791,13 @@ export class DownloadManager {
       await this.syncEngineSettings();
     }
 
+    const providersToRebalance = new Set<string>();
+
     for (const row of activeRows) {
       if (this.finalizingIds.has(row.id)) continue;
       if (!row.aria2_gid) continue;
+
+      const rowProviderId = row.source_provider || 'aiostreams';
 
       let taskStatus;
       try {
@@ -2335,6 +2815,7 @@ export class DownloadManager {
         } else {
           this.cleanupStagingDir(row.staging_dir);
           this.markDownloadFailed(row, 'Download session was lost in download engine; retry required');
+          providersToRebalance.add(rowProviderId);
         }
         continue;
       }
@@ -2360,7 +2841,7 @@ export class DownloadManager {
           const nextRetryCount = meta.retryCount + 1;
           const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, null);
           const nextSplit = Math.max(1, Math.floor(meta.splitUsed / 2));
-          const sourceHost = this.getPendingHostKey(meta);
+          const sourceHost = this.getPendingHostKey(rowProviderId, meta);
           const resolvedHost = extractHostname(meta.resolvedUrl);
           this.recordHostCooldown(sourceHost, backoffMs);
           if (resolvedHost && resolvedHost !== sourceHost) {
@@ -2387,6 +2868,7 @@ export class DownloadManager {
             splitOverride: nextSplit,
             skipRedirectResolve: meta.skipRedirectResolve,
           });
+          providersToRebalance.add(rowProviderId);
 
           console.warn(
             `[downloader] Download #${row.id} hit HTTP 429 in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
@@ -2404,6 +2886,7 @@ export class DownloadManager {
               this.collectSecrets(),
             );
         this.markDownloadFailed(row, errMsg);
+        providersToRebalance.add(rowProviderId);
         continue;
       }
 
@@ -2452,12 +2935,16 @@ export class DownloadManager {
           requestItemId: row.request_item_id,
         });
         this.emitRequestRollups(removedRollups);
+        providersToRebalance.add(rowProviderId);
         continue;
       }
 
+      // V01: preserve DB 'queued' for scheduler-held paused GIDs (`status = 'queued' AND aria2_gid IS NOT NULL`)
       const nextStatus: DownloadStatus =
         taskStatus.status === 'paused'
-          ? 'paused'
+          ? row.status === 'queued'
+            ? 'queued'
+            : 'paused'
           : taskStatus.status === 'active'
             ? 'downloading'
             : 'queued';
@@ -2471,9 +2958,13 @@ export class DownloadManager {
           : null;
 
       const statusChanged = nextStatus !== row.status;
+      if (statusChanged && (row.status === 'downloading' || nextStatus === 'downloading')) {
+        providersToRebalance.add(rowProviderId);
+      }
+
       const lastPersisted = this.lastDbPersistAt.get(row.id) ?? 0;
 
-      if (statusChanged || now - lastPersisted >= this.dbCheckpointMs) {
+      if (!this.lastDbPersistAt.has(row.id) || statusChanged || now - lastPersisted >= this.dbCheckpointMs) {
         const requestRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
@@ -2517,6 +3008,10 @@ export class DownloadManager {
           etaSeconds,
         });
       }
+    }
+
+    for (const pid of providersToRebalance) {
+      await this.rebalanceProviderSpeedLimits(pid);
     }
 
     await this.drainPendingDispatches();
@@ -2588,16 +3083,31 @@ export class DownloadManager {
 
       // queued, downloading, paused
       if (!row.aria2_gid) {
-        const prov = extractDownloadProvenance(row.source_fingerprint_json);
-        if (
-          prov.sourceProvider === 'openlist' &&
-          prov.openlistPath &&
-          (row.status === 'queued' || row.status === 'paused')
-        ) {
-          try {
-            const canonicalPath = normalizeOpenListPath(prov.openlistPath);
+        const rowProvider =
+          typeof row.source_provider === 'string' && row.source_provider.trim().length > 0
+            ? row.source_provider.trim()
+            : undefined;
+        const prov = extractDownloadProvenance(row.source_fingerprint_json, rowProvider);
+        const providerDef = this.providerRegistry?.get(prov.sourceProvider);
+
+        if (row.status === 'queued' || row.status === 'paused') {
+          let recoveredRef: DownloadSourceRef | null = null;
+          if (providerDef?.buildStartupPendingSourceRef) {
+            recoveredRef = providerDef.buildStartupPendingSourceRef(prov);
+          } else if (!this.providerRegistry && prov.sourceProvider === 'openlist' && prov.openlistPath) {
+            try {
+              recoveredRef = {
+                kind: 'openlist',
+                path: normalizeOpenListPath(prov.openlistPath),
+              };
+            } catch {
+              recoveredRef = null;
+            }
+          }
+
+          if (recoveredRef) {
             this.pendingDispatch.set(row.id, {
-              sourceRef: { kind: 'openlist', path: canonicalPath },
+              sourceRef: recoveredRef,
               headers: {},
               notBeforeMs: 0,
               retryCount: 0,
@@ -2606,8 +3116,6 @@ export class DownloadManager {
             });
             summary.active += 1;
             continue;
-          } catch {
-            // Fall through to mark failed if stored path is invalid
           }
         }
         this.cleanupStagingDir(row.staging_dir);
@@ -2647,9 +3155,12 @@ export class DownloadManager {
           taskStatus.status === 'waiting' ||
           taskStatus.status === 'paused'
         ) {
+          // V01: preserve DB 'queued' for scheduler-held paused GIDs across restart
           const nextStatus: DownloadStatus =
             taskStatus.status === 'paused'
-              ? 'paused'
+              ? row.status === 'queued'
+                ? 'queued'
+                : 'paused'
               : taskStatus.status === 'active'
                 ? 'downloading'
                 : 'queued';
@@ -2677,7 +3188,7 @@ export class DownloadManager {
       }
     }
 
-    await this.syncEngineSettings();
+    await this.syncEngineSettings({ enforceConcurrency: true });
 
     return summary;
   }
@@ -2820,6 +3331,7 @@ export class DownloadManager {
       return true;
     } finally {
       this.finalizingIds.delete(row.id);
+      await this.rebalanceProviderSpeedLimits(row.source_provider || 'aiostreams');
     }
   }
 

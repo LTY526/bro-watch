@@ -1,9 +1,9 @@
 export type DownloadSourceRef = {
-  kind: 'openlist';
+  kind: string;
   path: string;
 };
 
-export type DownloadSourceProvider = 'aiostreams' | 'openlist' | 'direct_url';
+export type DownloadSourceProvider = string;
 export type DownloadFileRole = 'video' | 'uncategorized';
 export type DownloadValidationMode = 'media' | 'raw';
 
@@ -21,6 +21,7 @@ export interface DownloadProvenance {
   fileRole: DownloadFileRole;
   validationMode: DownloadValidationMode;
   openlistPath: string | null;
+  sourceRefPath: string | null;
   skipRedirectResolve: boolean;
   splitOverride: number | null;
 }
@@ -30,6 +31,7 @@ export const SERVER_MANAGED_PROVENANCE_KEYS = [
   'fileRole',
   'validationMode',
   'openlistPath',
+  'sourceRefPath',
   'skipRedirectResolve',
   'splitOverride',
 ] as const;
@@ -56,8 +58,11 @@ export function parseFingerprintObject(
 }
 
 export function normalizeSourceProvider(raw: unknown): DownloadSourceProvider {
-  if (raw === 'openlist' || raw === 'direct_url' || raw === 'aiostreams') {
-    return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
   }
   return 'aiostreams';
 }
@@ -68,9 +73,14 @@ export function normalizeFileRole(raw: unknown): DownloadFileRole {
 
 export function extractDownloadProvenance(
   raw: string | Record<string, unknown> | null | undefined,
+  fallbackProvider?: string | null,
 ): DownloadProvenance {
   const obj = parseFingerprintObject(raw);
-  const sourceProvider = normalizeSourceProvider(obj?.provider);
+  const sourceProvider = normalizeSourceProvider(
+    typeof obj?.provider === 'string' && obj.provider.trim().length > 0
+      ? obj.provider
+      : fallbackProvider,
+  );
   const fileRole = normalizeFileRole(obj?.fileRole);
   const validationMode: DownloadValidationMode =
     obj?.validationMode === 'raw' || fileRole === 'uncategorized' ? 'raw' : 'media';
@@ -86,10 +96,19 @@ export function extractDownloadProvenance(
     openlistPath = obj.path.trim();
   }
 
+  let sourceRefPath: string | null = null;
+  if (typeof obj?.sourceRefPath === 'string' && obj.sourceRefPath.trim().length > 0) {
+    sourceRefPath = obj.sourceRefPath.trim();
+  } else if (openlistPath) {
+    sourceRefPath = openlistPath;
+  } else if (typeof obj?.path === 'string' && obj.path.trim().length > 0) {
+    sourceRefPath = obj.path.trim();
+  }
+
   const skipRedirectResolve =
     typeof obj?.skipRedirectResolve === 'boolean'
       ? obj.skipRedirectResolve
-      : sourceProvider === 'openlist' || sourceProvider === 'direct_url';
+      : sourceProvider !== 'aiostreams';
 
   const splitOverride =
     typeof obj?.splitOverride === 'number' &&
@@ -104,6 +123,7 @@ export function extractDownloadProvenance(
     fileRole,
     validationMode,
     openlistPath,
+    sourceRefPath,
     skipRedirectResolve,
     splitOverride,
   };
@@ -116,6 +136,7 @@ export function buildPersistedFingerprint(
     fileRole: DownloadFileRole;
     validationMode: DownloadValidationMode;
     openlistPath?: string | null;
+    sourceRefPath?: string | null;
     skipRedirectResolve?: boolean;
     splitOverride?: number | null;
   },
@@ -125,6 +146,7 @@ export function buildPersistedFingerprint(
     provenance.fileRole !== 'video' ||
     provenance.validationMode !== 'media' ||
     Boolean(provenance.openlistPath) ||
+    Boolean(provenance.sourceRefPath) ||
     provenance.skipRedirectResolve === true ||
     provenance.splitOverride != null;
 
@@ -140,6 +162,11 @@ export function buildPersistedFingerprint(
     merged.openlistPath = provenance.openlistPath;
   } else {
     delete merged.openlistPath;
+  }
+  if (provenance.sourceRefPath && provenance.sourceRefPath !== provenance.openlistPath) {
+    merged.sourceRefPath = provenance.sourceRefPath;
+  } else {
+    delete merged.sourceRefPath;
   }
   if (provenance.skipRedirectResolve !== undefined) {
     merged.skipRedirectResolve = provenance.skipRedirectResolve;
@@ -162,14 +189,16 @@ export function mergeFingerprintPreservingProvenance(
   overrides?: {
     skipRedirectResolve?: boolean;
     splitOverride?: number | null;
+    fallbackProvider?: string | null;
   },
 ): Record<string, unknown> | null {
   const existingObj = parseFingerprintObject(existingRaw);
-  const existingProv = extractDownloadProvenance(existingObj);
+  const existingProv = extractDownloadProvenance(existingObj, overrides?.fallbackProvider);
 
   const hasExistingProvenance =
-    existingObj !== null &&
-    SERVER_MANAGED_PROVENANCE_KEYS.some((key) => existingObj[key] !== undefined);
+    (existingObj !== null &&
+      SERVER_MANAGED_PROVENANCE_KEYS.some((key) => existingObj[key] !== undefined)) ||
+    Boolean(overrides?.fallbackProvider && overrides.fallbackProvider !== 'aiostreams');
 
   const base: Record<string, unknown> =
     incomingFingerprint === undefined
@@ -208,6 +237,7 @@ export function mergeFingerprintPreservingProvenance(
     fileRole: existingProv.fileRole,
     validationMode: existingProv.validationMode,
     openlistPath: existingProv.openlistPath,
+    sourceRefPath: existingProv.sourceRefPath,
     skipRedirectResolve: effectiveSkipRedirect,
     splitOverride: effectiveSplitOverride,
   });

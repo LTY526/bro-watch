@@ -42,6 +42,7 @@ import { createOpenListRouter } from './routes/openlist';
 import { createOpenListTestRouter } from './routes/openlist-test';
 import { createOpenSubtitlesTestRouter } from './routes/opensubtitles-test';
 import { createOutboxRouter } from './routes/outbox';
+import { createProvidersRouter } from './routes/providers';
 import { createRequestsRouter } from './routes/requests';
 import { createSettingsRouter, getKnownSecrets, getRawSettings } from './routes/settings';
 import { createSourcePickerPreferencesRouter } from './routes/source-picker-preferences';
@@ -73,6 +74,10 @@ import { EmailNotifier } from './services/notifiers/email';
 import type { EmailProviderFactory, SmtpTransportFactory } from './services/notifiers/email-providers';
 import { NotifierRegistry } from './services/notifiers/registry';
 import { OpenListError, OpenListService } from './services/openlist';
+import { createAioStreamsProvider } from './services/providers/aiostreams-provider';
+import { createDirectUrlProvider } from './services/providers/direct-url-provider';
+import { createOpenListProvider } from './services/providers/openlist-provider';
+import { FulfillmentProviderRegistry } from './services/providers/registry';
 import { RequestsService, reconcileRequestsOnStartup } from './services/requests';
 import { OpenSubtitlesProvider } from './services/subtitles/opensubtitles';
 import type { SubtitleProvider } from './services/subtitles/provider';
@@ -132,6 +137,7 @@ export interface AppRuntimeContext {
   notificationsService: NotificationsService;
   downloadManager: DownloadManager;
   openlistService: OpenListService;
+  providerRegistry: FulfillmentProviderRegistry;
   episodeMapperService: EpisodeMapperService;
   subtitleProvider: SubtitleProvider;
   subtitlesService: SubtitlesService;
@@ -170,6 +176,7 @@ export interface CreateAppOptions {
   downloaderAdapter?: DownloaderAdapter;
   downloadManager?: DownloadManager;
   openlistService?: OpenListService;
+  providerRegistry?: FulfillmentProviderRegistry;
   openlistFetch?: typeof fetch;
   episodeMapperService?: EpisodeMapperService;
   probeFetch?: typeof fetch;
@@ -494,6 +501,19 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     resolveRetry: resolveAioStreamsRetry,
   });
 
+  const providerRegistry = options.providerRegistry ?? new FulfillmentProviderRegistry();
+  if (!providerRegistry.has('aiostreams')) {
+    providerRegistry.register(
+      createAioStreamsProvider({ db, config, aiostreamsService }),
+    );
+  }
+  if (!providerRegistry.has('openlist')) {
+    providerRegistry.register(createOpenListProvider({ openlistService }));
+  }
+  if (!providerRegistry.has('direct_url')) {
+    providerRegistry.register(createDirectUrlProvider());
+  }
+
   const downloadManager =
     options.downloadManager ??
     new DownloadManager({
@@ -504,6 +524,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       minMediaBytes: options.minMediaBytes,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
       denylistedSystemRoots: options.denylistedSystemRoots,
+      providerRegistry,
       sourceResolverRegistry,
       resolveFreshStreamUrl: resolveAioStreamsRetry,
     });
@@ -537,6 +558,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       creditsService,
       subtitlesService,
       openlistService,
+      providerRegistry,
       externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
       jellyfinFetch: options.jellyfinFetch,
       jellyfinAvailabilityCache,
@@ -579,6 +601,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     notificationsService,
     downloadManager,
     openlistService,
+    providerRegistry,
     episodeMapperService,
     subtitleProvider,
     subtitlesService,
@@ -690,6 +713,15 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     createOpenListTestRouter({ db, openlistService }),
   );
   app.route(
+    '/api/providers',
+    createProvidersRouter({
+      db,
+      providerRegistry,
+      onProviderLimitsChanged: () =>
+        downloadManager.syncEngineSettings({ enforceConcurrency: true }),
+    }),
+  );
+  app.route(
     '/api/openlist',
     createOpenListRouter({ db, openlistService }),
   );
@@ -700,6 +732,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       config,
       episodeMapperService,
       openlistService,
+      providerRegistry,
       probeFetch: options.probeFetch,
       externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
@@ -758,6 +791,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       subtitlesService,
       requestsService,
       openlistService,
+      providerRegistry,
       externalSubtitleFetch: options.externalSubtitleFetch ?? options.openlistFetch,
       jellyfinDebounceMs: options.jellyfinDebounceMs,
       denylistedSystemRoots: options.denylistedSystemRoots,
@@ -767,7 +801,10 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
   app.route('/api/outbox', createOutboxRouter({ db }));
   app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));
-  app.route('/api', createAioStreamsRouter({ db, config, aiostreamsService }));
+  app.route(
+    '/api',
+    createAioStreamsRouter({ db, config, aiostreamsService, providerRegistry }),
+  );
 
   options.registerRoutes?.(app, config, runtimeContext);
 
