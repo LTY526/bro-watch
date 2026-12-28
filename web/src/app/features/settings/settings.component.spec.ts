@@ -5,12 +5,15 @@ import {
   runInInjectionContext,
 } from '@angular/core';
 import { describe, expect, it } from 'bun:test';
-import { ApiService } from '../../core/api.service';
+import { ApiError, ApiService } from '../../core/api.service';
 import { DownloadsStoreService } from '../../core/downloads-store.service';
 import type {
   MediaRootsResponse,
+  OpenListDownloadMode,
+  OpenListTestResult,
   PublicSettings,
   SettingsResponse,
+  UpdateSettingsPayload,
 } from '../../core/models';
 import type { LibraryRootDraft } from '../../core/settings-payload';
 import { ToastService } from '../../core/toast.service';
@@ -66,6 +69,10 @@ function makePublicSettings(overrides: Partial<PublicSettings> = {}): PublicSett
     opensubtitlesUsername: null,
     hasOpensubtitlesPassword: false,
     subtitlePreferredLanguages: ['en'],
+    openlistEnabled: false,
+    openlistUrl: null,
+    hasOpenlistToken: false,
+    openlistDownloadMode: 'proxy',
     ...overrides,
   };
 }
@@ -91,6 +98,23 @@ interface InspectableSettings {
   jellyfinApiKeyInput: { (): string; set: (v: string) => void };
   refreshingJellyfin: () => boolean;
   refreshJellyfinLibrary: () => Promise<void>;
+  settings: () => PublicSettings | null;
+  openlistEnabled: () => boolean;
+  openlistUrl: () => string;
+  openlistTokenInput: () => string;
+  clearOpenlistToken: () => boolean;
+  openlistDownloadMode: () => OpenListDownloadMode;
+  openlistError: () => string | null;
+  savingOpenlist: () => boolean;
+  testingOpenlist: () => boolean;
+  openlistTestResult: () => OpenListTestResult | null;
+  onOpenlistEnabledChange: (enabled: boolean) => void;
+  onOpenlistUrlInput: (event: Event) => void;
+  onOpenlistTokenInput: (event: Event) => void;
+  onClearOpenlistTokenToggle: (event: Event) => void;
+  selectOpenlistDownloadMode: (mode: OpenListDownloadMode) => void;
+  saveOpenlistSettings: () => Promise<void>;
+  testOpenlist: () => Promise<void>;
 }
 
 function createSettingsHarness(options: {
@@ -129,9 +153,24 @@ function createSettingsHarness(options: {
     async put<T>(path: string, body: unknown): Promise<T> {
       if (path === '/api/settings') {
         putPayloads.push(body);
+        const patch = body as UpdateSettingsPayload;
+        let nextHasOpenlistToken = currentSettings.hasOpenlistToken;
+        if (patch.clearOpenlistToken) {
+          nextHasOpenlistToken = false;
+        } else if (typeof patch.openlistToken === 'string' && patch.openlistToken.trim().length > 0) {
+          nextHasOpenlistToken = true;
+        }
+        const nextOpenlistUrl =
+          patch.openlistUrl !== undefined
+            ? patch.openlistUrl
+              ? patch.openlistUrl.trim().replace(/\/+$/, '')
+              : null
+            : currentSettings.openlistUrl;
         currentSettings = {
           ...currentSettings,
           ...(body as Partial<PublicSettings>),
+          openlistUrl: nextOpenlistUrl,
+          hasOpenlistToken: nextHasOpenlistToken,
         };
         const res: SettingsResponse = { settings: currentSettings };
         return res as T;
@@ -331,5 +370,191 @@ describe('SettingsComponent Library Root picker and Downloader concurrency (T03)
     await component.refreshJellyfinLibrary();
     expect(component.refreshingJellyfin()).toBe(false);
     expect(toastErrors).toContain('Failed to trigger Jellyfin library refresh');
+  });
+});
+
+function fakeInputEvent(value: string): Event {
+  return { target: { value } } as unknown as Event;
+}
+
+function fakeCheckboxEvent(checked: boolean): Event {
+  return { target: { checked } } as unknown as Event;
+}
+
+describe('SettingsComponent OpenList Settings & Test Connection (T02)', () => {
+  it('hydrates OpenList fields from GET /api/settings, preserves saved token on blank save, and handles write-only set/clear transitions', async () => {
+    const { component, putPayloads, toastSuccesses } = createSettingsHarness({
+      initialSettings: makePublicSettings({
+        openlistEnabled: true,
+        openlistUrl: 'http://192.168.1.50:5244',
+        hasOpenlistToken: true,
+        openlistDownloadMode: 'proxy',
+      }),
+      rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
+    });
+
+    await component.loadAll();
+
+    expect(component.openlistEnabled()).toBe(true);
+    expect(component.openlistUrl()).toBe('http://192.168.1.50:5244');
+    expect(component.openlistTokenInput()).toBe('');
+    expect(component.clearOpenlistToken()).toBe(false);
+    expect(component.openlistDownloadMode()).toBe('proxy');
+
+    // Switch mode to direct without touching token -> blank token omitted, stored token preserved
+    component.selectOpenlistDownloadMode('direct');
+    component.onOpenlistUrlInput(fakeInputEvent('  http://192.168.1.50:5244/  '));
+    await component.saveOpenlistSettings();
+
+    expect(putPayloads.at(-1)).toEqual({
+      openlistEnabled: true,
+      openlistUrl: 'http://192.168.1.50:5244',
+      openlistDownloadMode: 'direct',
+    });
+    expect(component.settings()?.hasOpenlistToken).toBe(true);
+    expect(component.openlistDownloadMode()).toBe('direct');
+    expect(toastSuccesses).toContain('OpenList settings saved');
+
+    // Enter a token, then toggle Clear saved token -> input cleared and clearOpenlistToken sent exclusively
+    component.onOpenlistTokenInput(fakeInputEvent('temp-token'));
+    expect(component.openlistTokenInput()).toBe('temp-token');
+    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
+    expect(component.clearOpenlistToken()).toBe(true);
+    expect(component.openlistTokenInput()).toBe('');
+
+    await component.saveOpenlistSettings();
+    expect(putPayloads.at(-1)).toEqual({
+      openlistEnabled: true,
+      openlistUrl: 'http://192.168.1.50:5244',
+      clearOpenlistToken: true,
+      openlistDownloadMode: 'direct',
+    });
+    expect(component.settings()?.hasOpenlistToken).toBe(false);
+    expect(component.clearOpenlistToken()).toBe(false);
+
+    // Typing a new token resets clearOpenlistToken and clears write-only input after save
+    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
+    component.onOpenlistTokenInput(fakeInputEvent('  alist-fresh-token  '));
+    expect(component.clearOpenlistToken()).toBe(false);
+
+    await component.saveOpenlistSettings();
+    expect(putPayloads.at(-1)).toEqual({
+      openlistEnabled: true,
+      openlistUrl: 'http://192.168.1.50:5244',
+      openlistToken: 'alist-fresh-token',
+      openlistDownloadMode: 'direct',
+    });
+    expect(component.settings()?.hasOpenlistToken).toBe(true);
+    expect(component.openlistTokenInput()).toBe('');
+  });
+
+  it('validates OpenList URL before calling PUT /api/settings or POST /api/settings/test-openlist', async () => {
+    const { component, putPayloads, postCalls } = createSettingsHarness({
+      rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
+    });
+
+    await component.loadAll();
+
+    // Enabling OpenList with blank URL fails client-side validation
+    component.onOpenlistEnabledChange(true);
+    await component.saveOpenlistSettings();
+    expect(component.openlistError()).toContain('OpenList Base URL is required');
+    expect(putPayloads.length).toBe(0);
+
+    // Invalid URL scheme fails both save and test without network calls
+    component.onOpenlistUrlInput(fakeInputEvent('ftp://192.168.1.50:5244'));
+    await component.saveOpenlistSettings();
+    expect(component.openlistError()).toContain('http:// or https://');
+    expect(putPayloads.length).toBe(0);
+
+    await component.testOpenlist();
+    expect(component.openlistError()).toContain('http:// or https://');
+    expect(postCalls.length).toBe(0);
+  });
+
+  it('calls POST /api/settings/test-openlist with unsaved draft overrides and renders drives or error', async () => {
+    let mode: 'ok' | 'fail' | 'throw' = 'ok';
+    const { component, postCalls } = createSettingsHarness({
+      initialSettings: makePublicSettings({
+        openlistEnabled: false,
+        openlistUrl: 'http://old.local:5244',
+        hasOpenlistToken: true,
+      }),
+      rootsResponses: [{ roots: [], mode: 'explicit', browseFilesystemAllowed: false }],
+      postHandler: async (path) => {
+        if (path !== '/api/settings/test-openlist') {
+          throw new Error(`Unexpected POST ${path}`);
+        }
+        if (mode === 'ok') {
+          return {
+            ok: true,
+            drives: [
+              { name: 'baidu', path: '/baidu' },
+              { name: 'quark', path: '/quark' },
+            ],
+          } satisfies OpenListTestResult;
+        }
+        if (mode === 'fail') {
+          return {
+            ok: false,
+            error: 'OpenList authentication failed (HTTP 401)',
+          } satisfies OpenListTestResult;
+        }
+        throw new ApiError('OpenList unreachable', 502);
+      },
+    });
+
+    await component.loadAll();
+
+    // Test with unsaved URL + unsaved token
+    component.onOpenlistUrlInput(fakeInputEvent('http://192.168.1.50:5244/'));
+    component.onOpenlistTokenInput(fakeInputEvent('  draft-admin-token  '));
+    await component.testOpenlist();
+
+    expect(component.testingOpenlist()).toBe(false);
+    expect(postCalls.at(-1)).toEqual({
+      path: '/api/settings/test-openlist',
+      body: {
+        openlistUrl: 'http://192.168.1.50:5244',
+        openlistToken: 'draft-admin-token',
+      },
+    });
+    expect(component.openlistTestResult()).toEqual({
+      ok: true,
+      drives: [
+        { name: 'baidu', path: '/baidu' },
+        { name: 'quark', path: '/quark' },
+      ],
+    });
+
+    // Editing URL clears stale test result
+    component.onOpenlistUrlInput(fakeInputEvent('http://192.168.1.51:5244'));
+    expect(component.openlistTestResult()).toBeNull();
+
+    // Test with Clear saved token checked -> sends clearOpenlistToken: true and captures error result
+    mode = 'fail';
+    component.onClearOpenlistTokenToggle(fakeCheckboxEvent(true));
+    await component.testOpenlist();
+
+    expect(postCalls.at(-1)).toEqual({
+      path: '/api/settings/test-openlist',
+      body: {
+        openlistUrl: 'http://192.168.1.51:5244',
+        clearOpenlistToken: true,
+      },
+    });
+    expect(component.openlistTestResult()).toEqual({
+      ok: false,
+      error: 'OpenList authentication failed (HTTP 401)',
+    });
+
+    // Thrown ApiError is captured cleanly
+    mode = 'throw';
+    await component.testOpenlist();
+    expect(component.testingOpenlist()).toBe(false);
+    expect(component.openlistTestResult()).toEqual({
+      ok: false,
+      error: 'OpenList unreachable',
+    });
   });
 });

@@ -2,7 +2,9 @@ import type {
   DigestScheduleConfig,
   EmailProviderId,
   LibraryRootSetting,
+  OpenListDownloadMode,
   TestEmailPayload,
+  TestOpenListPayload,
   TestOpenSubtitlesPayload,
   UpdateSettingsPayload,
 } from './models';
@@ -794,6 +796,102 @@ export function buildTestOpenSubtitlesPayload(
     payload.clearOpensubtitlesPassword = true;
   } else if (trimmedPassword.length > 0) {
     payload.opensubtitlesPassword = trimmedPassword;
+  }
+
+  return payload;
+}
+
+export interface OpenListDraft {
+  openlistEnabled: boolean;
+  openlistUrl: string;
+  tokenInput: string;
+  clearToken: boolean;
+  openlistDownloadMode: OpenListDownloadMode;
+}
+
+export type TestOpenListDraft = Pick<OpenListDraft, 'openlistUrl' | 'tokenInput' | 'clearToken'>;
+
+export function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\r\n]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeOpenListBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (trimmed.length === 0) return null;
+  return trimmed;
+}
+
+export function validateOpenListDraft(draft: OpenListDraft): string | null {
+  const trimmedUrl = draft.openlistUrl.trim();
+  if (draft.openlistEnabled && trimmedUrl.length === 0) {
+    return 'OpenList Base URL is required when OpenList integration is enabled.';
+  }
+  if (trimmedUrl.length > 0 && !isValidHttpUrl(trimmedUrl)) {
+    return 'OpenList Base URL must be a valid http:// or https:// address.';
+  }
+
+  if (!draft.clearToken && draft.tokenInput.length > 512) {
+    return 'OpenList Admin Token must be at most 512 characters.';
+  }
+
+  if (draft.openlistDownloadMode !== 'proxy' && draft.openlistDownloadMode !== 'direct') {
+    return 'Select a valid OpenList download mode (proxy or direct).';
+  }
+
+  return null;
+}
+
+export function validateTestOpenListDraft(draft: TestOpenListDraft): string | null {
+  const trimmedUrl = draft.openlistUrl.trim();
+  if (trimmedUrl.length === 0) {
+    return 'Enter an OpenList Base URL before testing the connection.';
+  }
+  if (!isValidHttpUrl(trimmedUrl)) {
+    return 'OpenList Base URL must be a valid http:// or https:// address.';
+  }
+  if (!draft.clearToken && draft.tokenInput.length > 512) {
+    return 'OpenList Admin Token must be at most 512 characters.';
+  }
+  return null;
+}
+
+export function buildOpenListUpdatePayload(draft: OpenListDraft): UpdateSettingsPayload {
+  const payload: UpdateSettingsPayload = {
+    openlistEnabled: Boolean(draft.openlistEnabled),
+    openlistUrl: normalizeOpenListBaseUrl(draft.openlistUrl),
+    openlistDownloadMode: draft.openlistDownloadMode === 'direct' ? 'direct' : 'proxy',
+  };
+
+  const trimmedToken = draft.tokenInput.trim();
+  if (draft.clearToken) {
+    payload.clearOpenlistToken = true;
+  } else if (trimmedToken.length > 0) {
+    payload.openlistToken = trimmedToken;
+  }
+
+  return payload;
+}
+
+export function buildTestOpenListPayload(draft: TestOpenListDraft): TestOpenListPayload {
+  const payload: TestOpenListPayload = {
+    openlistUrl: normalizeOpenListBaseUrl(draft.openlistUrl),
+  };
+
+  const trimmedToken = draft.tokenInput.trim();
+  if (draft.clearToken) {
+    payload.clearOpenlistToken = true;
+  } else if (trimmedToken.length > 0) {
+    payload.openlistToken = trimmedToken;
   }
 
   return payload;

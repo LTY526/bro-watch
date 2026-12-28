@@ -131,6 +131,7 @@ export interface LibraryRootSetting {
 
 export type EmailProviderId = 'resend' | 'smtp';
 export type DigestMode = 'debounce' | 'interval' | 'daily';
+export type OpenListDownloadMode = 'proxy' | 'direct';
 
 export interface DigestScheduleConfig {
   mode: DigestMode;
@@ -177,6 +178,10 @@ export interface PublicSettings {
   opensubtitlesUsername: string | null;
   hasOpensubtitlesPassword: boolean;
   subtitlePreferredLanguages: string[];
+  openlistEnabled: boolean;
+  openlistUrl: string | null;
+  hasOpenlistToken: boolean;
+  openlistDownloadMode: OpenListDownloadMode;
 }
 
 export interface SettingsResponse {
@@ -225,6 +230,28 @@ export interface UpdateSettingsPayload {
   opensubtitlesPassword?: string;
   clearOpensubtitlesPassword?: boolean;
   subtitlePreferredLanguages?: string[];
+  openlistEnabled?: boolean;
+  openlistUrl?: string | null;
+  openlistToken?: string;
+  clearOpenlistToken?: boolean;
+  openlistDownloadMode?: OpenListDownloadMode;
+}
+
+export interface TestOpenListPayload {
+  openlistUrl?: string | null;
+  openlistToken?: string | null;
+  clearOpenlistToken?: boolean;
+}
+
+export interface OpenListTestDrive {
+  name: string;
+  path: string;
+}
+
+export interface OpenListTestResult {
+  ok: boolean;
+  drives?: OpenListTestDrive[];
+  error?: string;
 }
 
 export interface TestOpenSubtitlesPayload {
