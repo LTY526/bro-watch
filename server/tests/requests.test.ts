@@ -2278,7 +2278,7 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       ).queuedDownloads[0]!.id;
       const firstGid = adapter.addedInputs[adapter.addedInputs.length - 1]!.gid;
       adapter.tasks.get(firstGid)!.status = 'error';
-      adapter.tasks.get(firstGid)!.errorMessage = 'Connection reset';
+      adapter.tasks.get(firstGid)!.errorMessage = 'The response status is not successful. status=404';
       await runtime.downloadManager.pollOnce();
 
       expect(

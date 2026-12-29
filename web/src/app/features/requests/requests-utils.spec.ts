@@ -26,6 +26,7 @@ import {
   getRequestTabCount,
   getRequestTabStatusQuery,
   isDirectDownloadRequest,
+  isRequestQueuingOnly,
   isRequestSortBy,
   matchesRequestTab,
   normalizeSortByForContext,
@@ -165,11 +166,40 @@ describe('requests.utils', () => {
     expect(formatStatusLabel('available')).toBe('FULFILLED');
     expect(formatStatusLabel('declined')).toBe('REJECTED');
     expect(formatStatusLabel('pending')).toBe('PENDING');
-    expect(formatStatusLabel('queued')).toBe('QUEUED');
+    expect(formatStatusLabel('queued')).toBe('QUEUING');
     expect(formatStatusLabel('downloading')).toBe('DOWNLOADING');
     expect(formatStatusLabel('partial')).toBe('PARTIAL');
     expect(formatStatusLabel('failed')).toBe('FAILED');
     expect(formatStatusLabel('cancelled')).toBe('CANCELLED');
+  });
+
+  it('distinguishes queuing-only requests and splits downloading vs queuing item counts', () => {
+    const queuingReq = makeRequest({
+      status: 'downloading',
+      counts: { total: 3, available: 0, downloading: 3, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+      items: [
+        makeItem({ id: 1, status: 'queued' }),
+        makeItem({ id: 2, status: 'queued' }),
+        makeItem({ id: 3, status: 'queued' }),
+      ],
+    });
+    expect(isRequestQueuingOnly(queuingReq)).toBe(true);
+    expect(formatRequestSummaryCounts(queuingReq.counts, 0, queuingReq.items)).toBe('3 Queuing');
+
+    const mixedReq = makeRequest({
+      status: 'downloading',
+      counts: { total: 3, available: 0, downloading: 3, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+      items: [
+        makeItem({ id: 1, status: 'downloading', progress: 40 }),
+        makeItem({ id: 2, status: 'queued', progress: 0 }),
+        makeItem({ id: 3, status: 'queued', progress: 0 }),
+      ],
+    });
+    expect(isRequestQueuingOnly(mixedReq)).toBe(false);
+    // Parent progress is diluted across all 3 items (13%), while Downloading shows active item average (40%)
+    expect(formatRequestSummaryCounts(mixedReq.counts, 13, mixedReq.items)).toBe(
+      '1 Downloading (40%) · 2 Queuing',
+    );
   });
 
   it('filters requests cleanly by status tab', () => {

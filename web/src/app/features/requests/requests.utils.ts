@@ -232,17 +232,59 @@ export function formatDedupeRequestSummary(
   };
 }
 
-export function formatRequestSummaryCounts(counts: RequestCounts, progress?: number): string {
+export function isRequestQueuingOnly(
+  req: Pick<RequestDTO, 'status' | 'items'>,
+): boolean {
+  if (req.status !== 'downloading' || !req.items || req.items.length === 0) {
+    return false;
+  }
+  const hasQueued = req.items.some((item) => item.status === 'queued');
+  const hasDownloading = req.items.some((item) => item.status === 'downloading');
+  return hasQueued && !hasDownloading;
+}
+
+export function formatRequestSummaryCounts(
+  counts: RequestCounts,
+  progress?: number,
+  items?: readonly Pick<RequestItemDTO, 'status' | 'progress'>[],
+): string {
   const parts: string[] = [];
   if (counts.available > 0) {
     parts.push(`${counts.available}/${counts.total} Fulfilled`);
   }
   if (counts.downloading > 0) {
-    const pctText =
-      typeof progress === 'number' && Number.isFinite(progress) && progress > 0
-        ? ` (${Math.round(progress)}%)`
+    const formatPct = (value: number | undefined): string =>
+      typeof value === 'number' && Number.isFinite(value) && value > 0
+        ? ` (${Math.round(value)}%)`
         : '';
-    parts.push(`${counts.downloading} Downloading${pctText}`);
+
+    if (items && items.length > 0) {
+      let activeDownloading = 0;
+      let activeProgressSum = 0;
+      let queuing = 0;
+      for (const item of items) {
+        if (item.status === 'downloading') {
+          activeDownloading += 1;
+          activeProgressSum += Number.isFinite(item.progress) ? item.progress : 0;
+        } else if (item.status === 'queued') {
+          queuing += 1;
+        }
+      }
+      if (activeDownloading > 0 || queuing > 0) {
+        if (activeDownloading > 0) {
+          const effectivePct =
+            queuing > 0 ? activeProgressSum / activeDownloading : progress;
+          parts.push(`${activeDownloading} Downloading${formatPct(effectivePct)}`);
+        }
+        if (queuing > 0) {
+          parts.push(`${queuing} Queuing`);
+        }
+      } else {
+        parts.push(`${counts.downloading} Downloading${formatPct(progress)}`);
+      }
+    } else {
+      parts.push(`${counts.downloading} Downloading${formatPct(progress)}`);
+    }
   }
   if (counts.pending > 0) {
     parts.push(`${counts.pending} Pending`);
@@ -608,6 +650,7 @@ export function buildEpisodeTimestamp(
 export function formatStatusLabel(status: RequestStatus | RequestItemStatus): string {
   if (status === 'available') return 'FULFILLED';
   if (status === 'declined') return 'REJECTED';
+  if (status === 'queued') return 'QUEUING';
   return status.toUpperCase();
 }
 

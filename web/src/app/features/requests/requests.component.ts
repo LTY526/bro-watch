@@ -81,6 +81,7 @@ import {
   getMovieInlineDetails,
   getRequestTabCount,
   isDirectDownloadRequest,
+  isRequestQueuingOnly,
   isRequestSortBy,
   normalizeSortByForContext,
   pruneSelectedRequestIds,
@@ -435,18 +436,19 @@ import {
                     >
                       {{ mediaTypeLabel(req.mediaType) }}
                     </span>
+                    @let queuingOnly = isQueuingOnly(req);
                     <span
                       hlmBadge
                       class="font-mono text-[10px]"
-                      [variant]="req.status === 'declined' || req.status === 'failed' ? 'destructive' : req.status === 'available' ? 'secondary' : 'outline'"
+                      [variant]="req.status === 'declined' || req.status === 'failed' ? 'destructive' : req.status === 'available' || queuingOnly ? 'secondary' : 'outline'"
                       [class.bg-emerald-500/15]="req.status === 'available'"
                       [class.text-emerald-600]="req.status === 'available'"
                       [class.dark:text-emerald-400]="req.status === 'available'"
-                      [class.bg-sky-500/15]="req.status === 'downloading'"
-                      [class.text-sky-600]="req.status === 'downloading'"
-                      [class.dark:text-sky-400]="req.status === 'downloading'"
+                      [class.bg-sky-500/15]="req.status === 'downloading' && !queuingOnly"
+                      [class.text-sky-600]="req.status === 'downloading' && !queuingOnly"
+                      [class.dark:text-sky-400]="req.status === 'downloading' && !queuingOnly"
                     >
-                      {{ statusLabel(req.status) }}
+                      {{ queuingOnly ? 'QUEUING' : statusLabel(req.status) }}
                       @if (auth.isAdmin() && req.fulfillmentMode === 'external') { · EXTERNAL }
                       @if (auth.isAdmin() && req.fulfillmentMode === 'mixed') { · MIXED }
                     </span>
@@ -563,7 +565,7 @@ import {
                         <hlm-progress-indicator />
                       </hlm-progress>
                       <div class="font-mono text-[10.5px] text-muted-foreground">
-                        Downloading {{ Math.round(req.progress) }}%
+                        {{ isQueuingOnly(req) ? 'Queuing...' : 'Downloading ' + Math.round(req.progress) + '%' }}
                       </div>
                     </div>
                   }
@@ -716,9 +718,9 @@ import {
                         [class.bg-emerald-500/15]="item.status === 'available'"
                         [class.text-emerald-600]="item.status === 'available'"
                         [class.dark:text-emerald-400]="item.status === 'available'"
-                        [class.bg-sky-500/15]="item.status === 'downloading' || item.status === 'queued'"
-                        [class.text-sky-600]="item.status === 'downloading' || item.status === 'queued'"
-                        [class.dark:text-sky-400]="item.status === 'downloading' || item.status === 'queued'"
+                        [class.bg-sky-500/15]="item.status === 'downloading'"
+                        [class.text-sky-600]="item.status === 'downloading'"
+                        [class.dark:text-sky-400]="item.status === 'downloading'"
                       >
                         {{ statusLabel(item.status) }}
                         @if (item.status === 'downloading' && item.progress > 0) {
@@ -1540,8 +1542,12 @@ export class RequestsComponent implements OnInit, OnDestroy {
     return formatEpisodeCode(season, episode);
   }
 
+  protected isQueuingOnly(req: RequestDTO): boolean {
+    return isRequestQueuingOnly(req);
+  }
+
   protected summaryCounts(req: RequestDTO): string {
-    return formatRequestSummaryCounts(req.counts, req.progress);
+    return formatRequestSummaryCounts(req.counts, req.progress, req.items);
   }
 
   protected overlapTooltip(req: RequestDTO): string {

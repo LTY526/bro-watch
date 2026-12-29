@@ -577,7 +577,7 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
 
     const ep3Entry = adapter.addedInputs[2]!;
     adapter.tasks.get(ep3Entry.gid)!.status = 'error';
-    adapter.tasks.get(ep3Entry.gid)!.errorMessage = 'Connection reset';
+    adapter.tasks.get(ep3Entry.gid)!.errorMessage = 'The response status is not successful. status=404';
     await runtime.downloadManager.pollOnce();
 
     const afterSettle = await getAliceNotifs();

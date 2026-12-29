@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../config';
 import {
@@ -42,8 +42,10 @@ import {
 } from './aria2';
 import {
   DownloadRateLimitError,
+  classifyAria2TransientError,
   extractHostname,
   isAria2RateLimitError,
+  isAria2ResumeMismatchError,
   resolveDownloadUrl,
 } from './url-resolver';
 import {
@@ -192,6 +194,7 @@ export interface RetryDownloadInput {
   sourceFingerprint?: Record<string, unknown> | null;
   skipRedirectResolve?: boolean;
   splitOverride?: number | null;
+  resumePartial?: boolean;
 }
 
 export interface ResolvedFreshStream {
@@ -238,6 +241,7 @@ export interface DispatchDownloadPayload {
   headers?: Record<string, string>;
   skipRedirectResolve?: boolean;
   splitOverride?: number | null;
+  allowResume?: boolean;
 }
 
 export interface ReconcileSummary {
@@ -267,6 +271,8 @@ export interface DownloadManagerOptions {
   maxRateLimitRetries?: number;
   rateLimitBaseBackoffMs?: number;
   rateLimitMaxBackoffMs?: number;
+  failedStagingRetentionMs?: number;
+  maxRetainedFailedStagingDirs?: number;
   fsOps?: MoveFsOps;
   now?: () => number;
 }
@@ -279,6 +285,8 @@ interface PendingDispatchEntry {
   retryCount: number;
   splitOverride?: number;
   skipRedirectResolve?: boolean;
+  allowResume?: boolean;
+  resumeFallbackUsed?: boolean;
 }
 
 interface DispatchedSourceMeta {
@@ -289,7 +297,12 @@ interface DispatchedSourceMeta {
   splitUsed: number;
   retryCount: number;
   skipRedirectResolve?: boolean;
+  resuming?: boolean;
+  resumeFallbackUsed?: boolean;
 }
+
+const DEFAULT_FAILED_STAGING_RETENTION_MS = 72 * 60 * 60 * 1000;
+const DEFAULT_MAX_RETAINED_FAILED_STAGING_DIRS = 10;
 
 const RATE_LIMIT_FAILED_MESSAGE =
   'Rate limited by upstream server (HTTP 429) — try lowering concurrent downloads or connections per file in Settings, then retry.';
@@ -417,6 +430,8 @@ export class DownloadManager {
   private readonly maxRateLimitRetries: number;
   private readonly rateLimitBaseBackoffMs: number;
   private readonly rateLimitMaxBackoffMs: number;
+  private readonly failedStagingRetentionMs: number;
+  private readonly maxRetainedFailedStagingDirs: number;
   private readonly fsOps?: MoveFsOps;
   private readonly now: () => number;
 
@@ -463,6 +478,16 @@ export class DownloadManager {
     this.rateLimitMaxBackoffMs = Math.max(
       this.rateLimitBaseBackoffMs,
       options.rateLimitMaxBackoffMs ?? 120_000,
+    );
+    this.failedStagingRetentionMs = Math.max(
+      0,
+      options.failedStagingRetentionMs ?? DEFAULT_FAILED_STAGING_RETENTION_MS,
+    );
+    this.maxRetainedFailedStagingDirs = Math.max(
+      0,
+      Math.floor(
+        options.maxRetainedFailedStagingDirs ?? DEFAULT_MAX_RETAINED_FAILED_STAGING_DIRS,
+      ),
     );
     this.fsOps = options.fsOps;
     this.now = options.now ?? (() => Date.now());
@@ -698,12 +723,25 @@ export class DownloadManager {
 
       if (options?.enforceConcurrency) {
         const downloadingRows = this.db
-          .query<Pick<DownloadRow, 'id' | 'aria2_gid' | 'source_provider'>, []>(
-            "SELECT id, aria2_gid, source_provider FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
+          .query<
+            Pick<
+              DownloadRow,
+              'id' | 'aria2_gid' | 'source_provider' | 'request_id' | 'request_item_id' | 'title'
+            >,
+            []
+          >(
+            "SELECT id, aria2_gid, source_provider, request_id, request_item_id, title FROM downloads WHERE status = 'downloading' AND aria2_gid IS NOT NULL ORDER BY created_at ASC, id ASC",
           )
           .all();
 
-        const runningRows: Array<{ id: number; gid: string; providerId: string }> = [];
+        const runningRows: Array<{
+          id: number;
+          gid: string;
+          providerId: string;
+          requestId: number | null;
+          requestItemId: number | null;
+          title: string;
+        }> = [];
         for (const row of downloadingRows) {
           if (!row.aria2_gid) continue;
           try {
@@ -713,6 +751,9 @@ export class DownloadManager {
                 id: row.id,
                 gid: row.aria2_gid,
                 providerId: row.source_provider || 'aiostreams',
+                requestId: row.request_id,
+                requestItemId: row.request_item_id,
+                title: row.title,
               });
             }
           } catch {
@@ -722,9 +763,47 @@ export class DownloadManager {
 
         const trimmedIds = new Set<number>();
         const now = this.now();
+        const pauseAndQueueItem = async (item: (typeof runningRows)[number]): Promise<void> => {
+          try {
+            await this.adapter.pause(item.gid);
+            const outcome = withImmediateTx(this.db, () => {
+              const res = this.db
+                .query(
+                  "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ? AND status = 'downloading'",
+                )
+                .run(now, item.id);
+              if (res.changes === 0) {
+                return { changed: false, rollups: [] as LinkedRequestRollup[] };
+              }
+              return {
+                changed: true,
+                rollups: this.syncLinkedRequestItemsStatusInTx(
+                  item.id,
+                  item.requestItemId,
+                  'queued',
+                  now,
+                ),
+              };
+            });
+            if (outcome.changed) {
+              trimmedIds.add(item.id);
+              this.lastDbPersistAt.delete(item.id);
+              this.lastSseBroadcastAt.delete(item.id);
+              this.eventBus.emit('download.queued', {
+                downloadId: item.id,
+                requestId: item.requestId,
+                requestItemId: item.requestItemId,
+                title: item.title,
+              });
+              this.emitRequestRollups(outcome.rollups);
+            }
+          } catch {
+            // Best-effort pause-and-queue
+          }
+        };
 
         // 1. Trim per-provider excess first (pause ONLY — never unpause immediately; V01, Proof 5)
-        const byProvider = new Map<string, Array<{ id: number; gid: string; providerId: string }>>();
+        const byProvider = new Map<string, Array<(typeof runningRows)[number]>>();
         for (const item of runningRows) {
           const list = byProvider.get(item.providerId) ?? [];
           list.push(item);
@@ -736,19 +815,7 @@ export class DownloadManager {
           if (cap !== null && items.length > cap) {
             const excess = items.slice(cap);
             for (const item of excess) {
-              try {
-                await this.adapter.pause(item.gid);
-                withImmediateTx(this.db, () => {
-                  this.db
-                    .query(
-                      "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ? AND status = 'downloading'",
-                    )
-                    .run(now, item.id);
-                });
-                trimmedIds.add(item.id);
-              } catch {
-                // Best-effort pause-and-queue
-              }
+              await pauseAndQueueItem(item);
             }
           }
         }
@@ -758,19 +825,7 @@ export class DownloadManager {
         if (remainingRunning.length > rawSettings.maxConcurrentDownloads) {
           const globalExcess = remainingRunning.slice(rawSettings.maxConcurrentDownloads);
           for (const item of globalExcess) {
-            try {
-              await this.adapter.pause(item.gid);
-              withImmediateTx(this.db, () => {
-                this.db
-                  .query(
-                    "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ? AND status = 'downloading'",
-                  )
-                  .run(now, item.id);
-              });
-              trimmedIds.add(item.id);
-            } catch {
-              // Best-effort pause-and-queue
-            }
+            await pauseAndQueueItem(item);
           }
         }
       }
@@ -879,6 +934,26 @@ export class DownloadManager {
       }
     }
     return rollups;
+  }
+
+  private syncLinkedRequestItemsStatusInTx(
+    downloadId: number,
+    requestItemId: number | null,
+    targetStatus: 'queued' | 'downloading',
+    now: number,
+  ): LinkedRequestRollup[] {
+    const linkedItems = this.getLinkedRequestItemsInTx(downloadId, requestItemId);
+    const affectedRequestIds = new Set<number>();
+    const fromStatus = targetStatus === 'downloading' ? 'queued' : 'downloading';
+    for (const item of linkedItems) {
+      if (item.status === fromStatus) {
+        this.db
+          .query('UPDATE request_items SET status = ?, updated_at = ? WHERE id = ?')
+          .run(targetStatus, now, item.id);
+        affectedRequestIds.add(item.request_id);
+      }
+    }
+    return this.recomputeRequestIdsInTx(affectedRequestIds, now);
   }
 
   private snapshotRequestRollupsInTx(
@@ -1587,17 +1662,45 @@ export class DownloadManager {
         targetHeaders = validateProxyHeaders(resolvedRef.headers);
         dynamicSecrets.push(targetUrl, ...Object.values(targetHeaders));
 
-        if (
+        const resolvedBytes =
           resolvedRef.expectedBytes !== undefined &&
           resolvedRef.expectedBytes !== null &&
-          resolvedRef.expectedBytes > 0 &&
-          row.expected_bytes === null
+          resolvedRef.expectedBytes > 0
+            ? resolvedRef.expectedBytes
+            : null;
+        const prevKnownBytes =
+          row.expected_bytes !== null && row.expected_bytes > 0
+            ? row.expected_bytes
+            : row.total_bytes > 0
+              ? row.total_bytes
+              : null;
+
+        if (
+          entry.allowResume &&
+          (prevKnownBytes === null || resolvedBytes === null || resolvedBytes !== prevKnownBytes)
         ) {
+          // Fail closed (#77): wipe staging and restart cleanly at 0% whenever remote size is
+          // missing/unverifiable or changed since the partial download was created.
+          this.cleanupStagingDir(row.staging_dir);
+          mkdirSync(row.staging_dir, { recursive: true });
+          entry.allowResume = false;
+          if (resolvedBytes !== null) {
+            this.db
+              .query(
+                'UPDATE downloads SET downloaded_bytes = 0, expected_bytes = ?, total_bytes = ? WHERE id = ?',
+              )
+              .run(resolvedBytes, resolvedBytes, downloadId);
+          } else {
+            this.db
+              .query('UPDATE downloads SET downloaded_bytes = 0 WHERE id = ?')
+              .run(downloadId);
+          }
+        } else if (resolvedBytes !== null && row.expected_bytes === null) {
           this.db
             .query(
               'UPDATE downloads SET expected_bytes = ?, total_bytes = CASE WHEN total_bytes = 0 THEN ? ELSE total_bytes END WHERE id = ?',
             )
-            .run(resolvedRef.expectedBytes, resolvedRef.expectedBytes, downloadId);
+            .run(resolvedBytes, resolvedBytes, downloadId);
         }
       } else if (entry.url) {
         targetUrl = entry.url;
@@ -1647,8 +1750,14 @@ export class DownloadManager {
             }
 
             this.pendingDispatch.delete(downloadId);
-            this.cleanupStagingDir(row.staging_dir);
+            const partialOn429 = this.canPreservePartialStaging(row);
+            if (!partialOn429.preserve) {
+              this.cleanupStagingDir(row.staging_dir);
+            }
             this.markDownloadFailed(row, RATE_LIMIT_FAILED_MESSAGE);
+            if (partialOn429.preserve) {
+              this.pruneStaleFailedStagingDirs();
+            }
             if (options.propagateFatalError) {
               throw new DownloadError('DOWNLOAD_DISPATCH_FAILED', RATE_LIMIT_FAILED_MESSAGE, 502);
             }
@@ -1680,6 +1789,9 @@ export class DownloadManager {
       const { addUriMaxDownloadLimit, existingActiveCount, providerMaxSpeedBytes } =
         this.computeInitialSpeedLimitForProvider(providerId, downloadId, rawSettings);
 
+      const shouldResume =
+        entry.allowResume === true && this.hasResumableStaging(latestBeforeAdd).resumable;
+
       const gid = await this.adapter.addUri({
         url: targetUrl,
         dir: row.staging_dir,
@@ -1687,6 +1799,7 @@ export class DownloadManager {
         headers: targetHeaders,
         split: effectiveSplit,
         maxConnectionPerServer: effectiveSplit,
+        ...(shouldResume ? { continue: true } : {}),
         ...(addUriMaxDownloadLimit !== undefined
           ? { maxDownloadLimit: addUriMaxDownloadLimit }
           : {}),
@@ -1726,6 +1839,8 @@ export class DownloadManager {
         splitUsed: effectiveSplit,
         retryCount: entry.retryCount,
         skipRedirectResolve: entry.skipRedirectResolve,
+        resuming: shouldResume,
+        resumeFallbackUsed: entry.resumeFallbackUsed === true,
       });
 
       // Rebalance all active tasks of this provider after addUri commits (`D04`, `D10`, R09).
@@ -1737,12 +1852,49 @@ export class DownloadManager {
 
       return toDownloadDTO(txOutcome.current!);
     } catch (err) {
+      if (
+        !options.propagateFatalError &&
+        entry.retryCount < this.maxRateLimitRetries &&
+        this.isTransientDispatchError(err)
+      ) {
+        const latestOnTransient = this.db
+          .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+          .get(downloadId);
+        if (latestOnTransient && latestOnTransient.status === 'queued') {
+          const nextRetryCount = entry.retryCount + 1;
+          const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, null);
+          this.recordHostCooldown(sourceHost, backoffMs);
+          this.pendingDispatch.set(downloadId, {
+            ...entry,
+            retryCount: nextRetryCount,
+            notBeforeMs: this.now() + backoffMs,
+          });
+          const safeTransient = sanitizeErrorMessage(err, this.collectSecrets(dynamicSecrets));
+          console.warn(
+            `[downloader] Download #${downloadId} hit transient dispatch error (${safeTransient}); backing off ${Math.ceil(backoffMs / 1000)}s (attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
+          );
+          return toDownloadDTO(latestOnTransient);
+        }
+      }
+
       this.pendingDispatch.delete(downloadId);
       this.dispatchedMeta.delete(downloadId);
-      this.cleanupStagingDir(row.staging_dir);
+      const latestOnFail = this.db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(downloadId);
+      const partialOnFail =
+        latestOnFail && latestOnFail.status !== 'cancelled'
+          ? this.canPreservePartialStaging(latestOnFail)
+          : { preserve: false, partialBytes: 0 };
+      if (!partialOnFail.preserve) {
+        this.cleanupStagingDir(row.staging_dir);
+      }
       const safeError = sanitizeErrorMessage(err, this.collectSecrets(dynamicSecrets));
       const markedFailed = this.markDownloadFailed(row, safeError);
       if (markedFailed) {
+        if (partialOnFail.preserve) {
+          this.pruneStaleFailedStagingDirs();
+        }
         await this.rebalanceProviderSpeedLimits(providerId);
       }
       if (markedFailed && options.propagateFatalError) {
@@ -1774,8 +1926,19 @@ export class DownloadManager {
       if (slots.total >= maxConcurrent) return;
 
       const queuedRows = this.db
-        .query<{ id: number; source_provider: string; aria2_gid: string | null }, []>(
-          "SELECT id, source_provider, aria2_gid FROM downloads WHERE status = 'queued' ORDER BY created_at ASC, id ASC",
+        .query<
+          {
+            id: number;
+            source_provider: string;
+            aria2_gid: string | null;
+            request_id: number | null;
+            request_item_id: number | null;
+            downloaded_bytes: number;
+            total_bytes: number;
+          },
+          []
+        >(
+          "SELECT id, source_provider, aria2_gid, request_id, request_item_id, downloaded_bytes, total_bytes FROM downloads WHERE status = 'queued' ORDER BY created_at ASC, id ASC",
         )
         .all();
 
@@ -1794,15 +1957,38 @@ export class DownloadManager {
           try {
             await this.adapter.unpause(row.aria2_gid);
             const now = this.now();
-            const resumed = withImmediateTx(this.db, () => {
+            const outcome = withImmediateTx(this.db, () => {
               const res = this.db
                 .query(
                   "UPDATE downloads SET status = 'downloading', updated_at = ? WHERE id = ? AND status = 'queued' AND aria2_gid = ?",
                 )
                 .run(now, row.id, row.aria2_gid);
-              return res.changes > 0;
+              if (res.changes === 0) {
+                return { resumed: false, rollups: [] as LinkedRequestRollup[] };
+              }
+              return {
+                resumed: true,
+                rollups: this.syncLinkedRequestItemsStatusInTx(
+                  row.id,
+                  row.request_item_id,
+                  'downloading',
+                  now,
+                ),
+              };
             });
-            if (resumed) {
+            if (outcome.resumed) {
+              this.lastDbPersistAt.delete(row.id);
+              this.lastSseBroadcastAt.set(row.id, now);
+              this.eventBus.emit('download.progress', {
+                downloadId: row.id,
+                requestId: row.request_id,
+                requestItemId: row.request_item_id,
+                downloadedBytes: row.downloaded_bytes,
+                totalBytes: row.total_bytes,
+                speedBytes: 0,
+                etaSeconds: null,
+              });
+              this.emitRequestRollups(outcome.rollups);
               await this.rebalanceProviderSpeedLimits(providerId);
             }
           } catch {
@@ -1846,6 +2032,7 @@ export class DownloadManager {
       ...(payload.splitOverride !== undefined && payload.splitOverride !== null
         ? { splitOverride: payload.splitOverride }
         : {}),
+      ...(payload.allowResume === true ? { allowResume: true } : {}),
     };
     this.pendingDispatch.set(row.id, entry);
 
@@ -2243,36 +2430,56 @@ export class DownloadManager {
     if (!hasCapacity) {
       // D09 / Proof 3: hold paused GID in DB 'queued' state until a global & per-provider slot opens
       const now = this.now();
-      const queued = withImmediateTx(this.db, () => {
+      const { queued, rollups } = withImmediateTx(this.db, () => {
         this.db
           .query(
             "UPDATE downloads SET status = 'queued', speed_bytes = 0, eta_seconds = NULL, updated_at = ? WHERE id = ?",
           )
           .run(now, downloadId);
-        return this.db
+        const computedRollups = this.syncLinkedRequestItemsStatusInTx(
+          downloadId,
+          row.request_item_id,
+          'queued',
+          now,
+        );
+        const latest = this.db
           .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
           .get(downloadId)!;
+        return { queued: latest, rollups: computedRollups };
       });
+      this.lastDbPersistAt.delete(downloadId);
+      this.lastSseBroadcastAt.delete(downloadId);
       this.eventBus.emit('download.queued', {
         downloadId: queued.id,
         requestId: queued.request_id,
         requestItemId: queued.request_item_id,
         title: queued.title,
       });
+      this.emitRequestRollups(rollups);
       return toDownloadDTO(queued);
     }
 
     await this.adapter.unpause(row.aria2_gid);
 
     const now = this.now();
-    const updated = withImmediateTx(this.db, () => {
+    const { updated, rollups } = withImmediateTx(this.db, () => {
       this.db
         .query("UPDATE downloads SET status = 'downloading', updated_at = ? WHERE id = ?")
         .run(now, downloadId);
-      return this.db
+      const computedRollups = this.syncLinkedRequestItemsStatusInTx(
+        downloadId,
+        row.request_item_id,
+        'downloading',
+        now,
+      );
+      const latest = this.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(downloadId)!;
+      return { updated: latest, rollups: computedRollups };
     });
+    this.lastDbPersistAt.delete(downloadId);
+    this.lastSseBroadcastAt.delete(downloadId);
+    this.emitRequestRollups(rollups);
 
     await this.rebalanceProviderSpeedLimits(providerId);
 
@@ -2489,10 +2696,18 @@ export class DownloadManager {
 
     let dispatchPayload: DispatchDownloadPayload;
     let redactedUrl: string;
+    const explicitReplacementUrlProvided = Boolean(input.url && input.url.trim().length > 0);
+    let freshVerifiedExpectedBytes: number | null =
+      explicitReplacementUrlProvided &&
+      input.expectedBytes !== undefined &&
+      input.expectedBytes !== null &&
+      input.expectedBytes > 0
+        ? input.expectedBytes
+        : null;
     let expectedBytes = input.expectedBytes ?? row.expected_bytes;
 
-    if (input.url && input.url.trim().length > 0) {
-      const freshUrl = validateHttpUrl(input.url);
+    if (explicitReplacementUrlProvided) {
+      const freshUrl = validateHttpUrl(input.url!);
       let freshHeaders: Record<string, string>;
       try {
         freshHeaders = validateProxyHeaders(input.headers);
@@ -2589,6 +2804,10 @@ export class DownloadManager {
         const freshHeaders = validateProxyHeaders(resolved.headers);
         if (resolved.expectedBytes !== undefined) {
           expectedBytes = resolved.expectedBytes;
+          freshVerifiedExpectedBytes =
+            resolved.expectedBytes !== null && resolved.expectedBytes > 0
+              ? resolved.expectedBytes
+              : null;
         }
         redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
         dispatchPayload = {
@@ -2655,6 +2874,10 @@ export class DownloadManager {
       const freshHeaders = validateProxyHeaders(resolved.headers);
       if (resolved.expectedBytes !== undefined) {
         expectedBytes = resolved.expectedBytes;
+        freshVerifiedExpectedBytes =
+          resolved.expectedBytes !== null && resolved.expectedBytes > 0
+            ? resolved.expectedBytes
+            : null;
       }
       redactedUrl = redactSecrets(freshUrl, this.collectSecrets());
       dispatchPayload = {
@@ -2682,9 +2905,28 @@ export class DownloadManager {
       throw err;
     }
 
-    // Clean any stale staging files for a clean restart (never blind --continue across changed URLs)
-    this.cleanupStagingDir(row.staging_dir);
-    mkdirSync(row.staging_dir, { recursive: true });
+    // Preserve partial .aria2 staging on safe same-file retries of failed downloads (#77);
+    // otherwise wipe staging cleanly (never blind --continue across changed/cancelled files).
+    const canResumeOnRetry = this.canResumeFailedDownloadOnRetry(
+      row,
+      sourceProvider,
+      nextDestPath,
+      freshVerifiedExpectedBytes,
+      explicitReplacementUrlProvided,
+      input.resumePartial === true,
+    );
+    if (canResumeOnRetry) {
+      dispatchPayload.allowResume = true;
+    } else {
+      this.cleanupStagingDir(row.staging_dir);
+      mkdirSync(row.staging_dir, { recursive: true });
+    }
+    const nextDownloadedBytes = canResumeOnRetry ? row.downloaded_bytes : 0;
+    const nextTotalBytes = canResumeOnRetry
+      ? row.total_bytes > 0
+        ? row.total_bytes
+        : (expectedBytes ?? 0)
+      : (expectedBytes ?? 0);
 
     const now = this.now();
     // Preserve server-owned provenance keys across retries (`V06`)
@@ -2741,7 +2983,7 @@ export class DownloadManager {
            SET request_id = ?, request_item_id = ?,
                status = 'queued', aria2_gid = NULL, source_url_redacted = ?, source_fingerprint_json = ?, source_provider = ?,
                destination_path = ?, collision_policy = ?, expected_bytes = ?,
-               downloaded_bytes = 0, total_bytes = ?, speed_bytes = 0, eta_seconds = NULL,
+               downloaded_bytes = ?, total_bytes = ?, speed_bytes = 0, eta_seconds = NULL,
                error_message = NULL, completed_at = NULL, updated_at = ?
            WHERE id = ?`,
         )
@@ -2754,7 +2996,8 @@ export class DownloadManager {
           nextDestPath,
           collisionPolicy,
           expectedBytes ?? null,
-          expectedBytes ?? 0,
+          nextDownloadedBytes,
+          nextTotalBytes,
           now,
           downloadId,
         );
@@ -2807,6 +3050,12 @@ export class DownloadManager {
       row.destination_root,
     );
 
+    // Clean any preserved partial staging dir when deleting a failed history entry (#77)
+    // — NEVER touches final media files in media roots!
+    if (this.isExpectedStagingPath(row)) {
+      this.cleanupStagingDir(row.staging_dir);
+    }
+
     // History-only DB delete — NEVER touches final media files in media roots!
     const result = this.db.query('DELETE FROM downloads WHERE id = ?').run(downloadId);
     return result.changes > 0;
@@ -2845,8 +3094,20 @@ export class DownloadManager {
         if (check.ok) {
           await this.finalizeDownload(row);
         } else {
-          this.cleanupStagingDir(row.staging_dir);
-          this.markDownloadFailed(row, 'Download session was lost in download engine; retry required');
+          const partial = this.canPreservePartialStaging(row);
+          if (!partial.preserve) {
+            this.cleanupStagingDir(row.staging_dir);
+          }
+          this.markDownloadFailed(
+            row,
+            partial.preserve
+              ? 'Download session was lost in download engine; retry to resume from partial file'
+              : 'Download session was lost in download engine; retry required',
+            partial.preserve ? { downloadedBytes: partial.partialBytes } : undefined,
+          );
+          if (partial.preserve) {
+            this.pruneStaleFailedStagingDirs();
+          }
           providersToRebalance.add(rowProviderId);
         }
         continue;
@@ -2860,14 +3121,82 @@ export class DownloadManager {
       }
 
       if (taskStatus.status === 'error') {
-        const rateLimited = isAria2RateLimitError(taskStatus);
         const meta = this.dispatchedMeta.get(row.id);
 
-        if (rateLimited && meta && meta.retryCount < this.maxRateLimitRetries) {
+        // #77: One-shot clean fallback if resuming a mismatched or corrupt .aria2 control file fails
+        if (meta?.resuming && !meta.resumeFallbackUsed && isAria2ResumeMismatchError(taskStatus)) {
           if (row.aria2_gid) {
             void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
           }
           this.cleanupStagingDir(row.staging_dir);
+          this.dispatchedMeta.delete(row.id);
+
+          const fallbackOutcome = withImmediateTx(this.db, () => {
+            const res = this.db
+              .query(
+                `UPDATE downloads
+                 SET status = 'queued', aria2_gid = NULL, downloaded_bytes = 0,
+                     speed_bytes = 0, eta_seconds = NULL, error_message = NULL, updated_at = ?
+                 WHERE id = ? AND status IN ('queued', 'downloading')`,
+              )
+              .run(now, row.id);
+            if (res.changes === 0) {
+              return { changed: false, rollups: [] as LinkedRequestRollup[] };
+            }
+            return {
+              changed: true,
+              rollups: this.syncLinkedRequestItemsStatusInTx(
+                row.id,
+                row.request_item_id,
+                'queued',
+                now,
+              ),
+            };
+          });
+
+          if (fallbackOutcome.changed) {
+            this.pendingDispatch.set(row.id, {
+              ...(meta.url ? { url: meta.url } : {}),
+              ...(meta.sourceRef ? { sourceRef: meta.sourceRef } : {}),
+              headers: meta.headers,
+              notBeforeMs: 0,
+              retryCount: meta.retryCount,
+              splitOverride: meta.splitUsed,
+              skipRedirectResolve: meta.skipRedirectResolve,
+              allowResume: false,
+              resumeFallbackUsed: true,
+            });
+            this.lastDbPersistAt.delete(row.id);
+            this.lastSseBroadcastAt.delete(row.id);
+            this.eventBus.emit('download.queued', {
+              downloadId: row.id,
+              requestId: row.request_id,
+              requestItemId: row.request_item_id,
+              title: row.title,
+            });
+            this.emitRequestRollups(fallbackOutcome.rollups);
+          }
+          providersToRebalance.add(rowProviderId);
+
+          console.warn(
+            `[downloader] Download #${row.id} failed .aria2 resume check (${taskStatus.errorMessage || taskStatus.errorCode}); wiped staging and restarting cleanly from 0%`,
+          );
+          continue;
+        }
+
+        // #78: Auto-retry transient HTTP 429, 5xx (500/502/503/504), Got EOF, and network drops
+        // with exponential backoff, host cooldown, split step-down, fresh URL resolution, and .aria2 resume (#77)
+        const transientKind = classifyAria2TransientError(taskStatus);
+        const rateLimited = transientKind === 'rate_limit';
+
+        if (transientKind !== null && meta && meta.retryCount < this.maxRateLimitRetries) {
+          if (row.aria2_gid) {
+            void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
+          }
+          const partial = this.canPreservePartialStaging(row, taskStatus.completedLength);
+          if (!partial.preserve) {
+            this.cleanupStagingDir(row.staging_dir);
+          }
           this.dispatchedMeta.delete(row.id);
 
           const nextRetryCount = meta.retryCount + 1;
@@ -2880,44 +3209,100 @@ export class DownloadManager {
             this.recordHostCooldown(resolvedHost, backoffMs);
           }
 
-          withImmediateTx(this.db, () => {
-            this.db
+          const nextTotalBytes = taskStatus.totalLength || row.total_bytes;
+          const preservedDownloadedBytes = partial.preserve
+            ? nextTotalBytes > 0
+              ? Math.min(nextTotalBytes, partial.partialBytes)
+              : partial.partialBytes
+            : 0;
+
+          const requeueOutcome = withImmediateTx(this.db, () => {
+            const res = this.db
               .query(
                 `UPDATE downloads
-                 SET status = 'queued', aria2_gid = NULL, downloaded_bytes = 0,
+                 SET status = 'queued', aria2_gid = NULL, downloaded_bytes = ?, total_bytes = ?,
                      speed_bytes = 0, eta_seconds = NULL, error_message = NULL, updated_at = ?
                  WHERE id = ? AND status IN ('queued', 'downloading')`,
               )
-              .run(now, row.id);
+              .run(preservedDownloadedBytes, nextTotalBytes, now, row.id);
+            if (res.changes === 0) {
+              return { changed: false, rollups: [] as LinkedRequestRollup[] };
+            }
+            return {
+              changed: true,
+              rollups: this.syncLinkedRequestItemsStatusInTx(
+                row.id,
+                row.request_item_id,
+                'queued',
+                now,
+              ),
+            };
           });
 
-          this.pendingDispatch.set(row.id, {
-            ...(meta.url ? { url: meta.url } : {}),
-            ...(meta.sourceRef ? { sourceRef: meta.sourceRef } : {}),
-            headers: meta.headers,
-            notBeforeMs: now + backoffMs,
-            retryCount: nextRetryCount,
-            splitOverride: nextSplit,
-            skipRedirectResolve: meta.skipRedirectResolve,
-          });
+          if (requeueOutcome.changed) {
+            this.pendingDispatch.set(row.id, {
+              ...(meta.url ? { url: meta.url } : {}),
+              ...(meta.sourceRef ? { sourceRef: meta.sourceRef } : {}),
+              headers: meta.headers,
+              notBeforeMs: now + backoffMs,
+              retryCount: nextRetryCount,
+              splitOverride: nextSplit,
+              skipRedirectResolve: meta.skipRedirectResolve,
+              allowResume: partial.preserve,
+              resumeFallbackUsed: meta.resumeFallbackUsed === true,
+            });
+            this.lastDbPersistAt.delete(row.id);
+            this.lastSseBroadcastAt.delete(row.id);
+            this.eventBus.emit('download.queued', {
+              downloadId: row.id,
+              requestId: row.request_id,
+              requestItemId: row.request_item_id,
+              title: row.title,
+            });
+            this.emitRequestRollups(requeueOutcome.rollups);
+          }
           providersToRebalance.add(rowProviderId);
 
+          const reasonLabel = rateLimited
+            ? 'HTTP 429'
+            : sanitizeErrorMessage(
+                taskStatus.errorMessage || `transient error code ${taskStatus.errorCode ?? 'unknown'}`,
+                this.collectSecrets(),
+              );
           console.warn(
-            `[downloader] Download #${row.id} hit HTTP 429 in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
+            `[downloader] Download #${row.id} hit ${reasonLabel} in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (resume=${partial.preserve}, attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
           );
           continue;
         }
 
         this.dispatchedMeta.delete(row.id);
         this.pendingDispatch.delete(row.id);
-        this.cleanupStagingDir(row.staging_dir);
+        const partialOnFinalFail = this.canPreservePartialStaging(row, taskStatus.completedLength);
+        if (!partialOnFinalFail.preserve) {
+          this.cleanupStagingDir(row.staging_dir);
+        }
         const errMsg = rateLimited
           ? RATE_LIMIT_FAILED_MESSAGE
           : sanitizeErrorMessage(
               taskStatus.errorMessage || `Download engine error code ${taskStatus.errorCode ?? 'unknown'}`,
               this.collectSecrets(),
             );
-        this.markDownloadFailed(row, errMsg);
+        const finalTotalBytes = taskStatus.totalLength || row.total_bytes;
+        const finalDownloadedBytes = partialOnFinalFail.preserve
+          ? finalTotalBytes > 0
+            ? Math.min(finalTotalBytes, partialOnFinalFail.partialBytes)
+            : partialOnFinalFail.partialBytes
+          : undefined;
+        this.markDownloadFailed(
+          row,
+          errMsg,
+          partialOnFinalFail.preserve
+            ? { downloadedBytes: finalDownloadedBytes, totalBytes: finalTotalBytes }
+            : undefined,
+        );
+        if (partialOnFinalFail.preserve) {
+          this.pruneStaleFailedStagingDirs();
+        }
         providersToRebalance.add(rowProviderId);
         continue;
       }
@@ -3006,21 +3391,16 @@ export class DownloadManager {
             )
             .run(nextStatus, downloadedBytes, totalBytes, speedBytes, etaSeconds, now, row.id);
 
-          if (nextStatus !== 'downloading') {
+          if (nextStatus !== 'downloading' && nextStatus !== 'queued') {
             return [] as LinkedRequestRollup[];
           }
 
-          const linkedItems = this.getLinkedRequestItemsInTx(row.id, row.request_item_id);
-          const affectedRequestIds = new Set<number>();
-          for (const item of linkedItems) {
-            if (item.status === 'queued') {
-              this.db
-                .query("UPDATE request_items SET status = 'downloading', updated_at = ? WHERE id = ?")
-                .run(now, item.id);
-              affectedRequestIds.add(item.request_id);
-            }
-          }
-          return this.recomputeRequestIdsInTx(affectedRequestIds, now);
+          return this.syncLinkedRequestItemsStatusInTx(
+            row.id,
+            row.request_item_id,
+            nextStatus,
+            now,
+          );
         });
         this.lastDbPersistAt.set(row.id, now);
 
@@ -3028,16 +3408,26 @@ export class DownloadManager {
       }
 
       const lastBroadcast = this.lastSseBroadcastAt.get(row.id) ?? 0;
-      if (statusChanged || now - lastBroadcast >= this.sseThrottleMs) {
+      if (nextStatus === 'downloading') {
+        if (statusChanged || now - lastBroadcast >= this.sseThrottleMs) {
+          this.lastSseBroadcastAt.set(row.id, now);
+          this.eventBus.emit('download.progress', {
+            downloadId: row.id,
+            requestId: row.request_id,
+            requestItemId: row.request_item_id,
+            downloadedBytes,
+            totalBytes,
+            speedBytes,
+            etaSeconds,
+          });
+        }
+      } else if (statusChanged && nextStatus === 'queued') {
         this.lastSseBroadcastAt.set(row.id, now);
-        this.eventBus.emit('download.progress', {
+        this.eventBus.emit('download.queued', {
           downloadId: row.id,
           requestId: row.request_id,
           requestItemId: row.request_item_id,
-          downloadedBytes,
-          totalBytes,
-          speedBytes,
-          etaSeconds,
+          title: row.title,
         });
       }
     }
@@ -3138,6 +3528,15 @@ export class DownloadManager {
           }
 
           if (recoveredRef) {
+            const recoveredPartial = this.canPreservePartialStaging(row);
+            if (!recoveredPartial.preserve && this.isExpectedStagingPath(row) && existsSync(row.staging_dir)) {
+              this.cleanupStagingDir(row.staging_dir);
+              if (row.downloaded_bytes > 0) {
+                this.db
+                  .query('UPDATE downloads SET downloaded_bytes = 0, updated_at = ? WHERE id = ?')
+                  .run(this.now(), row.id);
+              }
+            }
             this.pendingDispatch.set(row.id, {
               sourceRef: recoveredRef,
               headers: {},
@@ -3145,6 +3544,7 @@ export class DownloadManager {
               retryCount: 0,
               skipRedirectResolve: prov.skipRedirectResolve,
               ...(prov.splitOverride !== null ? { splitOverride: prov.splitOverride } : {}),
+              ...(recoveredPartial.preserve ? { allowResume: true } : {}),
             });
             summary.active += 1;
             continue;
@@ -3174,10 +3574,21 @@ export class DownloadManager {
           continue;
         }
         if (taskStatus.status === 'error') {
-          this.cleanupStagingDir(row.staging_dir);
+          const partial = this.canPreservePartialStaging(row, taskStatus.completedLength);
+          if (!partial.preserve) {
+            this.cleanupStagingDir(row.staging_dir);
+          }
+          const finalTotal = taskStatus.totalLength || row.total_bytes;
           this.markDownloadFailed(
             row,
             sanitizeErrorMessage(taskStatus.errorMessage || 'Download failed', this.collectSecrets()),
+            partial.preserve
+              ? {
+                  downloadedBytes:
+                    finalTotal > 0 ? Math.min(finalTotal, partial.partialBytes) : partial.partialBytes,
+                  totalBytes: finalTotal,
+                }
+              : undefined,
           );
           summary.failed += 1;
           continue;
@@ -3196,9 +3607,22 @@ export class DownloadManager {
               : taskStatus.status === 'active'
                 ? 'downloading'
                 : 'queued';
-          this.db
-            .query('UPDATE downloads SET status = ?, updated_at = ? WHERE id = ?')
-            .run(nextStatus, this.now(), row.id);
+          const now = this.now();
+          const rollups = withImmediateTx(this.db, () => {
+            this.db
+              .query('UPDATE downloads SET status = ?, updated_at = ? WHERE id = ?')
+              .run(nextStatus, now, row.id);
+            if (nextStatus === 'queued' || nextStatus === 'downloading') {
+              return this.syncLinkedRequestItemsStatusInTx(
+                row.id,
+                row.request_item_id,
+                nextStatus,
+                now,
+              );
+            }
+            return [] as LinkedRequestRollup[];
+          });
+          this.emitRequestRollups(rollups);
           summary.active += 1;
           continue;
         }
@@ -3211,15 +3635,22 @@ export class DownloadManager {
         if (ok) summary.completed += 1;
         else summary.failed += 1;
       } else {
-        this.cleanupStagingDir(row.staging_dir);
+        const partial = this.canPreservePartialStaging(row);
+        if (!partial.preserve) {
+          this.cleanupStagingDir(row.staging_dir);
+        }
         this.markDownloadFailed(
           row,
-          'Download interrupted by server restart; retry with a fresh stream URL',
+          partial.preserve
+            ? 'Download interrupted by server restart; retry to resume from partial file'
+            : 'Download interrupted by server restart; retry with a fresh stream URL',
+          partial.preserve ? { downloadedBytes: partial.partialBytes } : undefined,
         );
         summary.failed += 1;
       }
     }
 
+    this.pruneStaleFailedStagingDirs();
     await this.syncEngineSettings({ enforceConcurrency: true });
 
     return summary;
@@ -3434,11 +3865,17 @@ export class DownloadManager {
     this.emitResolvedEvents(outcome.resolvedEvents);
   }
 
-  private markDownloadFailed(row: DownloadRow, redactedError: string): boolean {
+  private markDownloadFailed(
+    row: DownloadRow,
+    redactedError: string,
+    progressOverride?: { downloadedBytes?: number; totalBytes?: number },
+  ): boolean {
     const now = this.now();
     const outcome = withImmediateTx(this.db, () => {
       const current = this.db
-        .query<Pick<DownloadRow, 'status'>, [number]>('SELECT status FROM downloads WHERE id = ?')
+        .query<Pick<DownloadRow, 'status' | 'downloaded_bytes' | 'total_bytes'>, [number]>(
+          'SELECT status, downloaded_bytes, total_bytes FROM downloads WHERE id = ?',
+        )
         .get(row.id);
       if (
         !current ||
@@ -3449,14 +3886,23 @@ export class DownloadManager {
         return null;
       }
 
+      const nextDownloadedBytes =
+        progressOverride?.downloadedBytes !== undefined
+          ? Math.max(0, Math.floor(progressOverride.downloadedBytes))
+          : current.downloaded_bytes;
+      const nextTotalBytes =
+        progressOverride?.totalBytes !== undefined && progressOverride.totalBytes > 0
+          ? Math.floor(progressOverride.totalBytes)
+          : current.total_bytes;
+
       const updateRes = this.db
         .query(
           `UPDATE downloads
-           SET status = 'failed', aria2_gid = NULL, speed_bytes = 0, eta_seconds = NULL,
-               error_message = ?, updated_at = ?
+           SET status = 'failed', aria2_gid = NULL, downloaded_bytes = ?, total_bytes = ?,
+               speed_bytes = 0, eta_seconds = NULL, error_message = ?, updated_at = ?
            WHERE id = ? AND status NOT IN ('cancelled', 'completed', 'failed')`,
         )
-        .run(redactedError, now, row.id);
+        .run(nextDownloadedBytes, nextTotalBytes, redactedError, now, row.id);
       if (updateRes.changes === 0) {
         return null;
       }
@@ -3498,6 +3944,222 @@ export class DownloadManager {
     this.emitRequestRollups(outcome.requestRollups);
     this.emitResolvedEvents(outcome.resolvedEvents);
     return true;
+  }
+
+  private isExpectedStagingPath(
+    row: Pick<DownloadRow, 'id' | 'staging_dir' | 'destination_root'>,
+  ): boolean {
+    if (!row.staging_dir || !row.destination_root) return false;
+    try {
+      const expected = path.resolve(getStagingDir(row.destination_root, row.id));
+      const actual = path.resolve(row.staging_dir);
+      if (actual !== expected) return false;
+      // Reject symlinked `.incomplete` parent container if it exists
+      const incompleteParent = path.dirname(actual);
+      if (existsSync(incompleteParent)) {
+        const parentStat = lstatSync(incompleteParent);
+        if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+          return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Verifies that `row.staging_dir` safely holds a non-symlink partial payload AND matching
+   * `.aria2` control file for `destPathOverride ?? row.destination_path` (#77).
+   */
+  private hasResumableStaging(
+    row: Pick<DownloadRow, 'id' | 'staging_dir' | 'destination_root' | 'destination_path'>,
+    destPathOverride?: string,
+  ): { resumable: boolean; partialBytes: number } {
+    if (!this.isExpectedStagingPath(row)) {
+      return { resumable: false, partialBytes: 0 };
+    }
+    try {
+      const dirStat = lstatSync(row.staging_dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        return { resumable: false, partialBytes: 0 };
+      }
+
+      const filename = path.basename(destPathOverride ?? row.destination_path);
+      if (!filename || filename === '.' || filename === '..') {
+        return { resumable: false, partialBytes: 0 };
+      }
+
+      const payloadPath = path.join(row.staging_dir, filename);
+      const controlPath = `${payloadPath}.aria2`;
+      const payloadStat = lstatSync(payloadPath);
+      const controlStat = lstatSync(controlPath);
+
+      if (
+        payloadStat.isSymbolicLink() ||
+        !payloadStat.isFile() ||
+        payloadStat.size <= 0 ||
+        controlStat.isSymbolicLink() ||
+        !controlStat.isFile() ||
+        controlStat.size <= 0
+      ) {
+        return { resumable: false, partialBytes: 0 };
+      }
+
+      return { resumable: true, partialBytes: payloadStat.size };
+    } catch {
+      return { resumable: false, partialBytes: 0 };
+    }
+  }
+
+  /**
+   * Returns whether a partial `.aria2` staging directory has verifiable same-file identity
+   * and should be preserved on error/restart for safe resume (#77).
+   */
+  private canPreservePartialStaging(
+    row: Pick<
+      DownloadRow,
+      | 'id'
+      | 'staging_dir'
+      | 'destination_root'
+      | 'destination_path'
+      | 'source_provider'
+      | 'expected_bytes'
+      | 'total_bytes'
+      | 'downloaded_bytes'
+    >,
+    completedLengthHint = 0,
+  ): { preserve: boolean; partialBytes: number } {
+    const staged = this.hasResumableStaging(row);
+    if (!staged.resumable) {
+      return { preserve: false, partialBytes: 0 };
+    }
+
+    const hasKnownSize =
+      (row.expected_bytes !== null && row.expected_bytes > 0) || row.total_bytes > 0;
+    if (!hasKnownSize) {
+      return { preserve: false, partialBytes: 0 };
+    }
+
+    return {
+      preserve: true,
+      partialBytes: Math.max(staged.partialBytes, row.downloaded_bytes, completedLengthHint),
+    };
+  }
+
+  /**
+   * Decides whether a manual `retryDownload()` can safely resume an existing `.aria2` partial file (#77).
+   * Prevents silent byte-mixing across different files:
+   * - Always requires `row.status === 'failed'`, matching basename, valid non-symlink `.aria2` staging,
+   *   and previously known byte length (`expected_bytes` or `total_bytes > 0`).
+   * - `auto_resolve_ref` (e.g. OpenList) with no explicit URL override: same logical cloud path;
+   *   dispatch-time `resolvedRef.expectedBytes` is also checked against prior size.
+   * - Explicit replacement URL (`input.url`, including `direct_url`): wipes staging by default so
+   *   an arbitrary pasted URL can never splice bytes into a prior file unless `resumePartial: true`
+   *   is explicitly requested and any supplied `expectedBytes` matches prior size.
+   * - `auto_refetch_stream` (e.g. AIOStreams): only resumes when the fresh stream resolver itself
+   *   returns a positive `expectedBytes` strictly matching the prior known byte size.
+   */
+  private canResumeFailedDownloadOnRetry(
+    row: DownloadRow,
+    sourceProvider: string,
+    nextDestPath: string,
+    freshVerifiedExpectedBytes: number | null,
+    explicitReplacementUrlProvided: boolean,
+    explicitResumePartial: boolean,
+  ): boolean {
+    if (row.status !== 'failed') {
+      return false;
+    }
+    if (path.basename(nextDestPath) !== path.basename(row.destination_path)) {
+      return false;
+    }
+    if (!this.hasResumableStaging(row, nextDestPath).resumable) {
+      return false;
+    }
+
+    const prevExpected =
+      row.expected_bytes !== null && row.expected_bytes > 0 ? row.expected_bytes : null;
+    const prevTotal = row.total_bytes > 0 ? row.total_bytes : null;
+    const prevKnownBytes = prevExpected ?? prevTotal;
+    if (prevKnownBytes === null) {
+      return false;
+    }
+
+    if (freshVerifiedExpectedBytes !== null) {
+      if (prevExpected !== null && freshVerifiedExpectedBytes !== prevExpected) {
+        return false;
+      }
+      if (prevTotal !== null && freshVerifiedExpectedBytes !== prevTotal) {
+        return false;
+      }
+    }
+
+    if (explicitReplacementUrlProvided) {
+      return explicitResumePartial;
+    }
+
+    const providerDef = this.providerRegistry?.get(sourceProvider);
+    const isSameLogicalRefProvider =
+      sourceProvider === 'openlist' || providerDef?.retryStrategy === 'auto_resolve_ref';
+
+    if (isSameLogicalRefProvider) {
+      return true;
+    }
+
+    // For auto_refetch_stream providers (e.g., AIOStreams), only resume when the fresh
+    // resolver explicitly returned a matching byte size (never inherited from old row)
+    return (
+      freshVerifiedExpectedBytes !== null &&
+      freshVerifiedExpectedBytes > 0 &&
+      (freshVerifiedExpectedBytes === prevExpected || freshVerifiedExpectedBytes === prevTotal)
+    );
+  }
+
+  private isTransientDispatchError(err: unknown): boolean {
+    if (err instanceof DownloadRateLimitError) {
+      return true;
+    }
+    if (err instanceof ProviderError || err instanceof OpenListError) {
+      const code = Number(err.statusCode);
+      return code >= 500 || code === 429;
+    }
+    if (err instanceof DownloadError) {
+      return err.statusCode >= 500;
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /timed?\s*out|econnreset|etimedout|econnrefused|fetch failed|got eof|socket.*closed|broken pipe|http\s*50[0234]/i.test(
+      msg,
+    );
+  }
+
+  /**
+   * Bounds disk retention for preserved failed `.aria2` staging directories (#77):
+   * wipes any failed staging dir older than `failedStagingRetentionMs` or beyond
+   * the `maxRetainedFailedStagingDirs` most recent failed downloads.
+   */
+  private pruneStaleFailedStagingDirs(): void {
+    const now = this.now();
+    const failedRows = this.db
+      .query<Pick<DownloadRow, 'id' | 'staging_dir' | 'destination_root' | 'updated_at'>, []>(
+        "SELECT id, staging_dir, destination_root, updated_at FROM downloads WHERE status = 'failed' ORDER BY updated_at DESC, id DESC",
+      )
+      .all();
+
+    let retainedCount = 0;
+    for (const row of failedRows) {
+      if (!this.isExpectedStagingPath(row) || !existsSync(row.staging_dir)) {
+        continue;
+      }
+      const expired =
+        this.failedStagingRetentionMs >= 0 &&
+        now - row.updated_at > this.failedStagingRetentionMs;
+      if (expired || retainedCount >= this.maxRetainedFailedStagingDirs) {
+        this.cleanupStagingDir(row.staging_dir);
+      } else {
+        retainedCount += 1;
+      }
+    }
   }
 
   private cleanupStagingDir(stagingDir: string): void {

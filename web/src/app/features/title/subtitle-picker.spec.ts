@@ -16,11 +16,13 @@ import {
   evaluateSubtitleQuotaGuard,
   formatPathResolutionReason,
   formatSubtitleTargetLabel,
+  formatSubtitleTargetSourceBadge,
   formatSubtitleWarningsSummary,
   getAlternativesForLanguage,
   getTargetSubtitleBadges,
   groupSubtitleTargetsBySeason,
   isSubtitleTargetActionable,
+  isSubtitleTargetActivelyDownloading,
   resolveAvailableLanguageChoices,
   resolveInitialSubtitleLanguages,
   shouldRefreshTargetsOnDownloadCompleted,
@@ -545,5 +547,16 @@ describe('subtitle-picker.utils', () => {
         },
       ]),
     ).toContain('2 subtitles failed to stage');
+  });
+
+  it('formats subtitle target source badges accurately for queued, paused, downloading, jellyfin, and local targets', () => {
+    expect(formatSubtitleTargetSourceBadge({ source: 'downloading', downloadStatus: 'queued' })).toBe('QUEUING');
+    expect(isSubtitleTargetActivelyDownloading({ source: 'downloading', downloadStatus: 'queued' })).toBe(false);
+    expect(formatSubtitleTargetSourceBadge({ source: 'downloading', downloadStatus: 'paused' })).toBe('PAUSED');
+    expect(isSubtitleTargetActivelyDownloading({ source: 'downloading', downloadStatus: 'paused' })).toBe(false);
+    expect(formatSubtitleTargetSourceBadge({ source: 'downloading', downloadStatus: 'downloading' })).toBe('DOWNLOADING');
+    expect(isSubtitleTargetActivelyDownloading({ source: 'downloading', downloadStatus: 'downloading' })).toBe(true);
+    expect(formatSubtitleTargetSourceBadge({ source: 'jellyfin', downloadStatus: null })).toBe('IN JELLYFIN');
+    expect(formatSubtitleTargetSourceBadge({ source: 'local', downloadStatus: null })).toBe('LOCAL');
   });
 });

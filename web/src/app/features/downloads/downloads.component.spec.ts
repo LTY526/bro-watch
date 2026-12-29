@@ -150,6 +150,8 @@ interface InspectableDownloadsComponent {
   selectProviderFilter: (providerId: string) => void;
   onHistoryPageChange: (nextPage: number) => void;
   retry: (dl: DownloadDTO) => Promise<void>;
+  statusLabel: (status: DownloadDTO['status']) => string;
+  statusTelemetry: (dl: DownloadDTO) => string;
   openDirectRetryModal: (dl: DownloadDTO) => void;
   submitDirectRetry: () => Promise<void>;
 }
@@ -439,5 +441,16 @@ describe('DownloadsComponent dynamic provider filtering, badges & metadata-drive
     expect(component.directRetryTarget()).toBeNull();
     expect(component.activeTab()).toBe('active');
     expect(toastSuccesses[0]).toContain('fresh Direct URL');
+  });
+
+  it('displays QUEUING badge and Queuing... telemetry for queued downloads', () => {
+    const { component } = createDownloadsHarness();
+    const queuedDl = makeDownload({ id: 40, status: 'queued', speedBytes: 0, etaSeconds: null });
+    const activeDl = makeDownload({ id: 41, status: 'downloading', speedBytes: 0, etaSeconds: null });
+
+    expect(component.statusLabel(queuedDl.status)).toBe('QUEUING');
+    expect(component.statusTelemetry(queuedDl)).toBe('Queuing...');
+    expect(component.statusLabel(activeDl.status)).toBe('DOWNLOADING');
+    expect(component.statusTelemetry(activeDl)).toBe('Downloading...');
   });
 });

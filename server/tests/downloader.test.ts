@@ -1653,7 +1653,7 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       ).run(dlRetry.id, retryStaged, now, now);
 
       adapter.tasks.get(dlRetry.aria2Gid!)!.status = 'error';
-      adapter.tasks.get(dlRetry.aria2Gid!)!.errorMessage = 'Connection reset';
+      adapter.tasks.get(dlRetry.aria2Gid!)!.errorMessage = 'The response status is not successful. status=404';
       await manager.pollOnce();
       expect(manager.getDownload(dlRetry.id)!.status).toBe('failed');
       // Staged subtitle MUST still exist after failure!

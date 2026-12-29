@@ -173,6 +173,37 @@ export function isSubtitleTargetActionable(target: SubtitleTargetDTO): boolean {
   return Boolean(target.pathResolved && target.videoPath && target.videoPath.trim().length > 0);
 }
 
+export function formatSubtitleTargetSourceBadge(
+  target: Pick<SubtitleTargetDTO, 'source' | 'downloadStatus'>,
+): string {
+  if (target.source === 'downloading') {
+    switch (target.downloadStatus) {
+      case 'queued':
+        return 'QUEUING';
+      case 'paused':
+        return 'PAUSED';
+      case 'validating':
+        return 'VALIDATING';
+      case 'moving':
+        return 'MOVING';
+      default:
+        return 'DOWNLOADING';
+    }
+  }
+  if (target.source === 'jellyfin') return 'IN JELLYFIN';
+  return 'LOCAL';
+}
+
+export function isSubtitleTargetActivelyDownloading(
+  target: Pick<SubtitleTargetDTO, 'source' | 'downloadStatus'>,
+): boolean {
+  return (
+    target.source === 'downloading' &&
+    target.downloadStatus !== 'queued' &&
+    target.downloadStatus !== 'paused'
+  );
+}
+
 export function summarizeSubtitleTargetsEligibility(
   response: SubtitleTargetsResponse | null,
   mediaType: CatalogMediaType,

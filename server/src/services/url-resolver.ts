@@ -75,6 +75,20 @@ export function parseRetryAfterMs(
   return Math.max(MIN_RETRY_AFTER_MS, Math.min(MAX_RETRY_AFTER_MS, Math.ceil(delta)));
 }
 
+export type Aria2TransientErrorKind = 'rate_limit' | 'transient_upstream';
+
+const PERMANENT_ARIA2_ERROR_CODES = new Set([
+  '3', // Resource not found (404)
+  '4', // Max file not found
+  '9', // Not enough disk space
+  '13', // File already existed
+  '16', // Could not create/truncate file
+  '17', // File I/O error
+  '18', // Could not create directory
+  '24', // HTTP authorization failed (401/403)
+  '25', // Bencode / control-file parse failure
+]);
+
 export function isAria2RateLimitError(status: {
   errorCode?: string | null;
   errorMessage?: string | null;
@@ -84,6 +98,105 @@ export function isAria2RateLimitError(status: {
   if (/\bhttp\s*429\b/i.test(msg)) return true;
   if (/too many requests/i.test(msg)) return true;
   if (status.errorCode === '22' && /\b429\b/.test(msg)) return true;
+  return false;
+}
+
+/**
+ * Classifies transient aria2 errors that should be retried automatically with
+ * exponential backoff, split step-down, and fresh URL resolution (#78).
+ * Never matches permanent 4xx / disk / file I/O errors.
+ */
+export function classifyAria2TransientError(status: {
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}): Aria2TransientErrorKind | null {
+  if (isAria2RateLimitError(status)) {
+    return 'rate_limit';
+  }
+
+  const code = (status.errorCode ?? '').trim();
+  const msg = status.errorMessage ?? '';
+
+  if (code && PERMANENT_ARIA2_ERROR_CODES.has(code)) {
+    return null;
+  }
+  // Never auto-retry permanent HTTP 4xx errors (400, 401, 403, 404, 410, 416, etc.)
+  if (/\bstatus\s*=\s*4(?!29)\d{2}\b/i.test(msg) || /\bhttp\s*4(?!29)\d{2}\b/i.test(msg)) {
+    return null;
+  }
+
+  // Transient upstream HTTP 5xx (500, 502, 503, 504)
+  if (
+    /\bstatus\s*=\s*50[0234]\b/i.test(msg) ||
+    /\bhttp\s*50[0234]\b/i.test(msg) ||
+    (code === '22' && /\b50[0234]\b/.test(msg))
+  ) {
+    return 'transient_upstream';
+  }
+
+  // Mid-stream EOF / premature disconnect (e.g. OpenList /p/ proxy -> Baidu/Quark drops)
+  if (
+    /got eof from the server/i.test(msg) ||
+    /unexpected eof/i.test(msg) ||
+    /\bend of file\b/i.test(msg) ||
+    /premature.*close/i.test(msg)
+  ) {
+    return 'transient_upstream';
+  }
+
+  // Transient network / socket / timeout / DNS errors
+  if (
+    code === '2' || // Timeout
+    code === '6' || // Network problem
+    code === '19' || // Name resolution failed
+    /connection reset/i.test(msg) ||
+    /connection refused/i.test(msg) ||
+    /failed to establish connection/i.test(msg) ||
+    /name resolution failed/i.test(msg) ||
+    /could not resolve host/i.test(msg) ||
+    /broken pipe/i.test(msg) ||
+    /\btimed?\s*out\b/i.test(msg) ||
+    /network problem/i.test(msg) ||
+    /failed to receive data/i.test(msg) ||
+    /cannot connect/i.test(msg) ||
+    /econnreset|etimedout|econnrefused|ehostunreach/i.test(msg) ||
+    /(?:tls|ssl).*?(?:handshake|error|eof)/i.test(msg) ||
+    /no uri available/i.test(msg)
+  ) {
+    return 'transient_upstream';
+  }
+
+  return null;
+}
+
+/**
+ * Detects aria2 errors caused by resuming a mismatched or corrupt `.aria2` control file
+ * so DownloadManager can safely fall back to a clean 0% restart once (#77).
+ */
+export function isAria2ResumeMismatchError(status: {
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}): boolean {
+  const code = (status.errorCode ?? '').trim();
+  const msg = status.errorMessage ?? '';
+
+  if (code === '13' || code === '16' || code === '17' || code === '25') {
+    return true;
+  }
+  if (code === '1' && /download aborted/i.test(msg)) {
+    return true;
+  }
+  if (
+    /\bstatus\s*=\s*416\b/i.test(msg) ||
+    /\bhttp\s*416\b/i.test(msg) ||
+    /range not satisfiable/i.test(msg) ||
+    /file already exists/i.test(msg) ||
+    /control file/i.test(msg) ||
+    /(?:size|length|segment).*mismatch/i.test(msg) ||
+    /does not match/i.test(msg)
+  ) {
+    return true;
+  }
   return false;
 }
 

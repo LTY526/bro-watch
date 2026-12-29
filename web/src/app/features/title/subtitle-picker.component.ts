@@ -62,11 +62,13 @@ import {
   formatPathResolutionReason,
   formatSubtitleLanguageCode,
   formatSubtitleTargetLabel,
+  formatSubtitleTargetSourceBadge,
   getAlternativesForLanguage,
   getSubtitleLanguageName,
   getTargetSubtitleBadges,
   groupSubtitleTargetsBySeason,
   isSubtitleTargetActionable,
+  isSubtitleTargetActivelyDownloading,
   resolveAvailableLanguageChoices,
   resolveInitialSubtitleLanguages,
   swapBatchSubtitleSelection,
@@ -311,9 +313,15 @@ interface DownloadOutcomeSummary {
                                 <span
                                   hlmBadge
                                   variant="secondary"
-                                  class="bg-cyan-500/15 font-mono text-[10px] text-cyan-600 dark:text-cyan-400"
+                                  class="font-mono text-[10px]"
+                                  [class.bg-cyan-500/15]="isTargetActivelyDownloading(target)"
+                                  [class.text-cyan-600]="isTargetActivelyDownloading(target)"
+                                  [class.dark:text-cyan-400]="isTargetActivelyDownloading(target)"
+                                  [class.bg-amber-500/15]="target.downloadStatus === 'paused'"
+                                  [class.text-amber-600]="target.downloadStatus === 'paused'"
+                                  [class.dark:text-amber-400]="target.downloadStatus === 'paused'"
                                 >
-                                  DOWNLOADING
+                                  {{ targetSourceBadge(target) }}
                                 </span>
                               } @else if (target.source === 'jellyfin') {
                                 <span
@@ -618,14 +626,17 @@ interface DownloadOutcomeSummary {
                                 hlmBadge
                                 variant="secondary"
                                 class="font-mono text-[10px]"
-                                [class.bg-cyan-500/15]="target.source === 'downloading'"
-                                [class.text-cyan-600]="target.source === 'downloading'"
-                                [class.dark:text-cyan-400]="target.source === 'downloading'"
+                                [class.bg-cyan-500/15]="isTargetActivelyDownloading(target)"
+                                [class.text-cyan-600]="isTargetActivelyDownloading(target)"
+                                [class.dark:text-cyan-400]="isTargetActivelyDownloading(target)"
+                                [class.bg-amber-500/15]="target.source === 'downloading' && target.downloadStatus === 'paused'"
+                                [class.text-amber-600]="target.source === 'downloading' && target.downloadStatus === 'paused'"
+                                [class.dark:text-amber-400]="target.source === 'downloading' && target.downloadStatus === 'paused'"
                                 [class.bg-emerald-500/15]="target.source === 'jellyfin'"
                                 [class.text-emerald-600]="target.source === 'jellyfin'"
                                 [class.dark:text-emerald-400]="target.source === 'jellyfin'"
                               >
-                                {{ target.source === 'downloading' ? 'DOWNLOADING' : target.source === 'jellyfin' ? 'IN JELLYFIN' : 'LOCAL' }}
+                                {{ targetSourceBadge(target) }}
                               </span>
                               @if (!actionable) {
                                 <span hlmBadge variant="destructive" class="font-mono text-[10px]">UNMAPPED</span>
@@ -1083,6 +1094,14 @@ export class SubtitlePickerComponent {
 
   protected targetLabel(target: SubtitleTargetDTO): string {
     return formatSubtitleTargetLabel(target);
+  }
+
+  protected targetSourceBadge(target: SubtitleTargetDTO): string {
+    return formatSubtitleTargetSourceBadge(target);
+  }
+
+  protected isTargetActivelyDownloading(target: SubtitleTargetDTO): boolean {
+    return isSubtitleTargetActivelyDownloading(target);
   }
 
   protected targetBadges(target: SubtitleTargetDTO) {

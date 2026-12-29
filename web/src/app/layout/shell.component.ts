@@ -498,7 +498,7 @@ const SIDEBAR_STORAGE_KEY = 'bro-watch:sidebar-collapsed';
                       }
                     </div>
                     <span hlmBadge variant="secondary" class="shrink-0 font-mono text-[10px]">
-                      {{ item.status.toUpperCase() }}
+                      {{ item.status === 'queued' ? 'QUEUING' : item.status.toUpperCase() }}
                     </span>
                   </div>
                   <hlm-progress [value]="item.progressPercent">

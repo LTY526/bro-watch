@@ -893,4 +893,171 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
     expect(adapter.effectiveLimitByGid.get(a.aria2Gid!)).toBe('10M');
     expect(adapter.effectiveLimitByGid.get(b.aria2Gid!)).toBe('10M');
   });
+
+  test('pollOnce does not emit download.progress for scheduler-held queued GIDs and concurrency shrink emits download.queued', async () => {
+    const adapter = new TrackingAdapter();
+    const runtime = createAppRuntime({
+      config: loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+      }),
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+    const { app, db, downloadManager, eventBus } = runtime;
+    const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
+
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 2 }),
+    });
+
+    const adminRow = db.query<{ id: number }, []>("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get()!;
+
+    const d1 = await downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt8100001',
+      title: 'Queued SSE A',
+      sourceProvider: 'aiostreams',
+      sourceUrl: 'https://cdn.example/q-a.mkv',
+      destinationBaseDir: mediaRoot,
+      createdBy: adminRow.id,
+    });
+    const d2 = await downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt8100002',
+      title: 'Queued SSE B',
+      sourceProvider: 'aiostreams',
+      sourceUrl: 'https://cdn.example/q-b.mkv',
+      destinationBaseDir: mediaRoot,
+      createdBy: adminRow.id,
+    });
+
+    // Run pollOnce so linked direct request items advance to 'downloading'
+    await downloadManager.pollOnce();
+    const d2ItemBefore = db
+      .query<{ status: string }, [number]>('SELECT status FROM request_items WHERE download_id = ?')
+      .get(d2.id);
+    expect(d2ItemBefore?.status).toBe('downloading');
+
+    const progressIds: number[] = [];
+    const queuedIds: number[] = [];
+    eventBus.on('download.progress', (p) => {
+      progressIds.push(p.downloadId);
+    });
+    eventBus.on('download.queued', (p) => {
+      queuedIds.push(p.downloadId);
+    });
+
+    // Shrink global concurrency from 2 -> 1 -> d2 is paused-and-queued and emits download.queued
+    const shrinkRes = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 1 }),
+    });
+    expect(shrinkRes.status).toBe(200);
+    expect(downloadManager.getDownload(d2.id)?.status).toBe('queued');
+    expect(queuedIds).toContain(d2.id);
+
+    // Linked request item for d2 is reverted to 'queued'
+    const d2Item = db
+      .query<{ status: string }, [number]>('SELECT status FROM request_items WHERE download_id = ?')
+      .get(d2.id);
+    expect(d2Item?.status).toBe('queued');
+
+    // Wait past sseThrottleMs (1000ms) so active downloads emit progress,
+    // and verify queued d2 NEVER emits download.progress (which would flip clients to Downloading)
+    await new Promise((resolve) => setTimeout(resolve, 1050));
+    progressIds.length = 0;
+    await downloadManager.pollOnce();
+    expect(progressIds).toContain(d1.id);
+    expect(progressIds).not.toContain(d2.id);
+    expect(downloadManager.getDownload(d2.id)?.status).toBe('queued');
+
+    // Blocker #4: completing d1 drains scheduler-held queued GID d2 -> immediately flips linked
+    // request_items back to 'downloading' and emits download.progress + request.updated
+    const requestUpdatedIds: number[] = [];
+    eventBus.on('request.updated', (p) => {
+      requestUpdatedIds.push(p.requestId);
+    });
+    progressIds.length = 0;
+    const d1Row = db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(d1.id)!;
+    mkdirSync(d1Row.staging_dir, { recursive: true });
+    writeFileSync(path.join(d1Row.staging_dir, path.basename(d1Row.destination_path)), makeMkvBuffer(2048));
+    adapter.statuses.get(d1.aria2Gid!)!.status = 'complete';
+
+    await downloadManager.pollOnce();
+    expect(downloadManager.getDownload(d1.id)?.status).toBe('completed');
+    expect(downloadManager.getDownload(d2.id)?.status).toBe('downloading');
+    expect(progressIds).toContain(d2.id);
+    const d2ItemAfterDrain = db
+      .query<{ status: string; request_id: number }, [number]>(
+        'SELECT status, request_id FROM request_items WHERE download_id = ?',
+      )
+      .get(d2.id);
+    expect(d2ItemAfterDrain?.status).toBe('downloading');
+    expect(requestUpdatedIds).toContain(d2ItemAfterDrain!.request_id);
+
+    // Blocker #2 & #3: raise cap to 2 so d3 dispatches alongside d2, then test HTTP 429 requeue AND reconcileOnStartup
+    await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ maxConcurrentDownloads: 2 }),
+    });
+    const d3 = await downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt8100003',
+      title: 'Rate Limit Requeue',
+      sourceProvider: 'aiostreams',
+      sourceUrl: 'https://cdn.example/q-c.mkv',
+      destinationBaseDir: mediaRoot,
+      createdBy: adminRow.id,
+    });
+    const d3AfterCap = downloadManager.getDownload(d3.id)!;
+    expect(d3AfterCap.status).toBe('downloading');
+    await downloadManager.pollOnce();
+    const d3ItemBefore429 = db
+      .query<{ status: string; request_id: number }, [number]>(
+        'SELECT status, request_id FROM request_items WHERE download_id = ?',
+      )
+      .get(d3.id);
+    expect(d3ItemBefore429?.status).toBe('downloading');
+
+    // Blocker #3: with maxConcurrentDownloads=1 and d3 active, reconcileOnStartup sees d2 as 'waiting' ->
+    // d2 stays 'queued' and its linked request_item is reverted from 'downloading' to 'queued'
+    db.query("UPDATE settings SET value_json = '1' WHERE key = 'maxConcurrentDownloads'").run();
+    adapter.statuses.get(d2.aria2Gid!)!.status = 'waiting';
+    await downloadManager.reconcileOnStartup();
+    expect(downloadManager.getDownload(d2.id)?.status).toBe('queued');
+    const d2ItemAfterReconcile = db
+      .query<{ status: string }, [number]>('SELECT status FROM request_items WHERE download_id = ?')
+      .get(d2.id);
+    expect(d2ItemAfterReconcile?.status).toBe('queued');
+
+    // Blocker #2: HTTP 429 requeue in pollOnce reverts linked request_items to 'queued' and emits download.queued + request.updated
+    queuedIds.length = 0;
+    requestUpdatedIds.length = 0;
+    adapter.statuses.set(d3AfterCap.aria2Gid!, {
+      gid: d3AfterCap.aria2Gid!,
+      status: 'error',
+      totalLength: 0,
+      completedLength: 0,
+      downloadSpeed: 0,
+      errorCode: '22',
+      errorMessage: 'The response status is not successful. status=429',
+      files: [],
+    });
+    await downloadManager.pollOnce();
+    expect(downloadManager.getDownload(d3.id)?.status).toBe('queued');
+    expect(queuedIds).toContain(d3.id);
+    const d3ItemAfter429 = db
+      .query<{ status: string }, [number]>('SELECT status FROM request_items WHERE download_id = ?')
+      .get(d3.id);
+    expect(d3ItemAfter429?.status).toBe('queued');
+    expect(requestUpdatedIds).toContain(d3ItemBefore429!.request_id);
+  });
 });

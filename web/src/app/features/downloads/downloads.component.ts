@@ -270,7 +270,7 @@ const HISTORY_STATUS_QUERY = 'completed,failed,cancelled';
                     [class.text-sky-600]="dl.status === 'downloading' || dl.status === 'validating' || dl.status === 'moving'"
                     [class.dark:text-sky-400]="dl.status === 'downloading' || dl.status === 'validating' || dl.status === 'moving'"
                   >
-                    {{ dl.status.toUpperCase() }}
+                    {{ statusLabel(dl.status) }}
                   </span>
                 </div>
 
@@ -928,7 +928,13 @@ export class DownloadsComponent implements OnInit, OnDestroy {
     }
   }
 
+  protected statusLabel(status: DownloadDTO['status']): string {
+    if (status === 'queued') return 'QUEUING';
+    return status.toUpperCase();
+  }
+
   protected statusTelemetry(dl: DownloadDTO): string {
+    if (dl.status === 'queued') return 'Queuing...';
     if (dl.status === 'downloading') {
       const parts: string[] = [];
       const speed = formatSpeedLabel(dl.speedBytes);

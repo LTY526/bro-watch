@@ -10,6 +10,7 @@ export interface AddDownloadTaskInput {
   split?: number;
   maxConnectionPerServer?: number;
   maxDownloadLimit?: string;
+  continue?: boolean;
 }
 
 export interface DownloadTaskFile {
@@ -230,11 +231,12 @@ export class Aria2Adapter implements DownloaderAdapter {
     }
 
     const headers = validateProxyHeaders(input.headers);
+    const shouldContinue = input.continue === true;
     const aria2Options: Record<string, string | string[]> = {
       dir: input.dir,
-      'allow-overwrite': 'true',
+      'allow-overwrite': shouldContinue ? 'false' : 'true',
       'auto-file-renaming': 'false',
-      continue: 'false',
+      continue: shouldContinue ? 'true' : 'false',
       'file-allocation': 'none',
       'max-tries': '5',
       'retry-wait': '5',
