@@ -14,11 +14,7 @@ export class ToastService {
 
   readonly toasts = signal<ToastMessage[]>([]);
 
-  show(
-    message: string,
-    variant: ToastVariant = 'default',
-    options?: ToastOptions,
-  ): number {
+  show(message: string, variant: ToastVariant = 'default', options?: ToastOptions): number {
     const id = this.nextId++;
     const defaultDuration = options?.action ? 5500 : variant === 'error' ? 5500 : 3800;
     const durationMs = options?.durationMs ?? defaultDuration;

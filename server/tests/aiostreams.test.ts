@@ -86,7 +86,9 @@ describe('AIOStreams Manifest Normalization & Header Sanitization', () => {
     // Base URL without /manifest.json (with trailing slash)
     const baseOnly = normalizeManifestUrl('http://127.0.0.1:3000/custom/prefix/?api_key=abc123');
     expect(baseOnly.hostHint).toBe('127.0.0.1:3000');
-    expect(baseOnly.manifestUrl).toBe('http://127.0.0.1:3000/custom/prefix/manifest.json?api_key=abc123');
+    expect(baseOnly.manifestUrl).toBe(
+      'http://127.0.0.1:3000/custom/prefix/manifest.json?api_key=abc123',
+    );
     expect(baseOnly.buildStreamUrl('movie', 'tt0133093')).toBe(
       'http://127.0.0.1:3000/custom/prefix/stream/movie/tt0133093.json?api_key=abc123',
     );
@@ -297,7 +299,10 @@ describe('AIOStreams Structured-First Parser', () => {
   });
 
   test('surfaces unsupported stream types, archives, invalid URLs, and error rows distinctly', () => {
-    const infoHashRow = parseStreamMetadata({ name: 'InfoHash Entry', infoHash: 'abcdef1234567890' }, 0);
+    const infoHashRow = parseStreamMetadata(
+      { name: 'InfoHash Entry', infoHash: 'abcdef1234567890' },
+      0,
+    );
     expect(infoHashRow.playable).toBe(false);
     expect(infoHashRow.unsupportedReason).toBe('infoHash');
     expect(infoHashRow.url).toBeNull();
@@ -377,7 +382,9 @@ describe('AIOStreams Admin API Routes, Redaction, & RBAC', () => {
     const userCookie = await loginAs(app, 'viewer', 'ViewerPassword123!');
 
     // Unauthenticated -> 401
-    expect((await app.request('/api/settings/test-aiostreams', { method: 'POST' })).status).toBe(401);
+    expect((await app.request('/api/settings/test-aiostreams', { method: 'POST' })).status).toBe(
+      401,
+    );
     expect((await app.request('/api/streams/movie/tt1375666')).status).toBe(401);
     expect((await app.request('/api/streams/batch-match', { method: 'POST' })).status).toBe(401);
 
@@ -414,7 +421,8 @@ describe('AIOStreams Admin API Routes, Redaction, & RBAC', () => {
 
     const fetchedUrls: string[] = [];
     const fetchFn = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       fetchedUrls.push(url);
 
       if (url.includes('candidate.example.com')) {
@@ -530,9 +538,11 @@ describe('AIOStreams Admin API Routes, Redaction, & RBAC', () => {
   });
 
   test('GET /api/streams/:type/:id validates params, enforces size cap & redaction, and returns parsed streams', async () => {
-    const manifestUrl = 'https://streams.example.com/secret-cfg-9876/manifest.json?token=tok_xyz789';
+    const manifestUrl =
+      'https://streams.example.com/secret-cfg-9876/manifest.json?token=tok_xyz789';
     const fetchFn = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
       if (url.includes('/stream/movie/tt9999000.json')) {
         // Oversized response > maxResponseBytes
@@ -663,7 +673,8 @@ describe('Per-Season Corroborated Batch Matcher & Retry Helper', () => {
       await new Promise((r) => setTimeout(r, 15));
       inFlight -= 1;
 
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
       // Episode 2: matchingFile true corroborated high match alongside decoy
       if (url.includes('/tt0903747:1:2.json')) {
@@ -940,7 +951,8 @@ describe('Per-Season Corroborated Batch Matcher & Retry Helper', () => {
   test('exports fetchParsedStreams and matchSourceForRetry for fresh URL re-fetch', async () => {
     const manifestUrl = 'https://retry.example.com/addon/manifest.json?token=retry_tok';
     const fetchFn = (async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/stream/series/tt0903747:1:2.json')) {
         return jsonResponse({
           streams: [
@@ -1029,7 +1041,8 @@ describe('Per-Season Corroborated Batch Matcher & Retry Helper', () => {
   test('matchSeasonBatch backs off and retries cleanly when upstream returns HTTP 429', async () => {
     const attemptsByEp = new Map<string, number>();
     const mockFetch = (async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const match = /tt1234567:2:(\d+)\.json/.exec(url);
       const ep = match?.[1] ?? '0';
       const count = (attemptsByEp.get(ep) ?? 0) + 1;
@@ -1068,25 +1081,22 @@ describe('Per-Season Corroborated Batch Matcher & Retry Helper', () => {
       rateLimitMaxBackoffMs: 100,
     });
 
-    const results = await service.matchSeasonBatch(
-      'https://aiostreams.example/manifest.json',
-      {
-        imdbId: 'tt1234567',
-        season: 2,
-        anchorEpisode: 1,
-        targetEpisodes: [1, 2],
-        anchorFingerprint: {
-          releaseGroup: 'GROUP',
-          resolution: '1080p',
-          codec: 'HEVC',
-          hdr: [],
-          audio: [],
-          sizeBytes: 1_200_000_000,
-          bingeGroup: null,
-          filename: 'Show.S02E01.1080p.WEB-DL.x265-GROUP.mkv',
-        },
+    const results = await service.matchSeasonBatch('https://aiostreams.example/manifest.json', {
+      imdbId: 'tt1234567',
+      season: 2,
+      anchorEpisode: 1,
+      targetEpisodes: [1, 2],
+      anchorFingerprint: {
+        releaseGroup: 'GROUP',
+        resolution: '1080p',
+        codec: 'HEVC',
+        hdr: [],
+        audio: [],
+        sizeBytes: 1_200_000_000,
+        bingeGroup: null,
+        filename: 'Show.S02E01.1080p.WEB-DL.x265-GROUP.mkv',
       },
-    );
+    });
 
     expect(results).toHaveLength(2);
     expect(results[0]!.matchedStream?.url).toContain('ep1.mkv');

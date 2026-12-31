@@ -357,8 +357,16 @@ describe('SourcePickerComponent direct-download tracking (T04)', () => {
       title: 'Show',
       origin: 'direct',
     });
-    const stream1 = makeStream({ id: 's1', url: 'https://cdn.example.com/e1.mkv', filename: 'Show.S01E01.mkv' });
-    const stream2 = makeStream({ id: 's2', url: 'https://cdn.example.com/e2.mkv', filename: 'Show.S01E02.mkv' });
+    const stream1 = makeStream({
+      id: 's1',
+      url: 'https://cdn.example.com/e1.mkv',
+      filename: 'Show.S01E01.mkv',
+    });
+    const stream2 = makeStream({
+      id: 's2',
+      url: 'https://cdn.example.com/e2.mkv',
+      filename: 'Show.S01E02.mkv',
+    });
 
     const {
       component,
@@ -699,7 +707,11 @@ describe('SourcePickerComponent external multi-source fulfillment (T03)', () => 
         }
         expect((body as Record<string, unknown>)['collisionPolicy']).toBe('suffix');
         return {
-          download: makeDownload({ id: 401, sourceProvider: 'openlist', collisionPolicy: 'suffix' }),
+          download: makeDownload({
+            id: 401,
+            sourceProvider: 'openlist',
+            collisionPolicy: 'suffix',
+          }),
         } satisfies DownloadResponse;
       },
     });
@@ -745,25 +757,28 @@ describe('SourcePickerComponent external multi-source fulfillment (T03)', () => 
       action: 'download' as const,
     }));
 
-    const standaloneSubRows: EditableExternalMapperRow[] = Array.from({ length: 125 }, (_, idx) => ({
-      id: `s-${idx + 1}`,
-      sourceProvider: 'openlist' as const,
-      sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/S02E${idx + 1}.srt` },
-      filename: `S02E${idx + 1}.srt`,
-      sizeBytes: 50_000,
-      extension: '.srt',
-      role: 'subtitle' as const,
-      season: 2,
-      episode: idx + 1,
-      rawParsedEpisode: idx + 1,
-      subtitleLanguage: 'zh-cn',
-      requestItemId: null,
-      confidence: 'high' as const,
-      inLibrary: true,
-      alreadyDownloaded: false,
-      skipReason: null,
-      action: 'download' as const,
-    }));
+    const standaloneSubRows: EditableExternalMapperRow[] = Array.from(
+      { length: 125 },
+      (_, idx) => ({
+        id: `s-${idx + 1}`,
+        sourceProvider: 'openlist' as const,
+        sourceRef: { kind: 'openlist' as const, path: `/quark/LongShow/S02E${idx + 1}.srt` },
+        filename: `S02E${idx + 1}.srt`,
+        sizeBytes: 50_000,
+        extension: '.srt',
+        role: 'subtitle' as const,
+        season: 2,
+        episode: idx + 1,
+        rawParsedEpisode: idx + 1,
+        subtitleLanguage: 'zh-cn',
+        requestItemId: null,
+        confidence: 'high' as const,
+        inLibrary: true,
+        alreadyDownloaded: false,
+        skipReason: null,
+        action: 'download' as const,
+      }),
+    );
 
     const plan = partitionExternalMapperSubmission([...videoRows, ...standaloneSubRows], ctx, {
       destinationDir: '/media/tv',
@@ -803,8 +818,12 @@ describe('SourcePickerComponent external multi-source fulfillment (T03)', () => 
 
     const downloadCalls = postCalls.filter((c) => c.path === '/api/downloads');
     const subtitleCalls = postCalls.filter((c) => c.path === '/api/external/subtitles');
-    expect(downloadCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
-    expect(subtitleCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([100, 25]);
+    expect(downloadCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([
+      100, 25,
+    ]);
+    expect(subtitleCalls.map((c) => (c.body as { items: unknown[] }).items.length)).toEqual([
+      100, 25,
+    ]);
   });
 });
 
@@ -890,7 +909,11 @@ describe('SourcePickerComponent dynamic providers, lazy stream loading & synthet
         if (path === '/api/providers') return providersPayload;
         if (path === '/api/files/roots') return { roots: [] };
         if (path.startsWith('/api/streams/')) {
-          return { type: 'movie', id: 'tt1375666', streams: [makeStream()] } satisfies StreamsResponse;
+          return {
+            type: 'movie',
+            id: 'tt1375666',
+            streams: [makeStream()],
+          } satisfies StreamsResponse;
         }
         return null;
       },
@@ -1091,7 +1114,9 @@ describe('SourcePickerComponent dynamic providers, lazy stream loading & synthet
     expect(emittedCandidates.length).toBe(1);
     const candidates = emittedCandidates[0]!;
     component.onExternalFilesSelected(candidates);
-    expect(component.externalCandidates()).toEqual(buildOpenListCandidates([webdavEntry], 'webdav'));
+    expect(component.externalCandidates()).toEqual(
+      buildOpenListCandidates([webdavEntry], 'webdav'),
+    );
 
     // 3. Episode Mapper maps and partitions candidates preserving sourceProvider & sourceRef.kind = 'webdav'
     const mapReq = buildEpisodeMapRequest(ctx, candidates, { seasonHint: 1 });
@@ -1137,7 +1162,9 @@ describe('SourcePickerComponent dynamic providers, lazy stream loading & synthet
       '/api/requests/90/fulfill',
     ]);
     const fulfillBody = postCalls[1].body as {
-      dispositions: Array<{ stream?: { sourceProvider?: string; sourceRef?: { kind: string; path: string } } }>;
+      dispositions: Array<{
+        stream?: { sourceProvider?: string; sourceRef?: { kind: string; path: string } };
+      }>;
     };
     expect(fulfillBody.dispositions[0].stream?.sourceProvider).toBe('webdav');
     expect(fulfillBody.dispositions[0].stream?.sourceRef).toEqual({

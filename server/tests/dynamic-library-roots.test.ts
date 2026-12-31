@@ -204,9 +204,9 @@ describe('T01: Dynamic Library Roots & Safe Filesystem Browse', () => {
     }
 
     expect(isDenylistedSystemPath(configDir, configDir, [fakeEtcDir])).toBe(true);
-    expect(isDenylistedSystemPath(path.join(configDir, 'bro-watch.db'), configDir, [fakeEtcDir])).toBe(
-      true,
-    );
+    expect(
+      isDenylistedSystemPath(path.join(configDir, 'bro-watch.db'), configDir, [fakeEtcDir]),
+    ).toBe(true);
     expect(isDenylistedSystemPath(moviesRoot, configDir, [fakeEtcDir])).toBe(false);
     expect(isDenylistedSystemPath('/', configDir)).toBe(false);
   });
@@ -648,9 +648,7 @@ describe('T01: Dynamic Library Roots & Safe Filesystem Browse', () => {
       }),
     });
     expect(removeActiveRes.status).toBe(409);
-    expect(((await removeActiveRes.json()) as { code?: string }).code).toBe(
-      'LIBRARY_ROOT_IN_USE',
-    );
+    expect(((await removeActiveRes.json()) as { code?: string }).code).toBe('LIBRARY_ROOT_IN_USE');
 
     // Updating label while keeping moviesRoot is allowed (200)
     const renameLabelRes = await runtime.app.request('/api/settings', {
@@ -750,21 +748,17 @@ describe('T01: Dynamic Library Roots & Safe Filesystem Browse', () => {
       .run(JSON.stringify([{ id: 'tv', label: 'TV', containerPath: tvRoot }]));
 
     // Ensure validated row root includes moviesRoot, while rejecting denylisted /etc
-    const withValidRow = getEffectiveMediaRootsWithRowRoot(
-      runtime.db,
-      runtime.config,
-      moviesRoot,
-      [fakeEtcDir, fakeAppDir],
-    );
+    const withValidRow = getEffectiveMediaRootsWithRowRoot(runtime.db, runtime.config, moviesRoot, [
+      fakeEtcDir,
+      fakeAppDir,
+    ]);
     expect(withValidRow).toContain(moviesRoot);
     expect(withValidRow).toContain(tvRoot);
 
-    const withBadRow = getEffectiveMediaRootsWithRowRoot(
-      runtime.db,
-      runtime.config,
+    const withBadRow = getEffectiveMediaRootsWithRowRoot(runtime.db, runtime.config, fakeEtcDir, [
       fakeEtcDir,
-      [fakeEtcDir, fakeAppDir],
-    );
+      fakeAppDir,
+    ]);
     expect(withBadRow).not.toContain(fakeEtcDir);
 
     // Stage completed file and run startup reconciliation -> still finalizes cleanly
@@ -781,12 +775,12 @@ describe('T01: Dynamic Library Roots & Safe Filesystem Browse', () => {
 
     const summary = await runtime.downloadManager.reconcileOnStartup();
     expect(summary.completed).toBe(1);
-    expect(
-      existsSync(path.join(moviesRoot, 'The Matrix (1999)', 'The Matrix (1999).mkv')),
-    ).toBe(true);
-    expect(
-      existsSync(path.join(moviesRoot, 'The Matrix (1999)', 'The Matrix (1999).en.srt')),
-    ).toBe(true);
+    expect(existsSync(path.join(moviesRoot, 'The Matrix (1999)', 'The Matrix (1999).mkv'))).toBe(
+      true,
+    );
+    expect(existsSync(path.join(moviesRoot, 'The Matrix (1999)', 'The Matrix (1999).en.srt'))).toBe(
+      true,
+    );
   });
 
   test('checkStorageReadiness checks CONFIG_DIR and active dynamic Library Roots without checking /', async () => {

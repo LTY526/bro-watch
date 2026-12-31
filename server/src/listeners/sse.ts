@@ -1,10 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import type { Context } from 'hono';
-import {
-  extractSessionToken,
-  getSessionUser,
-  type AuthVariables,
-} from '../auth';
+import { extractSessionToken, getSessionUser, type AuthVariables } from '../auth';
 import type { RequestOrigin, UserRole } from '../db';
 import type { AppEventMap, AppEventName, DomainEventBus } from '../events/bus';
 

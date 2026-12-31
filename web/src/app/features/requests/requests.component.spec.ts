@@ -101,7 +101,10 @@ function createRequestsHarness(options: {
   const queryParamMap$ = new BehaviorSubject(convertToParamMap({}));
 
   const mockApi: Partial<ApiService> = {
-    async get<T>(path: string, params?: Record<string, string | number | boolean | null | undefined>): Promise<T> {
+    async get<T>(
+      path: string,
+      params?: Record<string, string | number | boolean | null | undefined>,
+    ): Promise<T> {
       const normalized = (params ?? {}) as Record<string, string | number>;
       getCalls.push({ path, params: normalized });
       if (path === '/api/requests') {
@@ -215,7 +218,14 @@ describe('RequestsComponent sorting, bulk hide/unhide, and direct badge (T04)', 
       listResponder: (params) => ({
         requests: params['visibility'] === 'hidden' ? [req2] : [req1],
         pagination: { page: Number(params['page'] ?? 1), pageSize: 20, total: 25, totalPages: 2 },
-        statusCounts: { all: 25, pending: 0, active: 0, partialFailed: 0, completed: 25, declined: 0 },
+        statusCounts: {
+          all: 25,
+          pending: 0,
+          active: 0,
+          partialFailed: 0,
+          completed: 25,
+          declined: 0,
+        },
         hiddenCount: 1,
       }),
     });
@@ -323,35 +333,69 @@ describe('RequestsComponent sorting, bulk hide/unhide, and direct badge (T04)', 
       id: 102,
       title: 'Still Pending',
       status: 'pending',
-      counts: { total: 1, available: 0, downloading: 0, pending: 1, failed: 0, declined: 0, cancelled: 0 },
+      counts: {
+        total: 1,
+        available: 0,
+        downloading: 0,
+        pending: 1,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
     });
-    const hideable2 = makeRequest({ id: 103, title: 'Finished 2', status: 'declined', counts: { total: 1, available: 0, downloading: 0, pending: 0, failed: 0, declined: 1, cancelled: 0 } });
-    const hiddenCard = makeRequest({ id: 201, title: 'Archived', status: 'available', hidden: true });
+    const hideable2 = makeRequest({
+      id: 103,
+      title: 'Finished 2',
+      status: 'declined',
+      counts: {
+        total: 1,
+        available: 0,
+        downloading: 0,
+        pending: 0,
+        failed: 0,
+        declined: 1,
+        cancelled: 0,
+      },
+    });
+    const hiddenCard = makeRequest({
+      id: 201,
+      title: 'Archived',
+      status: 'available',
+      hidden: true,
+    });
 
     let hiddenRemaining = 1;
-    const { component, bulkHideCalls, bulkUnhideCalls, toastCalls, getCalls } = createRequestsHarness({
-      isAdmin: true,
-      listResponder: (params) => ({
-        requests:
-          params['visibility'] === 'hidden'
-            ? hiddenRemaining > 0
-              ? [hiddenCard]
-              : []
-            : [hideable1, activePending, hideable2],
-        pagination: { page: 1, pageSize: 20, total: 3, totalPages: 1 },
-        statusCounts: { all: 3, pending: 1, active: 0, partialFailed: 0, completed: 1, declined: 1 },
-        hiddenCount: hiddenRemaining,
-      }),
-      bulkHideResult: {
-        hiddenIds: [101],
-        skippedIds: [103],
-        hiddenCount: 2,
-      },
-      bulkUnhideResult: {
-        unhiddenIds: [201],
-        hiddenCount: 0,
-      },
-    });
+    const { component, bulkHideCalls, bulkUnhideCalls, toastCalls, getCalls } =
+      createRequestsHarness({
+        isAdmin: true,
+        listResponder: (params) => ({
+          requests:
+            params['visibility'] === 'hidden'
+              ? hiddenRemaining > 0
+                ? [hiddenCard]
+                : []
+              : [hideable1, activePending, hideable2],
+          pagination: { page: 1, pageSize: 20, total: 3, totalPages: 1 },
+          statusCounts: {
+            all: 3,
+            pending: 1,
+            active: 0,
+            partialFailed: 0,
+            completed: 1,
+            declined: 1,
+          },
+          hiddenCount: hiddenRemaining,
+        }),
+        bulkHideResult: {
+          hiddenIds: [101],
+          skippedIds: [103],
+          hiddenCount: 2,
+        },
+        bulkUnhideResult: {
+          unhiddenIds: [201],
+          hiddenCount: 0,
+        },
+      });
 
     component.ngOnInit();
     await flushMicrotasks();

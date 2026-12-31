@@ -1341,7 +1341,9 @@ export class RequestsComponent implements OnInit, OnDestroy {
     }
   }
 
-  private async refreshFocusedExternalRequestIfNeeded(currentPage: readonly RequestDTO[]): Promise<void> {
+  private async refreshFocusedExternalRequestIfNeeded(
+    currentPage: readonly RequestDTO[],
+  ): Promise<void> {
     const pinned = this.focusedExternalRequest();
     if (!pinned) return;
     if (currentPage.some((item) => item.id === pinned.id)) {
@@ -1838,9 +1840,7 @@ export class RequestsComponent implements OnInit, OnDestroy {
         void this.loadPage(this.page(), { silent: true });
       }
     } catch (err) {
-      this.toast.error(
-        err instanceof ApiError ? err.message : 'Unable to hide selected requests.',
-      );
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to hide selected requests.');
     } finally {
       this.bulkBusy.set(false);
     }

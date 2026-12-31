@@ -5,8 +5,7 @@ const SENSITIVE_QUERY_PARAM_PATTERN =
 
 const URL_CREDENTIALS_PATTERN = /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/gi;
 
-const MANIFEST_SECRET_PATH_PATTERN =
-  /(https?:\/\/[^/\s]+)\/(?:[^/\s]+\/)+manifest\.json/gi;
+const MANIFEST_SECRET_PATH_PATTERN = /(https?:\/\/[^/\s]+)\/(?:[^/\s]+\/)+manifest\.json/gi;
 
 const MEDIABROWSER_TOKEN_PATTERN = /(MediaBrowser\s+[^"'\r\n]*?\bToken=")([^"]+)(")/gi;
 

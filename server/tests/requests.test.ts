@@ -1,12 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SESSION_COOKIE_NAME } from '../src/auth';
@@ -270,7 +263,12 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         jellyfinUrl: 'http://jellyfin.local:8096',
         jellyfinApiKey: 'jf-key-secret-123',
         libraryRoots: [
-          { id: 'movies', label: 'Movies', containerPath: moviesRoot, jellyfinPath: '/data/movies' },
+          {
+            id: 'movies',
+            label: 'Movies',
+            containerPath: moviesRoot,
+            jellyfinPath: '/data/movies',
+          },
           { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/data/tv' },
         ],
       }),
@@ -452,9 +450,7 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         jellyfinEnabled: true,
         jellyfinUrl: 'http://jellyfin.local:8096',
         jellyfinApiKey: 'jf-secret-token',
-        libraryRoots: [
-          { id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/mnt/tv' },
-        ],
+        libraryRoots: [{ id: 'tv', label: 'TV', containerPath: tvRoot, jellyfinPath: '/mnt/tv' }],
       }),
     });
 
@@ -881,7 +877,9 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
     // Parent must roll up to `failed` (all non-cancelled/non-declined items failed, 0 available/pending/downloading)
     const afterFail = (
-      (await (await app.request(`/api/requests/${created.id}`, { headers: { Cookie: aliceCookie } })).json()) as {
+      (await (
+        await app.request(`/api/requests/${created.id}`, { headers: { Cookie: aliceCookie } })
+      ).json()) as {
         request: RequestDTO;
       }
     ).request;
@@ -1010,7 +1008,10 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     const dl1 = downloadManager.getDownload(queuedDownloads[0]!.id)!;
     const dl2 = downloadManager.getDownload(queuedDownloads[1]!.id)!;
     mkdirSync(dl1.stagingDir, { recursive: true });
-    writeFileSync(path.join(dl1.stagingDir, path.basename(dl1.destinationPath)), makeMkvBuffer(4096));
+    writeFileSync(
+      path.join(dl1.stagingDir, path.basename(dl1.destinationPath)),
+      makeMkvBuffer(4096),
+    );
     adapter.tasks.get(dl1.aria2Gid!)!.status = 'complete';
     await downloadManager.pollOnce();
 
@@ -1045,9 +1046,9 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
     // Startup reconcile keeps cancelled status intact (does not flip back to available)
     const reconcile = reconcileRequestsOnStartup(db);
     expect(reconcile.repaired).toBe(0);
-    expect(recomputeRequestSummary(db, seriesReq.id, Date.now(), { onlyIfChanged: true })!.status).toBe(
-      'cancelled',
-    );
+    expect(
+      recomputeRequestSummary(db, seriesReq.id, Date.now(), { onlyIfChanged: true })!.status,
+    ).toBe('cancelled');
   });
 
   test('enforces strict RBAC, cross-user overlap indicators for admins, and zero secret/path leakage in user DTOs & SSE', async () => {
@@ -1095,7 +1096,8 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
     // Normal user RBAC checks: cannot read Bob's request or call admin endpoints
     expect(
-      (await app.request(`/api/requests/${bobReq.id}`, { headers: { Cookie: aliceCookie } })).status,
+      (await app.request(`/api/requests/${bobReq.id}`, { headers: { Cookie: aliceCookie } }))
+        .status,
     ).toBe(403);
     expect(
       (
@@ -1355,8 +1357,18 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       if (parsed.pathname === '/Library/VirtualFolders') {
         return new Response(
           JSON.stringify([
-            { ItemId: 'lib-movies', Name: 'Movies', CollectionType: 'movies', Locations: ['/movies'] },
-            { ItemId: 'lib-private', Name: 'Private', CollectionType: 'movies', Locations: ['/private'] },
+            {
+              ItemId: 'lib-movies',
+              Name: 'Movies',
+              CollectionType: 'movies',
+              Locations: ['/movies'],
+            },
+            {
+              ItemId: 'lib-private',
+              Name: 'Private',
+              CollectionType: 'movies',
+              Locations: ['/private'],
+            },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -1572,15 +1584,69 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       status: RequestRow['status'];
       createdAt: number;
     }> = [
-      { userId: aliceId, imdbId: 'tt9000001', title: 'Alice Pending 1', status: 'pending', createdAt: 1001 },
-      { userId: aliceId, imdbId: 'tt9000002', title: 'Alice Downloading', status: 'downloading', createdAt: 1002 },
-      { userId: aliceId, imdbId: 'tt9000003', title: 'Alice Partial', status: 'partial', createdAt: 1003 },
-      { userId: aliceId, imdbId: 'tt9000004', title: 'Alice Available', status: 'available', createdAt: 1004 },
-      { userId: aliceId, imdbId: 'tt9000005', title: 'Alice Declined', status: 'declined', createdAt: 1005 },
-      { userId: bobId, imdbId: 'tt9000006', title: 'Bob Pending 1', status: 'pending', createdAt: 1006 },
-      { userId: bobId, imdbId: 'tt9000007', title: 'Bob Pending 2', status: 'pending', createdAt: 1007 },
-      { userId: bobId, imdbId: 'tt9000008', title: 'Bob Failed', status: 'failed', createdAt: 1008 },
-      { userId: bobId, imdbId: 'tt9000009', title: 'Bob Cancelled', status: 'cancelled', createdAt: 1009 },
+      {
+        userId: aliceId,
+        imdbId: 'tt9000001',
+        title: 'Alice Pending 1',
+        status: 'pending',
+        createdAt: 1001,
+      },
+      {
+        userId: aliceId,
+        imdbId: 'tt9000002',
+        title: 'Alice Downloading',
+        status: 'downloading',
+        createdAt: 1002,
+      },
+      {
+        userId: aliceId,
+        imdbId: 'tt9000003',
+        title: 'Alice Partial',
+        status: 'partial',
+        createdAt: 1003,
+      },
+      {
+        userId: aliceId,
+        imdbId: 'tt9000004',
+        title: 'Alice Available',
+        status: 'available',
+        createdAt: 1004,
+      },
+      {
+        userId: aliceId,
+        imdbId: 'tt9000005',
+        title: 'Alice Declined',
+        status: 'declined',
+        createdAt: 1005,
+      },
+      {
+        userId: bobId,
+        imdbId: 'tt9000006',
+        title: 'Bob Pending 1',
+        status: 'pending',
+        createdAt: 1006,
+      },
+      {
+        userId: bobId,
+        imdbId: 'tt9000007',
+        title: 'Bob Pending 2',
+        status: 'pending',
+        createdAt: 1007,
+      },
+      {
+        userId: bobId,
+        imdbId: 'tt9000008',
+        title: 'Bob Failed',
+        status: 'failed',
+        createdAt: 1008,
+      },
+      {
+        userId: bobId,
+        imdbId: 'tt9000009',
+        title: 'Bob Cancelled',
+        status: 'cancelled',
+        createdAt: 1009,
+      },
     ];
 
     for (const spec of seedSpecs) {
@@ -1650,7 +1716,10 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         headers: { Cookie: adminCookie },
       })
     ).json()) as PaginatedRequestsResponse;
-    expect(pendingFiltered.requests.map((r) => r.title)).toEqual(['Bob Pending 2', 'Bob Pending 1']);
+    expect(pendingFiltered.requests.map((r) => r.title)).toEqual([
+      'Bob Pending 2',
+      'Bob Pending 1',
+    ]);
     expect(pendingFiltered.pagination).toEqual({ page: 1, pageSize: 2, total: 3, totalPages: 2 });
     expect(pendingFiltered.statusCounts).toEqual({
       all: 9,
@@ -1666,8 +1735,16 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         headers: { Cookie: adminCookie },
       })
     ).json()) as PaginatedRequestsResponse;
-    expect(partialFailedFiltered.requests.map((r) => r.title)).toEqual(['Bob Failed', 'Alice Partial']);
-    expect(partialFailedFiltered.pagination).toEqual({ page: 1, pageSize: 10, total: 2, totalPages: 1 });
+    expect(partialFailedFiltered.requests.map((r) => r.title)).toEqual([
+      'Bob Failed',
+      'Alice Partial',
+    ]);
+    expect(partialFailedFiltered.pagination).toEqual({
+      page: 1,
+      pageSize: 10,
+      total: 2,
+      totalPages: 1,
+    });
 
     // 5) Strict user isolation on requests, pagination.total, totalPages, and statusCounts
     const alicePage = (await (
@@ -1931,9 +2008,7 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
         body: JSON.stringify({
-          dispositions: [
-            { requestItemId: partialSeries.items[0]!.id, action: 'external' },
-          ],
+          dispositions: [{ requestItemId: partialSeries.items[0]!.id, action: 'external' }],
         }),
       });
       expect(fulfillEp1.status).toBe(200);
@@ -2068,7 +2143,14 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         await app.request('/api/requests', { headers: { Cookie: aliceCookie } })
       ).json()) as {
         requests: RequestDTO[];
-        statusCounts: { all: number; pending: number; active: number; partialFailed: number; completed: number; declined: number };
+        statusCounts: {
+          all: number;
+          pending: number;
+          active: number;
+          partialFailed: number;
+          completed: number;
+          declined: number;
+        };
         hiddenCount: number;
       };
       expect(aliceActive.requests.map((r) => r.id).sort((a, b) => a - b)).toEqual(
@@ -2091,7 +2173,14 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         })
       ).json()) as {
         requests: RequestDTO[];
-        statusCounts: { all: number; pending: number; active: number; partialFailed: number; completed: number; declined: number };
+        statusCounts: {
+          all: number;
+          pending: number;
+          active: number;
+          partialFailed: number;
+          completed: number;
+          declined: number;
+        };
         hiddenCount: number;
       };
       expect(aliceHidden.requests.map((r) => r.id)).toEqual([availMovie.id, partialSeries.id]);
@@ -2278,7 +2367,8 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
       ).queuedDownloads[0]!.id;
       const firstGid = adapter.addedInputs[adapter.addedInputs.length - 1]!.gid;
       adapter.tasks.get(firstGid)!.status = 'error';
-      adapter.tasks.get(firstGid)!.errorMessage = 'The response status is not successful. status=404';
+      adapter.tasks.get(firstGid)!.errorMessage =
+        'The response status is not successful. status=404';
       await runtime.downloadManager.pollOnce();
 
       expect(
@@ -2379,13 +2469,11 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         { userId: aliceId, requestId: declinedMovie.id, hidden: false, hiddenCount: 0 },
       ]);
 
-      const activeDlId = (
-        db
-          .query<Pick<DownloadRow, 'id'>, [number]>(
-            'SELECT id FROM downloads WHERE request_id = ? ORDER BY id DESC LIMIT 1',
-          )
-          .get(bobOverlapReq.id)!
-      ).id;
+      const activeDlId = db
+        .query<Pick<DownloadRow, 'id'>, [number]>(
+          'SELECT id FROM downloads WHERE request_id = ? ORDER BY id DESC LIMIT 1',
+        )
+        .get(bobOverlapReq.id)!.id;
       db.query(
         'INSERT INTO user_hidden_requests (user_id, request_id, hidden_at) VALUES (?, ?, ?)',
       ).run(aliceId, overlapReq.id, Date.now());
@@ -2416,7 +2504,7 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
   test('T21: GET /api/requests supports all sortBy/sortDir keys, pagination stability, NULLS LAST fulfilledAt, NOCASE, workflow status rank, hidden default createdAt DESC, and RBAC/visibility guards', async () => {
     const adapter = new MockDownloaderAdapter();
-    const { runtime, adminCookie, aliceCookie, bobCookie, aliceId, bobId } = await setupRuntime({
+    const { runtime, adminCookie, aliceCookie, aliceId, bobId } = await setupRuntime({
       adapter,
     });
     const { app, db } = runtime;
@@ -2544,16 +2632,20 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
 
     // Validation & RBAC guards
     expect(
-      (await app.request('/api/requests?sortBy=bogus', { headers: { Cookie: adminCookie } })).status,
+      (await app.request('/api/requests?sortBy=bogus', { headers: { Cookie: adminCookie } }))
+        .status,
     ).toBe(400);
     expect(
-      (await app.request('/api/requests?sortDir=sideways', { headers: { Cookie: adminCookie } })).status,
+      (await app.request('/api/requests?sortDir=sideways', { headers: { Cookie: adminCookie } }))
+        .status,
     ).toBe(400);
     expect(
-      (await app.request('/api/requests?sortBy=username', { headers: { Cookie: aliceCookie } })).status,
+      (await app.request('/api/requests?sortBy=username', { headers: { Cookie: aliceCookie } }))
+        .status,
     ).toBe(403);
     expect(
-      (await app.request('/api/requests?sortBy=hiddenAt', { headers: { Cookie: adminCookie } })).status,
+      (await app.request('/api/requests?sortBy=hiddenAt', { headers: { Cookie: adminCookie } }))
+        .status,
     ).toBe(400);
 
     // Default active sort: createdAt DESC, r.id DESC (and DTO has origin + fulfilledAt)
@@ -2729,7 +2821,11 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
           await app.request('/api/requests', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
-            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000001', title: 'Alice Done 1' }),
+            body: JSON.stringify({
+              mediaType: 'movie',
+              imdbId: 'tt4000001',
+              title: 'Alice Done 1',
+            }),
           })
         ).json()) as { request: RequestDTO }
       ).request;
@@ -2738,7 +2834,11 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
           await app.request('/api/requests', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
-            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000002', title: 'Alice Done 2' }),
+            body: JSON.stringify({
+              mediaType: 'movie',
+              imdbId: 'tt4000002',
+              title: 'Alice Done 2',
+            }),
           })
         ).json()) as { request: RequestDTO }
       ).request;
@@ -2747,7 +2847,11 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
           await app.request('/api/requests', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
-            body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt4000003', title: 'Alice Pending' }),
+            body: JSON.stringify({
+              mediaType: 'movie',
+              imdbId: 'tt4000003',
+              title: 'Alice Pending',
+            }),
           })
         ).json()) as { request: RequestDTO }
       ).request;
@@ -2803,7 +2907,14 @@ describe('T05: Requests Workflow, Atomic Fulfillment & Authoritative Rollups', (
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
         body: JSON.stringify({
-          requestIds: [aliceDone1.id, aliceDone1.id, aliceDone2.id, alicePending.id, bobDone.id, 999999],
+          requestIds: [
+            aliceDone1.id,
+            aliceDone1.id,
+            aliceDone2.id,
+            alicePending.id,
+            bobDone.id,
+            999999,
+          ],
         }),
       });
       expect(bulkHideRes.status).toBe(200);

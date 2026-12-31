@@ -316,12 +316,7 @@ describe('T04: NotificationDigestService, DST scheduling, suppression, captured-
     expect(job1Second.id).toBe(job1.id);
     expect(job1Second.next_run_at).toBe(t0 + 4 * HOUR);
 
-    const userJob = runtime.notificationDigestService.scheduleBucket(
-      'email',
-      'user:3',
-      'user',
-      t0,
-    );
+    const userJob = runtime.notificationDigestService.scheduleBucket('email', 'user:3', 'user', t0);
     expect(userJob.next_run_at).toBe(Date.UTC(2026, 5, 15, 15, 0, 0));
 
     env.setNow(t0 + 1 * HOUR);
@@ -787,7 +782,12 @@ describe('T04: NotificationDigestService, DST scheduling, suppression, captured-
        ) VALUES (?, 'webhook', ?, 'https://hooks.example.test/alice', NULL, NULL, 'request_resolved', ?, 'pending', NULL, ?, NULL)`,
     ).run(bucketKey, env.aliceId, payloadJson, t0);
 
-    const emailJob = runtime.notificationDigestService.scheduleBucket('email', bucketKey, 'user', t0);
+    const emailJob = runtime.notificationDigestService.scheduleBucket(
+      'email',
+      bucketKey,
+      'user',
+      t0,
+    );
     const webhookJob = runtime.notificationDigestService.scheduleBucket(
       'webhook',
       bucketKey,
@@ -877,7 +877,11 @@ describe('T04: NotificationDigestService, DST scheduling, suppression, captured-
     await runtime.outboxWorker.drain();
     expect(sentEmails).toHaveLength(0);
     expect(
-      db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM notifications WHERE category = 'download_failed'").get()!.c,
+      db
+        .query<{ c: number }, []>(
+          "SELECT COUNT(*) AS c FROM notifications WHERE category = 'download_failed'",
+        )
+        .get()!.c,
     ).toBe(0);
 
     const enableRes = await app.request('/api/settings', {

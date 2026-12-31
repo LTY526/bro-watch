@@ -12,6 +12,8 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  type Dirent,
+  type Stats,
 } from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -267,9 +269,7 @@ export function canonicalizePathPreservingMissingSuffix(
     if (parent === current) {
       return {
         canonicalPath:
-          missingSegments.length > 0
-            ? path.join(current, ...missingSegments.reverse())
-            : current,
+          missingSegments.length > 0 ? path.join(current, ...missingSegments.reverse()) : current,
         hasDanglingSymlink: false,
         symlinkResolvedToRoot: false,
       };
@@ -331,7 +331,11 @@ export function validateLibraryRootPath(options: ValidateLibraryRootOptions): st
   }
   const trimmed = containerPath.trim();
   if (trimmed.includes('\0') || trimmed.includes('\\')) {
-    throw new FilesystemError('INVALID_PATH', 'Library root path contains forbidden characters', 400);
+    throw new FilesystemError(
+      'INVALID_PATH',
+      'Library root path contains forbidden characters',
+      400,
+    );
   }
   if (!path.isAbsolute(trimmed)) {
     throw new FilesystemError('INVALID_PATH', 'Library root path must be absolute', 400);
@@ -412,7 +416,9 @@ export function validateLibraryRootPath(options: ValidateLibraryRootOptions): st
 function readStoredLibraryRootPaths(db: Database): string[] {
   try {
     const row = db
-      .query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE key = 'libraryRoots'")
+      .query<{ value_json: string }, []>(
+        "SELECT value_json FROM settings WHERE key = 'libraryRoots'",
+      )
       .get();
     if (!row) return [];
     const parsed: unknown = JSON.parse(row.value_json);
@@ -534,7 +540,10 @@ export function getCanonicalMediaRoots(mediaRoots: readonly string[]): string[] 
   return resolved;
 }
 
-function findMostSpecificRoot(canonicalTarget: string, canonicalRoots: readonly string[]): string | null {
+function findMostSpecificRoot(
+  canonicalTarget: string,
+  canonicalRoots: readonly string[],
+): string | null {
   let matched: string | null = null;
   for (const root of canonicalRoots) {
     if (isWithinRoot(canonicalTarget, root)) {
@@ -596,7 +605,11 @@ export function resolveSafeMediaPath(
   if (options.rejectSymlinkLeaf) {
     const leafLstat = safeLstat(normalized);
     if (leafLstat?.isSymbolicLink()) {
-      throw new FilesystemError('SYMLINK_ESCAPE', 'Symbolic links are not allowed at destination', 403);
+      throw new FilesystemError(
+        'SYMLINK_ESCAPE',
+        'Symbolic links are not allowed at destination',
+        403,
+      );
     }
   }
 
@@ -608,7 +621,11 @@ export function resolveSafeMediaPath(
   if (options.rejectSymlinkLeaf) {
     const canonicalLeafLstat = safeLstat(canonicalPath);
     if (canonicalLeafLstat?.isSymbolicLink()) {
-      throw new FilesystemError('SYMLINK_ESCAPE', 'Symbolic links are not allowed at destination', 403);
+      throw new FilesystemError(
+        'SYMLINK_ESCAPE',
+        'Symbolic links are not allowed at destination',
+        403,
+      );
     }
   }
 
@@ -720,7 +737,10 @@ function clampFilenameWithExtension(base: string, ext: string, fallbackBase = 'm
 
   // Re-check after prefixing '_' for reserved names
   if (Buffer.byteLength(cleanBase, 'utf8') > maxBaseBytes) {
-    cleanBase = clampUtf8Bytes(cleanBase, maxBaseBytes).replace(/[.\s]+$/, '').trim() || fallbackBase;
+    cleanBase =
+      clampUtf8Bytes(cleanBase, maxBaseBytes)
+        .replace(/[.\s]+$/, '')
+        .trim() || fallbackBase;
   }
 
   return `${cleanBase}${safeExt}`;
@@ -927,7 +947,10 @@ function buildSuffixedPath(fullPath: string, counter: number): string {
   const suffixBytes = Buffer.byteLength(suffix, 'utf8');
   const extBytes = Buffer.byteLength(ext, 'utf8');
   const maxBaseBytes = Math.max(1, MAX_COMPONENT_UTF8_BYTES - extBytes - suffixBytes);
-  const clampedBase = clampUtf8Bytes(base, maxBaseBytes).replace(/[.\s]+$/, '').trim() || 'media';
+  const clampedBase =
+    clampUtf8Bytes(base, maxBaseBytes)
+      .replace(/[.\s]+$/, '')
+      .trim() || 'media';
   return path.join(dir, `${clampedBase}${suffix}${ext}`);
 }
 
@@ -965,12 +988,9 @@ export function checkDestinationCollision(
   }
 
   if (policy === 'error') {
-    throw new FilesystemError(
-      'DESTINATION_EXISTS',
-      'Destination file already exists',
-      409,
-      { destinationPath: fullPath },
-    );
+    throw new FilesystemError('DESTINATION_EXISTS', 'Destination file already exists', 409, {
+      destinationPath: fullPath,
+    });
   }
 
   for (let i = 1; i <= 9999; i++) {
@@ -1147,9 +1167,14 @@ export function moveStagedFileSafely(options: MoveStagedFileOptions): MoveStaged
             continue;
           }
           if (getErrCode(copyErr) === 'EEXIST') {
-            throw new FilesystemError('DESTINATION_EXISTS', 'Destination file already exists', 409, {
-              destinationPath: targetPath,
-            });
+            throw new FilesystemError(
+              'DESTINATION_EXISTS',
+              'Destination file already exists',
+              409,
+              {
+                destinationPath: targetPath,
+              },
+            );
           }
           throw copyErr;
         }
@@ -1257,7 +1282,7 @@ export function browseMediaDir(
       continue;
     }
 
-    let targetStat;
+    let targetStat: Stats;
     try {
       targetStat = statSync(verifiedEntry.resolvedPath);
     } catch {
@@ -1357,7 +1382,7 @@ export function browseFilesystemDir(
     throw new FilesystemError('NOT_FOUND', 'Directory does not exist', 404);
   }
 
-  let dirStat;
+  let dirStat: Stats;
   try {
     dirStat = statSync(canonicalPath);
   } catch {
@@ -1367,7 +1392,7 @@ export function browseFilesystemDir(
     throw new FilesystemError('NOT_A_DIRECTORY', 'Requested path is not a directory', 400);
   }
 
-  let rawEntries;
+  let rawEntries: Dirent[];
   try {
     rawEntries = readdirSync(canonicalPath, { withFileTypes: true });
   } catch {
@@ -1404,7 +1429,7 @@ export function browseFilesystemDir(
       continue;
     }
 
-    let targetStat;
+    let targetStat: Stats;
     try {
       targetStat = statSync(realEntryPath);
     } catch {
@@ -1475,7 +1500,10 @@ export function createMediaDir(
   }
 
   const resolvedParent = resolveSafeMediaPath(parentPath, mediaRoots);
-  if (!existsSync(resolvedParent.resolvedPath) || !statSync(resolvedParent.resolvedPath).isDirectory()) {
+  if (
+    !existsSync(resolvedParent.resolvedPath) ||
+    !statSync(resolvedParent.resolvedPath).isDirectory()
+  ) {
     throw new FilesystemError('NOT_FOUND', 'Parent directory does not exist', 404);
   }
 

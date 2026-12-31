@@ -7,21 +7,9 @@ export type SessionClientType = 'web' | 'mobile';
 export type MediaType = 'movie' | 'series';
 export type RequestOrigin = 'request' | 'direct';
 export type RequestStatus =
-  | 'pending'
-  | 'downloading'
-  | 'available'
-  | 'partial'
-  | 'failed'
-  | 'declined'
-  | 'cancelled';
+  'pending' | 'downloading' | 'available' | 'partial' | 'failed' | 'declined' | 'cancelled';
 export type RequestItemStatus =
-  | 'pending'
-  | 'queued'
-  | 'downloading'
-  | 'available'
-  | 'failed'
-  | 'declined'
-  | 'cancelled';
+  'pending' | 'queued' | 'downloading' | 'available' | 'failed' | 'declined' | 'cancelled';
 export type FulfillmentMode = 'download' | 'external' | 'mixed';
 export type FulfillmentMethod = 'download' | 'external';
 export type DownloadStatus =
@@ -36,11 +24,7 @@ export type DownloadStatus =
 export type CollisionPolicy = 'error' | 'suffix' | 'overwrite';
 export type EventJobStatus = 'pending' | 'running' | 'completed' | 'failed' | 'dead';
 export type CreditLedgerReason =
-  | 'initial_grant'
-  | 'daily_refill'
-  | 'request_spend'
-  | 'request_refund'
-  | 'admin_adjust';
+  'initial_grant' | 'daily_refill' | 'request_spend' | 'request_refund' | 'admin_adjust';
 export type NotificationChannel = 'email';
 export type NotificationCategory = 'request_created' | 'request_resolved' | 'download_failed';
 export type NotificationDeliveryStatus = 'pending' | 'sent' | 'suppressed';
@@ -808,9 +792,7 @@ export function runMigrations(db: Database, options: RunMigrationsOptions = {}):
   const appliedVersions = new Set<number>();
 
   if (hasMigrationsTable) {
-    const rows = db
-      .query<{ version: number }, []>('SELECT version FROM schema_migrations')
-      .all();
+    const rows = db.query<{ version: number }, []>('SELECT version FROM schema_migrations').all();
     for (const row of rows) {
       appliedVersions.add(row.version);
     }
@@ -823,8 +805,7 @@ export function runMigrations(db: Database, options: RunMigrationsOptions = {}):
 
   const isFileDb = Boolean(options.dbPath && options.dbPath !== ':memory:');
   if (isFileDb && existingTables.length > 0) {
-    const backupDir =
-      options.backupDir ?? path.join(path.dirname(options.dbPath!), 'backups');
+    const backupDir = options.backupDir ?? path.join(path.dirname(options.dbPath!), 'backups');
     const targetVersion = pending[pending.length - 1]!.version;
     const stamp = Date.now();
     const suffix = Math.random().toString(16).slice(2, 8);
@@ -847,9 +828,11 @@ export function runMigrations(db: Database, options: RunMigrationsOptions = {}):
   for (const migration of pending) {
     withImmediateTx(db, () => {
       migration.up(db);
-      db.query(
-        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-      ).run(migration.version, migration.name, Date.now());
+      db.query('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        migration.version,
+        migration.name,
+        Date.now(),
+      );
     });
     appliedNow.push(migration.version);
   }

@@ -372,10 +372,12 @@ describe('T01: FulfillmentProviderRegistry, Dynamic Provider APIs, Bidirectional
 
     // Legacy GET /api/settings reflects update
     const legacySettings = (
-      (await (
-        await app.request('/api/settings', { headers: { Cookie: adminCookie } })
-      ).json()) as {
-        settings: { hasAIOStreamsUrl: boolean; aiostreamsHostHint: string | null; cachedOnlyDefault: boolean };
+      (await (await app.request('/api/settings', { headers: { Cookie: adminCookie } })).json()) as {
+        settings: {
+          hasAIOStreamsUrl: boolean;
+          aiostreamsHostHint: string | null;
+          cachedOnlyDefault: boolean;
+        };
       }
     ).settings;
     expect(legacySettings.hasAIOStreamsUrl).toBe(true);
@@ -522,7 +524,9 @@ describe('T01: FulfillmentProviderRegistry, Dynamic Provider APIs, Bidirectional
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
       body: JSON.stringify({
-        config: { manifestUrl: 'https://addon.example/bad-manifest/super-secret-key-42/manifest.json' },
+        config: {
+          manifestUrl: 'https://addon.example/bad-manifest/super-secret-key-42/manifest.json',
+        },
       }),
     });
     expect(badAio.status).toBe(200);

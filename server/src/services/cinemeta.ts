@@ -259,7 +259,12 @@ function sanitizeHttpUrl(raw: unknown): string | null {
 
 function extractYear(releaseInfo: unknown, yearField: unknown): string | null {
   for (const candidate of [releaseInfo, yearField]) {
-    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1880 && candidate <= 2100) {
+    if (
+      typeof candidate === 'number' &&
+      Number.isInteger(candidate) &&
+      candidate >= 1880 &&
+      candidate <= 2100
+    ) {
       return String(candidate);
     }
     if (typeof candidate === 'string') {
@@ -310,7 +315,10 @@ function normalizeOptionalString(value: unknown): string | null {
 
 function normalizeDisplayText(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = value
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   return cleaned.length > 0 ? cleaned : null;
 }
 
@@ -385,7 +393,10 @@ function extractCreditsList(
   return result;
 }
 
-function normalizeReleasedDate(rawReleased: unknown, rawFirstAired: unknown): {
+function normalizeReleasedDate(
+  rawReleased: unknown,
+  rawFirstAired: unknown,
+): {
   released: string | null;
   releasedMs: number | null;
 } {
@@ -414,14 +425,22 @@ async function readResponseTextWithLimit(response: Response, maxBytes: number): 
       } catch {
         // Ignore cancellation error
       }
-      throw new CatalogError(502, 'UPSTREAM_ERROR', 'Catalog upstream response exceeded size limit');
+      throw new CatalogError(
+        502,
+        'UPSTREAM_ERROR',
+        'Catalog upstream response exceeded size limit',
+      );
     }
   }
 
   if (!response.body) {
     const buf = await response.arrayBuffer();
     if (buf.byteLength > maxBytes) {
-      throw new CatalogError(502, 'UPSTREAM_ERROR', 'Catalog upstream response exceeded size limit');
+      throw new CatalogError(
+        502,
+        'UPSTREAM_ERROR',
+        'Catalog upstream response exceeded size limit',
+      );
     }
     return new TextDecoder().decode(buf);
   }
@@ -442,7 +461,11 @@ async function readResponseTextWithLimit(response: Response, maxBytes: number): 
         } catch {
           // Ignore cancellation error
         }
-        throw new CatalogError(502, 'UPSTREAM_ERROR', 'Catalog upstream response exceeded size limit');
+        throw new CatalogError(
+          502,
+          'UPSTREAM_ERROR',
+          'Catalog upstream response exceeded size limit',
+        );
       }
       chunks.push(value);
     }
@@ -481,10 +504,12 @@ export class CinemetaService {
     this.baseUrl = `${parsedBase.origin}${parsedBase.pathname.replace(/\/+$/, '')}`;
     this.fetchFn = options.fetchFn ?? fetch;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CINEMETA_CACHE_TTL_MS;
-    this.manifestCacheTtlMs =
-      options.manifestCacheTtlMs ?? DEFAULT_CINEMETA_MANIFEST_CACHE_TTL_MS;
+    this.manifestCacheTtlMs = options.manifestCacheTtlMs ?? DEFAULT_CINEMETA_MANIFEST_CACHE_TTL_MS;
     this.browseCacheTtlMs = options.browseCacheTtlMs ?? DEFAULT_CINEMETA_BROWSE_CACHE_TTL_MS;
-    this.maxCacheEntries = Math.max(1, options.maxCacheEntries ?? DEFAULT_CINEMETA_MAX_CACHE_ENTRIES);
+    this.maxCacheEntries = Math.max(
+      1,
+      options.maxCacheEntries ?? DEFAULT_CINEMETA_MAX_CACHE_ENTRIES,
+    );
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CINEMETA_TIMEOUT_MS;
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_CINEMETA_MAX_RESPONSE_BYTES;
     this.now = options.now ?? (() => Date.now());
@@ -666,7 +691,10 @@ export class CinemetaService {
     return cards;
   }
 
-  private async fetchCatalogSlice(mediaType: CatalogMediaType, query: string): Promise<CatalogSearchCard[]> {
+  private async fetchCatalogSlice(
+    mediaType: CatalogMediaType,
+    query: string,
+  ): Promise<CatalogSearchCard[]> {
     const encoded = encodeURIComponent(query);
     const url = `${this.baseUrl}/catalog/${mediaType}/top/search=${encoded}.json`;
     const payload = (await this.fetchJson(url)) as { metas?: unknown };
@@ -710,8 +738,8 @@ export class CinemetaService {
       seen.add(key);
 
       const extras = Array.isArray(raw.extra)
-        ? (raw.extra.filter(
-            (item): item is RawCinemetaManifestExtra => Boolean(item && typeof item === 'object'),
+        ? (raw.extra.filter((item): item is RawCinemetaManifestExtra =>
+            Boolean(item && typeof item === 'object'),
           ) as RawCinemetaManifestExtra[])
         : [];
       const genreExtra = extras.find((item) => item.name === 'genre');
@@ -728,9 +756,7 @@ export class CinemetaService {
       const genres = genresFromExtra.length > 0 ? genresFromExtra : normalizeStringList(raw.genres);
 
       const requiresGenre =
-        rawId === 'year' ||
-        genreExtra?.isRequired === true ||
-        extraRequired.includes('genre');
+        rawId === 'year' || genreExtra?.isRequired === true || extraRequired.includes('genre');
 
       const supportsSkip = skipExtra !== undefined || extraSupported.includes('skip');
 
@@ -910,7 +936,10 @@ export class CinemetaService {
     return result;
   }
 
-  async searchCatalog(rawQuery: string, type: CatalogSearchType = 'all'): Promise<CatalogSearchCard[]> {
+  async searchCatalog(
+    rawQuery: string,
+    type: CatalogSearchType = 'all',
+  ): Promise<CatalogSearchCard[]> {
     const query = rawQuery.trim();
     if (!query) {
       throw new CatalogError(400, 'INVALID_QUERY', 'Search query is required');
@@ -977,7 +1006,12 @@ export class CinemetaService {
 
     const url = `${this.baseUrl}/meta/${type}/${id}.json`;
     const payload = (await this.fetchJson(url)) as { meta?: unknown };
-    if (!payload || typeof payload !== 'object' || !payload.meta || typeof payload.meta !== 'object') {
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      !payload.meta ||
+      typeof payload.meta !== 'object'
+    ) {
       throw new CatalogError(404, 'NOT_FOUND', 'Catalog title not found');
     }
 
@@ -1004,7 +1038,11 @@ export class CinemetaService {
       country: normalizeCountry(raw.country),
       awards: normalizeDisplayText(raw.awards),
       cast: extractCreditsList([raw.cast], raw.links, CAST_LINK_CATEGORIES),
-      directors: extractCreditsList([raw.director, raw.directors], raw.links, DIRECTOR_LINK_CATEGORIES),
+      directors: extractCreditsList(
+        [raw.director, raw.directors],
+        raw.links,
+        DIRECTOR_LINK_CATEGORIES,
+      ),
       writers: extractCreditsList([raw.writer, raw.writers], raw.links, WRITER_LINK_CATEGORIES),
     };
 
@@ -1029,10 +1067,7 @@ export class CinemetaService {
     }
 
     const currentMs = this.now();
-    const episodeMap = new Map<
-      string,
-      { dto: CatalogEpisodeDTO; richness: number }
-    >();
+    const episodeMap = new Map<string, { dto: CatalogEpisodeDTO; richness: number }>();
 
     for (const entry of rawVideos) {
       if (!entry || typeof entry !== 'object') continue;
@@ -1062,10 +1097,7 @@ export class CinemetaService {
       };
 
       const richness =
-        (explicitTitle ? 4 : 0) +
-        (overview ? 2 : 0) +
-        (thumbnailUrl ? 2 : 0) +
-        (released ? 2 : 0);
+        (explicitTitle ? 4 : 0) + (overview ? 2 : 0) + (thumbnailUrl ? 2 : 0) + (released ? 2 : 0);
 
       const key = `${season}:${episode}`;
       const existing = episodeMap.get(key);

@@ -195,10 +195,7 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
 
     const parsed = createUserSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid user payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid user payload' }, 400);
     }
 
     const passwordHash = await hashPassword(parsed.data.password);
@@ -254,10 +251,7 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
 
     const parsed = updateUserSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid update payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid update payload' }, 400);
     }
 
     const nextPasswordHash =
@@ -288,9 +282,12 @@ export function createUsersRouter(deps: UsersRouterDeps): Hono<{ Variables: Auth
         }
       }
 
-      db.query(
-        'UPDATE users SET role = ?, password_hash = ?, updated_at = ? WHERE id = ?',
-      ).run(nextRole, nextPasswordHash ?? target.password_hash, now, targetId);
+      db.query('UPDATE users SET role = ?, password_hash = ?, updated_at = ? WHERE id = ?').run(
+        nextRole,
+        nextPasswordHash ?? target.password_hash,
+        now,
+        targetId,
+      );
 
       const shouldRevoke = roleChanged || passwordChanged;
       if (shouldRevoke) {

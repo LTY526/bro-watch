@@ -277,9 +277,9 @@ describe('T03: /api/me/notification-targets CRUD, 5-per-channel cap, and RBAC', 
       body: JSON.stringify({ receiveAdminAlerts: false }),
     });
     expect(adminPatchRes.status).toBe(200);
-    expect(((await adminPatchRes.json()) as { target: NotificationTargetDTO }).target.receiveAdminAlerts).toBe(
-      false,
-    );
+    expect(
+      ((await adminPatchRes.json()) as { target: NotificationTargetDTO }).target.receiveAdminAlerts,
+    ).toBe(false);
   });
 
   test('propagates emailEnabled on GET /api/me/notification-targets while keeping CRUD routes valid when disabled', async () => {

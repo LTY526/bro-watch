@@ -43,8 +43,7 @@ function parseJsonObject(raw: string): Record<string, unknown> {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
-  } catch {
-  }
+  } catch {}
   return {};
 }
 
@@ -207,10 +206,7 @@ export class NotificationDigestService {
     });
   }
 
-  recalculatePendingJobs(
-    changed?: DigestSettingsChangeSet,
-    nowOverride?: number,
-  ): number {
+  recalculatePendingJobs(changed?: DigestSettingsChangeSet, nowOverride?: number): number {
     const now = nowOverride ?? this.now();
 
     return withImmediateTx(this.db, () => {

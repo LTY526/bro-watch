@@ -251,9 +251,7 @@ export class SmtpEmailProvider implements IEmailProvider {
           filename: att.filename,
           content: att.content,
           contentType: att.contentType,
-          ...(att.contentId
-            ? { cid: att.contentId, contentDisposition: 'inline' as const }
-            : {}),
+          ...(att.contentId ? { cid: att.contentId, contentDisposition: 'inline' as const } : {}),
         }));
       }
       await transporter.sendMail(mailOptions);
@@ -262,8 +260,7 @@ export class SmtpEmailProvider implements IEmailProvider {
     } finally {
       try {
         transporter.close?.();
-      } catch {
-      }
+      } catch {}
     }
   }
 }

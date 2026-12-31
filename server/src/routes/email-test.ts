@@ -1,18 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { AppConfig } from '../config';
 import { getKnownSecrets, getRawSettings } from './settings';
 import { sanitizeErrorMessage } from '../security/redact';
-import {
-  resolveTestEmailSettings,
-  type EmailNotifier,
-} from '../services/notifiers/email';
+import { resolveTestEmailSettings, type EmailNotifier } from '../services/notifiers/email';
 
 export interface EmailTestRouterDeps {
   db: Database;

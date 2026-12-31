@@ -167,7 +167,9 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
 
     // 1. Password change revokes alice's active session
     let aliceCookie = await loginAs(app, 'alice', 'AlicePassword1!');
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      200,
+    );
 
     const resetPass = await app.request(`/api/users/${aliceId}`, {
       method: 'PATCH',
@@ -175,11 +177,15 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
       body: JSON.stringify({ password: 'AliceNewPassword2!' }),
     });
     expect(resetPass.status).toBe(200);
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(401);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      401,
+    );
 
     // 2. Role change revokes alice's new active session
     aliceCookie = await loginAs(app, 'alice', 'AliceNewPassword2!');
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      200,
+    );
 
     const demoteRes = await app.request(`/api/users/${aliceId}`, {
       method: 'PATCH',
@@ -187,18 +193,24 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
       body: JSON.stringify({ role: 'user' }),
     });
     expect(demoteRes.status).toBe(200);
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(401);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      401,
+    );
 
     // 3. Deleting user revokes alice's active session
     aliceCookie = await loginAs(app, 'alice', 'AliceNewPassword2!');
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(200);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      200,
+    );
 
     const deleteRes = await app.request(`/api/users/${aliceId}`, {
       method: 'DELETE',
       headers: { Cookie: adminCookie },
     });
     expect(deleteRes.status).toBe(200);
-    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(401);
+    expect((await app.request('/api/auth/me', { headers: { Cookie: aliceCookie } })).status).toBe(
+      401,
+    );
 
     expect(revokedEvents.filter((e) => e.userId === aliceId).length).toBe(3);
   });
@@ -269,7 +281,9 @@ describe('Admin Users CRUD, RBAC, sole-admin protection, and session revocation'
     });
     expect(demoteRes.status).toBe(200);
     const demotedBody = (await demoteRes.json()) as {
-      user: { credits: { unlimited: boolean; balance: number | null; dailyAllowance: number | null } };
+      user: {
+        credits: { unlimited: boolean; balance: number | null; dailyAllowance: number | null };
+      };
     };
     expect(demotedBody.user.credits.unlimited).toBe(false);
     expect(demotedBody.user.credits.balance).toBe(5);

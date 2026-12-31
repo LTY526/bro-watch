@@ -269,8 +269,12 @@ describe('DownloadsComponent dynamic provider filtering, badges & metadata-drive
     await Promise.resolve();
 
     expect(component.providerBadge(makeDownload({ sourceProvider: 'openlist' }))).toBe('OpenList');
-    expect(component.providerBadge(makeDownload({ sourceProvider: 'direct_url' }))).toBe('Direct URL');
-    expect(component.providerBadge(makeDownload({ sourceProvider: 'aiostreams' }))).toBe('AIOStreams');
+    expect(component.providerBadge(makeDownload({ sourceProvider: 'direct_url' }))).toBe(
+      'Direct URL',
+    );
+    expect(component.providerBadge(makeDownload({ sourceProvider: 'aiostreams' }))).toBe(
+      'AIOStreams',
+    );
     expect(component.providerBadgeInfo(makeDownload({ sourceProvider: 'webdav' }))).toEqual({
       providerId: 'webdav',
       label: 'WebDAV',
@@ -322,7 +326,9 @@ describe('DownloadsComponent dynamic provider filtering, badges & metadata-drive
     await Promise.resolve();
 
     // Filter bar includes all registered providers plus unknown active provider (legacy_ftp)
-    expect(component.providerFilterOptions().map((o) => ({ id: o.id, count: o.activeCount }))).toEqual([
+    expect(
+      component.providerFilterOptions().map((o) => ({ id: o.id, count: o.activeCount })),
+    ).toEqual([
       { id: 'aiostreams', count: 1 },
       { id: 'openlist', count: 1 },
       { id: 'direct_url', count: 0 },
@@ -446,7 +452,12 @@ describe('DownloadsComponent dynamic provider filtering, badges & metadata-drive
   it('displays QUEUING badge and Queuing... telemetry for queued downloads', () => {
     const { component } = createDownloadsHarness();
     const queuedDl = makeDownload({ id: 40, status: 'queued', speedBytes: 0, etaSeconds: null });
-    const activeDl = makeDownload({ id: 41, status: 'downloading', speedBytes: 0, etaSeconds: null });
+    const activeDl = makeDownload({
+      id: 41,
+      status: 'downloading',
+      speedBytes: 0,
+      etaSeconds: null,
+    });
 
     expect(component.statusLabel(queuedDl.status)).toBe('QUEUING');
     expect(component.statusTelemetry(queuedDl)).toBe('Queuing...');

@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  type Stats,
 } from 'node:fs';
 import path from 'node:path';
 import { Hono } from 'hono';
@@ -65,13 +66,13 @@ import {
 import { EpisodeMapperService } from './services/episode-mapper';
 import { getCanonicalMediaRoots, getEffectiveMediaRoots } from './services/filesystem';
 import { JellyfinAvailabilityCache } from './services/jellyfin';
-import {
-  NotificationsService,
-  type OnDeliveriesQueuedCallback,
-} from './services/notifications';
+import { NotificationsService, type OnDeliveriesQueuedCallback } from './services/notifications';
 import { NotificationDigestService } from './services/notification-digest';
 import { EmailNotifier } from './services/notifiers/email';
-import type { EmailProviderFactory, SmtpTransportFactory } from './services/notifiers/email-providers';
+import type {
+  EmailProviderFactory,
+  SmtpTransportFactory,
+} from './services/notifiers/email-providers';
 import { NotifierRegistry } from './services/notifiers/registry';
 import { OpenListError, OpenListService } from './services/openlist';
 import { createAioStreamsProvider } from './services/providers/aiostreams-provider';
@@ -294,11 +295,7 @@ function getContentType(filePath: string, fallbackType: string): string {
   }
 }
 
-function buildFileResponse(
-  filePath: string,
-  cacheControl: string,
-  method: string,
-): Response {
+function buildFileResponse(filePath: string, cacheControl: string, method: string): Response {
   const file = Bun.file(filePath);
   const headers = new Headers({
     'Content-Type': getContentType(filePath, file.type),
@@ -346,8 +343,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     options.cinemetaService ?? new CinemetaService({ fetchFn: options.fetchFn });
   const aiostreamsService =
     options.aiostreamsService ?? new AioStreamsService({ fetchFn: options.fetchFn });
-  const creditsService =
-    options.creditsService ?? new CreditsService({ db, config, eventBus });
+  const creditsService = options.creditsService ?? new CreditsService({ db, config, eventBus });
   const emailNotifier =
     options.emailNotifier ??
     new EmailNotifier({
@@ -442,7 +438,11 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     },
   });
 
-  const resolveAioStreamsRetry = async (download: Parameters<NonNullable<ConstructorParameters<typeof DownloadManager>[0]['resolveFreshStreamUrl']>>[0]) => {
+  const resolveAioStreamsRetry = async (
+    download: Parameters<
+      NonNullable<ConstructorParameters<typeof DownloadManager>[0]['resolveFreshStreamUrl']>
+    >[0],
+  ) => {
     const rawSettings = getRawSettings(db);
     const manifestUrl = rawSettings.aiostreamsManifestUrl;
     if (!manifestUrl) return null;
@@ -503,9 +503,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
 
   const providerRegistry = options.providerRegistry ?? new FulfillmentProviderRegistry();
   if (!providerRegistry.has('aiostreams')) {
-    providerRegistry.register(
-      createAioStreamsProvider({ db, config, aiostreamsService }),
-    );
+    providerRegistry.register(createAioStreamsProvider({ db, config, aiostreamsService }));
   }
   if (!providerRegistry.has('openlist')) {
     providerRegistry.register(createOpenListProvider({ openlistService }));
@@ -691,27 +689,18 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
     '/api/me/notification-targets',
     createNotificationTargetsRouter({ db, notificationsService }),
   );
-  app.route(
-    '/api/me/source-picker-preferences',
-    createSourcePickerPreferencesRouter({ db }),
-  );
+  app.route('/api/me/source-picker-preferences', createSourcePickerPreferencesRouter({ db }));
   app.route('/api/notifications', createNotificationsRouter({ db, notificationsService }));
   app.route(
     '/api/settings/test-jellyfin',
     createJellyfinTestRouter({ db, fetchFn: options.jellyfinFetch }),
   );
-  app.route(
-    '/api/settings/test-email',
-    createEmailTestRouter({ db, config, emailNotifier }),
-  );
+  app.route('/api/settings/test-email', createEmailTestRouter({ db, config, emailNotifier }));
   app.route(
     '/api/settings/test-opensubtitles',
     createOpenSubtitlesTestRouter({ db, subtitleProvider }),
   );
-  app.route(
-    '/api/settings/test-openlist',
-    createOpenListTestRouter({ db, openlistService }),
-  );
+  app.route('/api/settings/test-openlist', createOpenListTestRouter({ db, openlistService }));
   app.route(
     '/api/providers',
     createProvidersRouter({
@@ -721,10 +710,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
     }),
   );
-  app.route(
-    '/api/openlist',
-    createOpenListRouter({ db, openlistService }),
-  );
+  app.route('/api/openlist', createOpenListRouter({ db, openlistService }));
   app.route(
     '/api/external',
     createExternalSourcesRouter({
@@ -748,10 +734,8 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       onJellyfinSettingsChanged: () => jellyfinAvailabilityCache.clear(),
       onDownloaderSettingsChanged: () =>
         downloadManager.syncEngineSettings({ enforceConcurrency: true }),
-      onCreditsConfigChanged: (enabled) =>
-        eventBus.emit('credits.config_updated', { enabled }),
-      onEmailConfigChanged: (enabled) =>
-        eventBus.emit('email.config_updated', { enabled }),
+      onCreditsConfigChanged: (enabled) => eventBus.emit('credits.config_updated', { enabled }),
+      onEmailConfigChanged: (enabled) => eventBus.emit('email.config_updated', { enabled }),
       onDigestSettingsChanged: (changed) =>
         notificationDigestService.recalculatePendingJobs(changed),
       onOpensubtitlesSettingsChanged: () => subtitleProvider.invalidateAuthCache?.(),
@@ -801,10 +785,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
   app.route('/api/requests', createRequestsRouter({ db, requestsService, sseBroker }));
   app.route('/api/outbox', createOutboxRouter({ db }));
   app.route('/api/catalog', createCatalogRouter({ db, cinemetaService }));
-  app.route(
-    '/api',
-    createAioStreamsRouter({ db, config, aiostreamsService, providerRegistry }),
-  );
+  app.route('/api', createAioStreamsRouter({ db, config, aiostreamsService, providerRegistry }));
 
   options.registerRoutes?.(app, config, runtimeContext);
 
@@ -862,7 +843,7 @@ export function createAppRuntime(options: CreateAppOptions = {}): AppRuntime {
       }
 
       if (relativePath.length > 0) {
-        let lstat;
+        let lstat: Stats | undefined;
         try {
           lstat = lstatSync(candidatePath);
         } catch {

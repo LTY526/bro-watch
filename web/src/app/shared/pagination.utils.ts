@@ -1,6 +1,5 @@
 export type PaginationToken =
-  | { kind: 'page'; page: number; key: string }
-  | { kind: 'ellipsis'; key: string };
+  { kind: 'page'; page: number; key: string } | { kind: 'ellipsis'; key: string };
 
 export interface PaginationRangeSummary {
   start: number;
@@ -80,10 +79,7 @@ export function computePaginationRange(
 
   const safePageSize = Math.max(1, Math.floor(Number.isFinite(pageSize) ? pageSize : 1));
   const totalPages = Math.max(1, Math.ceil(safeTotal / safePageSize));
-  const safePage = Math.min(
-    totalPages,
-    Math.max(1, Math.floor(Number.isFinite(page) ? page : 1)),
-  );
+  const safePage = Math.min(totalPages, Math.max(1, Math.floor(Number.isFinite(page) ? page : 1)));
   const start = (safePage - 1) * safePageSize + 1;
   const end = Math.min(safePage * safePageSize, safeTotal);
 

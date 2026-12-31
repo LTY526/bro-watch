@@ -132,8 +132,12 @@ describe('source-picker.utils', () => {
   it('triggers uncached confirmation gate strictly for playable uncached streams (D06)', () => {
     expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'cached' }))).toBe(false);
     expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'unknown' }))).toBe(false);
-    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: true }))).toBe(true);
-    expect(requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: false }))).toBe(false);
+    expect(
+      requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: true })),
+    ).toBe(true);
+    expect(
+      requiresUncachedConfirmation(makeStream({ cacheStatus: 'uncached', playable: false })),
+    ).toBe(false);
     expect(requiresUncachedConfirmation(null)).toBe(false);
   });
 
@@ -159,13 +163,48 @@ describe('source-picker.utils', () => {
     }));
 
     const matchResults: BatchMatchEpisodeResult[] = [
-      { episode: 2, confidence: 'high', matchedStream: makeStream({ id: 'ep2', filename: 'Show.S01E02.mkv', url: 'https://cdn.example.com/e2.mkv' }), alternatives: [] },
-      { episode: 3, confidence: 'high', matchedStream: makeStream({ id: 'ep3', filename: 'Show.S01E03.mkv', url: 'https://cdn.example.com/e3.mkv' }), alternatives: [] },
-      { episode: 4, confidence: 'medium', matchedStream: makeStream({ id: 'ep4', filename: 'Show.S01E04.mkv', url: 'https://cdn.example.com/e4.mkv' }), alternatives: [] },
+      {
+        episode: 2,
+        confidence: 'high',
+        matchedStream: makeStream({
+          id: 'ep2',
+          filename: 'Show.S01E02.mkv',
+          url: 'https://cdn.example.com/e2.mkv',
+        }),
+        alternatives: [],
+      },
+      {
+        episode: 3,
+        confidence: 'high',
+        matchedStream: makeStream({
+          id: 'ep3',
+          filename: 'Show.S01E03.mkv',
+          url: 'https://cdn.example.com/e3.mkv',
+        }),
+        alternatives: [],
+      },
+      {
+        episode: 4,
+        confidence: 'medium',
+        matchedStream: makeStream({
+          id: 'ep4',
+          filename: 'Show.S01E04.mkv',
+          url: 'https://cdn.example.com/e4.mkv',
+        }),
+        alternatives: [],
+      },
       { episode: 5, confidence: 'none', matchedStream: null, alternatives: [] },
     ];
 
-    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], matchResults, true);
+    const rows = createBatchReviewRows(
+      1,
+      episodes,
+      1,
+      anchorStream,
+      [anchorStream],
+      matchResults,
+      true,
+    );
 
     // Unmatched E05 defaults to 'pending' (Keep Pending)
     expect(rows[4].confidence).toBe('none');
@@ -199,9 +238,21 @@ describe('source-picker.utils', () => {
 
   it('shows alternative selector for unmatched rows with 1 or more candidates and selects alternatives[0] cleanly', () => {
     const anchorStream = makeStream({ id: 'ep1', filename: 'Show.S01E01.mkv' });
-    const singleFallback = makeStream({ id: 'ep2-alt-0', filename: 'Show.S01E02.1080p.mkv', resolution: '1080p' });
-    const multiAlt0 = makeStream({ id: 'ep3-alt-0', filename: 'Show.S01E03.1080p.A.mkv', resolution: '1080p' });
-    const multiAlt1 = makeStream({ id: 'ep3-alt-1', filename: 'Show.S01E03.720p.B.mkv', resolution: '720p' });
+    const singleFallback = makeStream({
+      id: 'ep2-alt-0',
+      filename: 'Show.S01E02.1080p.mkv',
+      resolution: '1080p',
+    });
+    const multiAlt0 = makeStream({
+      id: 'ep3-alt-0',
+      filename: 'Show.S01E03.1080p.A.mkv',
+      resolution: '1080p',
+    });
+    const multiAlt1 = makeStream({
+      id: 'ep3-alt-1',
+      filename: 'Show.S01E03.720p.B.mkv',
+      resolution: '720p',
+    });
 
     const episodes = [
       { season: 1, episode: 1, episodeTitle: 'Ep 1', requestItemId: 201 },
@@ -216,7 +267,15 @@ describe('source-picker.utils', () => {
       { episode: 4, confidence: 'none', matchedStream: null, alternatives: [] },
     ];
 
-    const rows = createBatchReviewRows(1, episodes, 1, anchorStream, [anchorStream], matchResults, true);
+    const rows = createBatchReviewRows(
+      1,
+      episodes,
+      1,
+      anchorStream,
+      [anchorStream],
+      matchResults,
+      true,
+    );
 
     // Single-alternative unmatched row shows selector (does not discard candidate)
     expect(rows[1].selectedStream).toBeNull();
@@ -345,8 +404,16 @@ describe('source-picker.utils', () => {
     expect(SOURCE_PICKER_RESOLUTIONS).toEqual(['all', '2160p', '1080p', '720p', '480p']);
 
     const sdStream = makeStream({ id: 'sd-1', resolution: 'SD', filename: 'Show.S01E01.SD.mkv' });
-    const res480Stream = makeStream({ id: 'sd-2', resolution: '480p', filename: 'Show.S01E01.480p.mkv' });
-    const hdStream = makeStream({ id: 'hd-1', resolution: '1080p', filename: 'Show.S01E01.1080p.mkv' });
+    const res480Stream = makeStream({
+      id: 'sd-2',
+      resolution: '480p',
+      filename: 'Show.S01E01.480p.mkv',
+    });
+    const hdStream = makeStream({
+      id: 'hd-1',
+      resolution: '1080p',
+      filename: 'Show.S01E01.1080p.mkv',
+    });
 
     const matched = filterAndSortStreams([sdStream, res480Stream, hdStream], {
       resolution: '480p',

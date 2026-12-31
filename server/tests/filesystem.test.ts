@@ -428,7 +428,9 @@ describe('Confined Multi-Mount Filesystem & Deterministic Sanitizer', () => {
       headers: { Cookie: adminCookie },
     });
     expect(rootsRes.status).toBe(200);
-    const rootsBody = (await rootsRes.json()) as { roots: Array<{ path: string; exists: boolean }> };
+    const rootsBody = (await rootsRes.json()) as {
+      roots: Array<{ path: string; exists: boolean }>;
+    };
     expect(rootsBody.roots.map((r) => r.path)).toEqual([moviesRoot, tvRoot]);
 
     // Admin POST /api/files/mkdir

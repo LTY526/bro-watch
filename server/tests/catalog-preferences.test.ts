@@ -234,16 +234,24 @@ describe('Catalog Preferences HTTP API', () => {
         shelves: [{ id: 'y3', mediaType: 'movie', catalogId: 'year', genre: '   ', enabled: true }],
       },
       {
-        shelves: [{ id: 'y4', mediaType: 'movie', catalogId: 'year', genre: 'Sci-Fi', enabled: true }],
+        shelves: [
+          { id: 'y4', mediaType: 'movie', catalogId: 'year', genre: 'Sci-Fi', enabled: true },
+        ],
       },
       {
-        shelves: [{ id: 'y5', mediaType: 'movie', catalogId: 'year', genre: '1879', enabled: true }],
+        shelves: [
+          { id: 'y5', mediaType: 'movie', catalogId: 'year', genre: '1879', enabled: true },
+        ],
       },
       {
-        shelves: [{ id: 'y6', mediaType: 'movie', catalogId: 'year', genre: '2101', enabled: true }],
+        shelves: [
+          { id: 'y6', mediaType: 'movie', catalogId: 'year', genre: '2101', enabled: true },
+        ],
       },
       {
-        shelves: [{ id: 'y7', mediaType: 'movie', catalogId: 'year', genre: '2026x', enabled: true }],
+        shelves: [
+          { id: 'y7', mediaType: 'movie', catalogId: 'year', genre: '2026x', enabled: true },
+        ],
       },
       // Label too long / control chars
       {
@@ -496,7 +504,10 @@ describe('Catalog Preferences HTTP API', () => {
       headers: { Cookie: bobCookie },
     });
     expect(bobDeleteAgain.status).toBe(200);
-    expect(((await bobDeleteAgain.json()) as { preferences: { isDefault: boolean } }).preferences.isDefault).toBe(true);
+    expect(
+      ((await bobDeleteAgain.json()) as { preferences: { isDefault: boolean } }).preferences
+        .isDefault,
+    ).toBe(true);
 
     // Alice still has her saved preferences
     const aliceStillSaved = (await (
@@ -550,10 +561,26 @@ describe('Catalog Preferences HTTP API', () => {
       '{}',
       '[]',
       JSON.stringify([{ id: 'bad', mediaType: 'anime', catalogId: 'top', enabled: true }]),
-      JSON.stringify([{ id: 'bad-year', mediaType: 'movie', catalogId: 'year', genre: null, enabled: true }]),
       JSON.stringify([
-        { id: 'dup', mediaType: 'movie', catalogId: 'top', genre: null, label: null, enabled: true },
-        { id: 'dup', mediaType: 'series', catalogId: 'top', genre: null, label: null, enabled: true },
+        { id: 'bad-year', mediaType: 'movie', catalogId: 'year', genre: null, enabled: true },
+      ]),
+      JSON.stringify([
+        {
+          id: 'dup',
+          mediaType: 'movie',
+          catalogId: 'top',
+          genre: null,
+          label: null,
+          enabled: true,
+        },
+        {
+          id: 'dup',
+          mediaType: 'series',
+          catalogId: 'top',
+          genre: null,
+          label: null,
+          enabled: true,
+        },
       ]),
       JSON.stringify(
         Array.from({ length: 13 }, (_, idx) => ({

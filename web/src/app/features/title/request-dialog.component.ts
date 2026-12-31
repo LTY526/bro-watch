@@ -560,13 +560,10 @@ export class RequestDialogComponent {
     this.addingInlineTarget.set(true);
     this.inlineAddError.set(null);
     try {
-      const res = await this.api.post<NotificationTargetResponse>(
-        '/api/me/notification-targets',
-        {
-          channel: 'email',
-          target: validation.normalizedEmail,
-        },
-      );
+      const res = await this.api.post<NotificationTargetResponse>('/api/me/notification-targets', {
+        channel: 'email',
+        target: validation.normalizedEmail,
+      });
       this.savedTargets.update((list) => [...list, res.target]);
       this.selectedTargetEmails.update((prev) =>
         isTargetEmailSelected(prev, res.target.target) ? prev : [...prev, res.target.target],

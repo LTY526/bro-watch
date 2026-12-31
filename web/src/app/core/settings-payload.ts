@@ -138,7 +138,10 @@ export function speedLimitToKbps(value: number, unit: SpeedLimitUnit): number {
 
 export function clampDownloaderConcurrency(raw: number | string, fallback: number): number {
   const safeFallback = Number.isFinite(fallback)
-    ? Math.max(MIN_DOWNLOADER_CONCURRENCY, Math.min(MAX_DOWNLOADER_CONCURRENCY, Math.trunc(fallback)))
+    ? Math.max(
+        MIN_DOWNLOADER_CONCURRENCY,
+        Math.min(MAX_DOWNLOADER_CONCURRENCY, Math.trunc(fallback)),
+      )
     : MIN_DOWNLOADER_CONCURRENCY;
   const parsed =
     typeof raw === 'number'
@@ -257,10 +260,7 @@ export function parseAdminEmailRecipientsInput(rawInput: string): {
   return { valid, invalid };
 }
 
-export function validateDigestSchedule(
-  config: DigestScheduleConfig,
-  label: string,
-): string | null {
+export function validateDigestSchedule(config: DigestScheduleConfig, label: string): string | null {
   if (config.mode !== 'debounce' && config.mode !== 'interval' && config.mode !== 'daily') {
     return `${label}: select a valid digest mode.`;
   }
@@ -584,11 +584,12 @@ export function buildTestJellyfinPayload(
 }
 
 export function slugifyRootId(labelOrPath: string, existingIds: readonly string[]): string {
-  const base = labelOrPath
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48) || 'library';
+  const base =
+    labelOrPath
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48) || 'library';
 
   const used = new Set(existingIds);
   if (!used.has(base)) {
@@ -654,9 +655,7 @@ export function applyPickedLibraryRootPath(
       row.containerPath.trim().length === 0 &&
       /^library(?:-\d+)?$/.test(trimmedId);
     const nextId =
-      trimmedId.length === 0 || idIsAutoPlaceholder
-        ? slugifyRootId(nextLabel, otherIds)
-        : row.id;
+      trimmedId.length === 0 || idIsAutoPlaceholder ? slugifyRootId(nextLabel, otherIds) : row.id;
 
     return {
       ...row,
@@ -750,9 +749,7 @@ export function validateOpenSubtitlesDraft(draft: OpenSubtitlesDraft): string | 
   return null;
 }
 
-export function buildOpenSubtitlesUpdatePayload(
-  draft: OpenSubtitlesDraft,
-): UpdateSettingsPayload {
+export function buildOpenSubtitlesUpdatePayload(draft: OpenSubtitlesDraft): UpdateSettingsPayload {
   const trimmedUsername = draft.username.trim();
   const payload: UpdateSettingsPayload = {
     opensubtitlesUsername: trimmedUsername.length > 0 ? trimmedUsername : null,
@@ -817,8 +814,7 @@ export function isValidHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(trimmed);
     return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      parsed.hostname.length > 0
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
     );
   } catch {
     return false;

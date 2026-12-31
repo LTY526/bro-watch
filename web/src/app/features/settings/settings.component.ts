@@ -1,4 +1,11 @@
-import { ChangeDetectionStrategy, Component, OnInit, computed, inject, signal } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  OnInit,
+  computed,
+  inject,
+  signal,
+} from '@angular/core';
 import { NgIcon, provideIcons } from '@ng-icons/core';
 import {
   lucideAlertCircle,
@@ -2665,17 +2672,18 @@ export class SettingsComponent implements OnInit {
   protected readonly maxDownloaderConcurrency = MAX_DOWNLOADER_CONCURRENCY;
   protected readonly maxAdminRecipients = MAX_ADMIN_EMAIL_RECIPIENTS;
   protected readonly maxSubtitleLanguages = MAX_SUBTITLE_PREFERRED_LANGUAGES;
-  protected readonly commonSubtitleLanguagePresets: ReadonlyArray<{ code: string; label: string }> = [
-    { code: 'en', label: 'English' },
-    { code: 'zh-cn', label: 'Chinese (Simplified)' },
-    { code: 'zh-tw', label: 'Chinese (Traditional)' },
-    { code: 'es', label: 'Spanish' },
-    { code: 'fr', label: 'French' },
-    { code: 'de', label: 'German' },
-    { code: 'ja', label: 'Japanese' },
-    { code: 'ko', label: 'Korean' },
-    { code: 'pt-br', label: 'Portuguese (BR)' },
-  ];
+  protected readonly commonSubtitleLanguagePresets: ReadonlyArray<{ code: string; label: string }> =
+    [
+      { code: 'en', label: 'English' },
+      { code: 'zh-cn', label: 'Chinese (Simplified)' },
+      { code: 'zh-tw', label: 'Chinese (Traditional)' },
+      { code: 'es', label: 'Spanish' },
+      { code: 'fr', label: 'French' },
+      { code: 'de', label: 'German' },
+      { code: 'ja', label: 'Japanese' },
+      { code: 'ko', label: 'Korean' },
+      { code: 'pt-br', label: 'Portuguese (BR)' },
+    ];
 
   protected readonly settings = signal<PublicSettings | null>(null);
   protected readonly detectedRoots = signal<MediaRootInfo[]>([]);
@@ -2888,15 +2896,13 @@ export class SettingsComponent implements OnInit {
             ok: false as const,
             error: err instanceof ApiError ? err.message : 'Unable to load providers.',
           })),
-        this.api
-          .get<MediaRootsResponse>('/api/files/roots')
-          .catch(
-            (): MediaRootsResponse => ({
-              roots: [],
-              mode: 'explicit',
-              browseFilesystemAllowed: false,
-            }),
-          ),
+        this.api.get<MediaRootsResponse>('/api/files/roots').catch(
+          (): MediaRootsResponse => ({
+            roots: [],
+            mode: 'explicit',
+            browseFilesystemAllowed: false,
+          }),
+        ),
         this.api
           .get<NotificationTargetsListResponse>('/api/me/notification-targets', {
             channel: 'email',
@@ -2929,9 +2935,7 @@ export class SettingsComponent implements OnInit {
       this.providers.set(sortProvidersByOrder(res.providers));
       this.providersGlobalLimitsFromApi.set(res.globalLimits);
     } catch (err) {
-      this.providersError.set(
-        err instanceof ApiError ? err.message : 'Unable to load providers.',
-      );
+      this.providersError.set(err instanceof ApiError ? err.message : 'Unable to load providers.');
     } finally {
       this.loadingProviders.set(false);
     }
@@ -3025,11 +3029,7 @@ export class SettingsComponent implements OnInit {
     this.storageError.set(null);
   }
 
-  protected updateRootField(
-    index: number,
-    field: keyof LibraryRootDraft,
-    value: string,
-  ): void {
+  protected updateRootField(index: number, field: keyof LibraryRootDraft, value: string): void {
     this.libraryRoots.update((list) =>
       list.map((item, i) => (i === index ? { ...item, [field]: value } : item)),
     );
@@ -3115,7 +3115,10 @@ export class SettingsComponent implements OnInit {
     this.librariesError.set(null);
     try {
       const payload = buildTestJellyfinPayload(this.jellyfinUrl(), this.jellyfinApiKeyInput());
-      const res = await this.api.post<JellyfinLibrariesResponse>('/api/jellyfin/libraries', payload);
+      const res = await this.api.post<JellyfinLibrariesResponse>(
+        '/api/jellyfin/libraries',
+        payload,
+      );
       this.jellyfinLibraries.set(res.libraries);
       this.librariesLoaded.set(true);
     } catch (err) {
@@ -3383,8 +3386,7 @@ export class SettingsComponent implements OnInit {
       this.hydrateFromPublicSettings(res.settings);
       this.toast.success('OpenSubtitles settings saved');
     } catch (err) {
-      const msg =
-        err instanceof ApiError ? err.message : 'Failed to save OpenSubtitles settings.';
+      const msg = err instanceof ApiError ? err.message : 'Failed to save OpenSubtitles settings.';
       this.subtitlesError.set(msg);
       this.toast.error(msg);
     } finally {
@@ -3436,9 +3438,7 @@ export class SettingsComponent implements OnInit {
   }
 
   protected onMaxConcurrentDownloadsInput(val: number): void {
-    this.maxConcurrentDownloads.set(
-      clampDownloaderConcurrency(val, this.maxConcurrentDownloads()),
-    );
+    this.maxConcurrentDownloads.set(clampDownloaderConcurrency(val, this.maxConcurrentDownloads()));
     this.downloaderError.set(null);
   }
 
@@ -3453,8 +3453,7 @@ export class SettingsComponent implements OnInit {
       this.downloaderError.set(null);
       return;
     }
-    const current =
-      field === 'concurrent' ? this.maxConcurrentDownloads() : this.downloadSplit();
+    const current = field === 'concurrent' ? this.maxConcurrentDownloads() : this.downloadSplit();
     const clamped = clampDownloaderConcurrency(raw, current);
     if (field === 'concurrent') {
       this.maxConcurrentDownloads.set(clamped);
@@ -3493,10 +3492,7 @@ export class SettingsComponent implements OnInit {
     const maxConcurrent = this.maxConcurrentDownloads();
     const split = this.downloadSplit();
     const totalSpeed = formatSpeedLimitSetting(this.totalSpeedValue(), this.totalSpeedUnit());
-    const perFileSpeed = formatSpeedLimitSetting(
-      this.perFileSpeedValue(),
-      this.perFileSpeedUnit(),
-    );
+    const perFileSpeed = formatSpeedLimitSetting(this.perFileSpeedValue(), this.perFileSpeedUnit());
 
     if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 16) {
       this.downloaderError.set('Max concurrent downloads must be an integer between 1 and 16.');
@@ -3802,7 +3798,8 @@ export class SettingsComponent implements OnInit {
       const addedOk = this.addStaticRecipientsFromInput();
       if (!addedOk) {
         this.notificationsError.set(
-          this.staticRecipientError() ?? 'Fix invalid static fallback email recipients before saving.',
+          this.staticRecipientError() ??
+            'Fix invalid static fallback email recipients before saving.',
         );
         return;
       }
@@ -3855,9 +3852,7 @@ export class SettingsComponent implements OnInit {
       this.toast.success('Notification and email settings saved');
     } catch (err) {
       const msg =
-        err instanceof ApiError
-          ? err.message
-          : 'Failed to save notification and email settings.';
+        err instanceof ApiError ? err.message : 'Failed to save notification and email settings.';
       this.notificationsError.set(msg);
       this.toast.error(msg);
     } finally {
@@ -3907,7 +3902,9 @@ export class SettingsComponent implements OnInit {
     this.outboxError.set(null);
     try {
       const res = await this.api.post<OutboxRetryResponse>(`/api/outbox/${job.id}/retry`);
-      this.outboxJobs.update((list) => list.map((item) => (item.id === res.job.id ? res.job : item)));
+      this.outboxJobs.update((list) =>
+        list.map((item) => (item.id === res.job.id ? res.job : item)),
+      );
       this.toast.success(`Re-queued job #${job.id}`);
     } catch (err) {
       const msg = err instanceof ApiError ? err.message : `Failed to retry job #${job.id}.`;
@@ -3967,7 +3964,9 @@ export class SettingsComponent implements OnInit {
     this.jellyfinUrl.set(s.jellyfinUrl ?? '');
     this.jellyfinApiKeyInput.set('');
     this.clearJellyfinKey.set(false);
-    this.jellyfinExcludedLibraryIds.set(normalizeExcludedLibraryIds(s.jellyfinExcludedLibraryIds ?? []));
+    this.jellyfinExcludedLibraryIds.set(
+      normalizeExcludedLibraryIds(s.jellyfinExcludedLibraryIds ?? []),
+    );
     this.jellyfinExcludedTags.set(normalizeExcludedTags(s.jellyfinExcludedTags ?? []));
     this.excludedTagInput.set('');
 

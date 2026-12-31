@@ -1,10 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import {
   SourcePickerPreferencesError,
   getUserSourcePickerPreferences,

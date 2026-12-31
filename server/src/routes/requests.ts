@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { RequestStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
 import {
@@ -19,10 +15,7 @@ import {
   type RequestsService,
 } from '../services/requests';
 import { PROVIDER_ID_PATTERN } from '../services/providers/registry';
-import {
-  downloadSourceRefSchema,
-  externalSubtitleInputSchema,
-} from './external-sources';
+import { downloadSourceRefSchema, externalSubtitleInputSchema } from './external-sources';
 import { parsePaginationQuery } from './pagination';
 import { subtitleSelectionInputSchema } from './subtitles';
 
@@ -100,7 +93,10 @@ const createRequestSchema = z
       .trim()
       .regex(IMDB_ID_PATTERN, 'Invalid IMDb ID format (expected tt followed by digits)'),
     title: z.string().trim().min(1, 'title is required').max(512),
-    year: z.union([z.string().max(16), z.number().int().min(1800).max(3000)]).nullable().optional(),
+    year: z
+      .union([z.string().max(16), z.number().int().min(1800).max(3000)])
+      .nullable()
+      .optional(),
     posterUrl: httpUrlOrEmptySchema.nullable().optional(),
     note: z.string().max(1000).nullable().optional(),
     episodes: z.array(episodeInputSchema).min(1).max(500).optional(),
@@ -216,7 +212,10 @@ const fulfillRequestSchema = z
   .object({
     expectedVersion: z.number().int().positive().optional(),
     triggerJellyfinRefresh: z.boolean().optional(),
-    dispositions: z.array(dispositionSchema).min(1, 'At least one disposition is required').max(500),
+    dispositions: z
+      .array(dispositionSchema)
+      .min(1, 'At least one disposition is required')
+      .max(500),
   })
   .strict();
 
@@ -282,9 +281,7 @@ async function parseOptionalJsonBody(c: {
   return { ok: true, body: {} };
 }
 
-export function createRequestsRouter(
-  deps: RequestsRouterDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createRequestsRouter(deps: RequestsRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db, requestsService, sseBroker } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
@@ -305,10 +302,7 @@ export function createRequestsRouter(
 
     const parsed = bulkVisibilitySchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid bulk hide payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid bulk hide payload' }, 400);
     }
 
     try {
@@ -357,10 +351,7 @@ export function createRequestsRouter(
 
     const parsed = createRequestSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid request payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid request payload' }, 400);
     }
 
     const user = c.get('user');
@@ -519,12 +510,7 @@ export function createRequestsRouter(
     const idempotencyKey = c.req.header('idempotency-key');
 
     try {
-      const request = await requestsService.fulfillExternal(
-        admin,
-        id,
-        parsed.data,
-        idempotencyKey,
-      );
+      const request = await requestsService.fulfillExternal(admin, id, parsed.data, idempotencyKey);
       return c.json({ request }, 200);
     } catch (err) {
       const mapped = handleRequestError(err);
@@ -546,22 +532,14 @@ export function createRequestsRouter(
 
     const parsed = declineRequestSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid decline payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid decline payload' }, 400);
     }
 
     const admin = c.get('user');
     const idempotencyKey = c.req.header('idempotency-key');
 
     try {
-      const request = await requestsService.declineRequest(
-        admin,
-        id,
-        parsed.data,
-        idempotencyKey,
-      );
+      const request = await requestsService.declineRequest(admin, id, parsed.data, idempotencyKey);
       return c.json({ request }, 200);
     } catch (err) {
       const mapped = handleRequestError(err);
@@ -581,10 +559,7 @@ export function createRequestsRouter(
 
     const parsed = reopenRequestSchema.safeParse(parsedJson.body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid reopen payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid reopen payload' }, 400);
     }
 
     try {

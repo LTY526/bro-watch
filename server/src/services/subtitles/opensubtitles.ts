@@ -2,10 +2,7 @@ import type { Database } from 'bun:sqlite';
 import crypto from 'node:crypto';
 import { getKnownSecrets, getRawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
-import {
-  extractSubtitleExtensionFromFilename,
-  normalizeSubtitleLanguage,
-} from './naming';
+import { extractSubtitleExtensionFromFilename, normalizeSubtitleLanguage } from './naming';
 import {
   SubtitleError,
   type OpenSubtitlesCredentialsCandidate,
@@ -117,14 +114,10 @@ function normalizeOpenSubtitlesBaseUrl(rawBaseUrl: unknown, fallbackBaseUrl: str
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const parsed = new URL(candidate);
-    if (
-      parsed.protocol === 'https:' &&
-      ALLOWED_OPENSUBTITLES_HOST_PATTERN.test(parsed.hostname)
-    ) {
+    if (parsed.protocol === 'https:' && ALLOWED_OPENSUBTITLES_HOST_PATTERN.test(parsed.hostname)) {
       return `${parsed.origin}/api/v1`;
     }
-  } catch {
-  }
+  } catch {}
   return fallbackBaseUrl;
 }
 
@@ -200,7 +193,10 @@ async function readResponseBytesWithLimit(res: Response, maxBytes: number): Prom
     reader.releaseLock();
   }
 
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total);
+  return Buffer.concat(
+    chunks.map((chunk) => Buffer.from(chunk)),
+    total,
+  );
 }
 
 export class OpenSubtitlesProvider implements SubtitleProvider {
@@ -478,7 +474,11 @@ export class OpenSubtitlesProvider implements SubtitleProvider {
       if (typeof query.season === 'number' && Number.isInteger(query.season) && query.season >= 0) {
         params.set('season_number', String(query.season));
       }
-      if (typeof query.episode === 'number' && Number.isInteger(query.episode) && query.episode >= 0) {
+      if (
+        typeof query.episode === 'number' &&
+        Number.isInteger(query.episode) &&
+        query.episode >= 0
+      ) {
         params.set('episode_number', String(query.episode));
       }
     }
@@ -598,9 +598,7 @@ export class OpenSubtitlesProvider implements SubtitleProvider {
               ? Math.max(0, Math.floor(attrs.download_count))
               : 0,
           rating:
-            typeof attrs.ratings === 'number' && Number.isFinite(attrs.ratings)
-              ? attrs.ratings
-              : 0,
+            typeof attrs.ratings === 'number' && Number.isFinite(attrs.ratings) ? attrs.ratings : 0,
           fromTrusted: attrs.from_trusted === true,
           hearingImpaired: attrs.hearing_impaired === true,
           foreignPartsOnly: attrs.foreign_parts_only === true,
@@ -680,8 +678,7 @@ export class OpenSubtitlesProvider implements SubtitleProvider {
         if (typeof errPayload.message === 'string' && errPayload.message.trim().length > 0) {
           message = sanitizeErrorMessage(errPayload.message, secrets);
         }
-      } catch {
-      }
+      } catch {}
       this.lastQuota = {
         ...this.lastQuota,
         remaining,
@@ -900,8 +897,7 @@ export class OpenSubtitlesProvider implements SubtitleProvider {
               userLevel = infoData.level.trim();
             }
           }
-        } catch {
-        }
+        } catch {}
 
         return {
           ok: true,

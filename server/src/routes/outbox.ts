@@ -1,16 +1,8 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { EventJobStatus } from '../db';
-import {
-  VALID_OUTBOX_STATUSES,
-  listOutboxJobs,
-  retryOutboxJob,
-} from '../events/outbox';
+import { VALID_OUTBOX_STATUSES, listOutboxJobs, retryOutboxJob } from '../events/outbox';
 
 export interface OutboxRouterDeps {
   db: Database;
@@ -74,10 +66,7 @@ export function createOutboxRouter(deps: OutboxRouterDeps): Hono<{ Variables: Au
       return c.json({ error: 'Outbox job not found' }, 404);
     }
     if (outcome.kind === 'invalid_state') {
-      return c.json(
-        { error: `Cannot retry job in "${outcome.status}" state` },
-        409,
-      );
+      return c.json({ error: `Cannot retry job in "${outcome.status}" state` }, 409);
     }
     if (outcome.kind === 'duplicate_pending') {
       return c.json(

@@ -749,9 +749,9 @@ function normalizeVirtualFolders(payload: unknown): JellyfinLibraryDTO[] {
         ? item.CollectionType.trim()
         : null;
     const locations = Array.isArray(item.Locations)
-      ? item.Locations.filter((loc): loc is string => typeof loc === 'string' && loc.trim().length > 0).map(
-          (loc) => loc.trim(),
-        )
+      ? item.Locations.filter(
+          (loc): loc is string => typeof loc === 'string' && loc.trim().length > 0,
+        ).map((loc) => loc.trim())
       : [];
 
     libraries.push({
@@ -824,7 +824,11 @@ export async function listJellyfinLibraries(
   if (apiKeyCandidate) secrets.push(apiKeyCandidate);
 
   if (!urlCandidate) {
-    throw new JellyfinServiceError('JELLYFIN_NOT_CONFIGURED', 'Jellyfin URL is not configured', 400);
+    throw new JellyfinServiceError(
+      'JELLYFIN_NOT_CONFIGURED',
+      'Jellyfin URL is not configured',
+      400,
+    );
   }
   if (!apiKeyCandidate) {
     throw new JellyfinServiceError(
@@ -866,7 +870,11 @@ export async function triggerJellyfinLibraryRefresh(
   if (apiKeyCandidate) secrets.push(apiKeyCandidate);
 
   if (!urlCandidate) {
-    throw new JellyfinServiceError('JELLYFIN_NOT_CONFIGURED', 'Jellyfin URL is not configured', 400);
+    throw new JellyfinServiceError(
+      'JELLYFIN_NOT_CONFIGURED',
+      'Jellyfin URL is not configured',
+      400,
+    );
   }
   if (!apiKeyCandidate) {
     throw new JellyfinServiceError(
@@ -1329,7 +1337,8 @@ export async function evaluateJellyfinAvailability(
     // libraries, verify via the cached unscoped presence index whether Jellyfin holds hidden items
     // so we never leak hidden titles back through local request_items.
     if (excludedLibraryIdSet.size > 0) {
-      const needsMovieHiddenCheck = local.movieAvailable && !jfMovieAvailable && !suppressLocalMovie;
+      const needsMovieHiddenCheck =
+        local.movieAvailable && !jfMovieAvailable && !suppressLocalMovie;
       const needsSeriesHiddenCheck =
         local.episodes.length > 0 && visibleSeriesIds.length === 0 && !suppressAllLocalEpisodes;
 

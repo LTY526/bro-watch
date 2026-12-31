@@ -48,13 +48,7 @@ export function parseSpeedLimitToBytesPerSec(raw: string | null | undefined): nu
   if (!Number.isFinite(amount) || amount <= 0) return 0;
   const unit = (match[2] ?? '').toUpperCase();
   const multiplier =
-    unit === 'G'
-      ? 1024 * 1024 * 1024
-      : unit === 'M'
-        ? 1024 * 1024
-        : unit === 'K'
-          ? 1024
-          : 1;
+    unit === 'G' ? 1024 * 1024 * 1024 : unit === 'M' ? 1024 * 1024 : unit === 'K' ? 1024 : 1;
   const bytes = Math.floor(amount * multiplier);
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : 0;
 }
@@ -71,10 +65,7 @@ export function formatBytesForAria2SpeedLimit(bytes: number): string {
   return String(rounded);
 }
 
-export function normalizeStoredSpeedLimitString(
-  raw: unknown,
-  fieldName: string,
-): string | null {
+export function normalizeStoredSpeedLimitString(raw: unknown, fieldName: string): string | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw !== 'string') {
     throw new ProviderError(
@@ -131,7 +122,9 @@ export function computeTaskSpeedLimitBytes(input: {
 
 function readJsonSetting(db: Database, key: string): unknown {
   const row = db
-    .query<Pick<SettingRow, 'value_json'>, [string]>('SELECT value_json FROM settings WHERE key = ?')
+    .query<Pick<SettingRow, 'value_json'>, [string]>(
+      'SELECT value_json FROM settings WHERE key = ?',
+    )
     .get(key);
   if (!row) return undefined;
   try {
@@ -469,7 +462,7 @@ export class FulfillmentProviderRegistry {
         const secretVal = state.secrets[field.key] ?? null;
         const hint =
           state.secretHints && field.key in state.secretHints
-            ? state.secretHints[field.key] ?? null
+            ? (state.secretHints[field.key] ?? null)
             : def.formatSecretHint
               ? def.formatSecretHint(field.key, secretVal)
               : null;
@@ -561,11 +554,7 @@ export class FulfillmentProviderRegistry {
             400,
           );
         }
-        if (
-          clearSet.has(key) &&
-          typeof rawVal === 'string' &&
-          rawVal.trim().length > 0
-        ) {
+        if (clearSet.has(key) && typeof rawVal === 'string' && rawVal.trim().length > 0) {
           throw new ProviderError(
             'INVALID_PROVIDER_CONFIG',
             `Cannot set ${key} and clear it in clearSecrets at the same time`,

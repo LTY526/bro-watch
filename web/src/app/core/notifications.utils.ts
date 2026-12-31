@@ -126,10 +126,7 @@ export function isRequestSubmitBlockedByEmail(options: {
   if (options.loadingTargets) {
     return true;
   }
-  return (
-    options.notifyByEmail &&
-    (!options.notifyTargets || options.notifyTargets.length === 0)
-  );
+  return options.notifyByEmail && (!options.notifyTargets || options.notifyTargets.length === 0);
 }
 
 export function formatUnreadBadgeCount(count: number): string {
@@ -138,10 +135,7 @@ export function formatUnreadBadgeCount(count: number): string {
   return safe > 99 ? '99+' : String(safe);
 }
 
-export function formatRelativeNotificationTime(
-  epochMs: number,
-  nowMs = Date.now(),
-): string {
+export function formatRelativeNotificationTime(epochMs: number, nowMs = Date.now()): string {
   if (!Number.isFinite(epochMs) || epochMs <= 0) return '';
   const diffSec = Math.floor((nowMs - epochMs) / 1000);
   if (diffSec < 45) return 'Just now';
@@ -199,9 +193,7 @@ export function applyNotificationReadInList(
   options: { notificationId: number | null; all: boolean; readAt: number },
 ): NotificationDTO[] {
   if (options.all) {
-    return list.map((item) =>
-      item.readAt === null ? { ...item, readAt: options.readAt } : item,
-    );
+    return list.map((item) => (item.readAt === null ? { ...item, readAt: options.readAt } : item));
   }
   if (options.notificationId === null) {
     return [...list];
@@ -229,9 +221,7 @@ export function resolveNotificationNavigation(
   return { commands: ['/requests'] };
 }
 
-export function parseFocusedRequestIdParam(
-  raw: string | null | undefined,
-): number | null {
+export function parseFocusedRequestIdParam(raw: string | null | undefined): number | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return null;

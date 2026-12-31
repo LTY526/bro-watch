@@ -11,12 +11,7 @@ import {
 } from '../db';
 import type { DomainEventBus } from '../events/bus';
 
-export type TerminalRequestStatus =
-  | 'available'
-  | 'partial'
-  | 'failed'
-  | 'declined'
-  | 'cancelled';
+export type TerminalRequestStatus = 'available' | 'partial' | 'failed' | 'declined' | 'cancelled';
 
 export interface RequestRollupSnapshot {
   requestId: number;
@@ -66,11 +61,7 @@ export function canHideRequest(counts: Pick<RequestCounts, 'pending' | 'download
   return counts.pending === 0 && counts.downloading === 0;
 }
 
-export function countHiddenRequestsForUser(
-  db: Database,
-  userId: number,
-  role?: UserRole,
-): number {
+export function countHiddenRequestsForUser(db: Database, userId: number, role?: UserRole): number {
   const effectiveRole =
     role ??
     db.query<{ role: UserRole }, [number]>('SELECT role FROM users WHERE id = ?').get(userId)?.role;
@@ -408,8 +399,7 @@ export function recomputeRequestSummary(
   }
 
   const changed =
-    reqRow.status !== calculated.status ||
-    reqRow.fulfillment_mode !== calculated.fulfillmentMode;
+    reqRow.status !== calculated.status || reqRow.fulfillment_mode !== calculated.fulfillmentMode;
 
   if (options.onlyIfChanged && !changed) {
     return {
@@ -475,10 +465,7 @@ export function reconcileRequestsOnStartup(
         db.query('DELETE FROM user_hidden_requests WHERE request_id = ?').run(req.id);
       }
 
-      if (
-        req.status !== calculated.status ||
-        req.fulfillment_mode !== calculated.fulfillmentMode
-      ) {
+      if (req.status !== calculated.status || req.fulfillment_mode !== calculated.fulfillmentMode) {
         db.query(
           `UPDATE requests
            SET status = ?, fulfillment_mode = ?, version = version + 1, updated_at = ?

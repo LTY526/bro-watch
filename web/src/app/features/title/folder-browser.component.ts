@@ -321,9 +321,7 @@ export class FolderBrowserComponent {
       const result = await this.api.get<BrowseMediaResult>('/api/files/browse', params);
       this.browseResult.set(result);
     } catch (err) {
-      this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Unable to browse directory.',
-      );
+      this.errorMessage.set(err instanceof ApiError ? err.message : 'Unable to browse directory.');
     } finally {
       this.loading.set(false);
     }
@@ -346,9 +344,7 @@ export class FolderBrowserComponent {
       this.toast.success(`Created folder "${created.name}"`);
       await this.browse(created.path);
     } catch (err) {
-      this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Could not create directory.',
-      );
+      this.errorMessage.set(err instanceof ApiError ? err.message : 'Could not create directory.');
     } finally {
       this.creating.set(false);
     }
@@ -400,9 +396,7 @@ export class FolderBrowserComponent {
       );
       this.browseResult.set(result);
     } catch (err) {
-      this.errorMessage.set(
-        err instanceof ApiError ? err.message : 'Unable to load media roots.',
-      );
+      this.errorMessage.set(err instanceof ApiError ? err.message : 'Unable to load media roots.');
     } finally {
       this.loading.set(false);
     }

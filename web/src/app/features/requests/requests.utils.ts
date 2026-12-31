@@ -87,12 +87,7 @@ export function formatSortDirLabel(sortDir: RequestSortDir): string {
 }
 
 export type RequestFilterTab =
-  | 'all'
-  | 'pending'
-  | 'active'
-  | 'partial_failed'
-  | 'completed'
-  | 'declined';
+  'all' | 'pending' | 'active' | 'partial_failed' | 'completed' | 'declined';
 
 export interface DedupeToastSummary {
   message: string;
@@ -111,12 +106,7 @@ export interface TimestampFormatOptions {
 }
 
 export type TimelineEventKind =
-  | 'requested'
-  | 'fulfilled'
-  | 'declined'
-  | 'cancelled'
-  | 'failed'
-  | 'updated';
+  'requested' | 'fulfilled' | 'declined' | 'cancelled' | 'failed' | 'updated';
 
 export type TimelineEventTone = 'neutral' | 'success' | 'destructive' | 'muted';
 
@@ -232,9 +222,7 @@ export function formatDedupeRequestSummary(
   };
 }
 
-export function isRequestQueuingOnly(
-  req: Pick<RequestDTO, 'status' | 'items'>,
-): boolean {
+export function isRequestQueuingOnly(req: Pick<RequestDTO, 'status' | 'items'>): boolean {
   if (req.status !== 'downloading' || !req.items || req.items.length === 0) {
     return false;
   }
@@ -272,8 +260,7 @@ export function formatRequestSummaryCounts(
       }
       if (activeDownloading > 0 || queuing > 0) {
         if (activeDownloading > 0) {
-          const effectivePct =
-            queuing > 0 ? activeProgressSum / activeDownloading : progress;
+          const effectivePct = queuing > 0 ? activeProgressSum / activeDownloading : progress;
           parts.push(`${activeDownloading} Downloading${formatPct(effectivePct)}`);
         }
         if (queuing > 0) {
@@ -301,7 +288,10 @@ export function formatRequestSummaryCounts(
   return parts.length > 0 ? parts.join(' · ') : `${counts.total} item(s)`;
 }
 
-export function matchesRequestTab(request: Pick<RequestDTO, 'status'>, tab: RequestFilterTab): boolean {
+export function matchesRequestTab(
+  request: Pick<RequestDTO, 'status'>,
+  tab: RequestFilterTab,
+): boolean {
   switch (tab) {
     case 'all':
       return true;
@@ -675,7 +665,12 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatEta(etaSeconds: number | null | undefined): string {
-  if (etaSeconds === null || etaSeconds === undefined || !Number.isFinite(etaSeconds) || etaSeconds <= 0) {
+  if (
+    etaSeconds === null ||
+    etaSeconds === undefined ||
+    !Number.isFinite(etaSeconds) ||
+    etaSeconds <= 0
+  ) {
     return '';
   }
   const total = Math.round(etaSeconds);

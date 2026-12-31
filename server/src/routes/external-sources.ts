@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { AppConfig } from '../config';
 import { getKnownSecrets } from '../routes/settings';
 import type { EpisodeMapperService } from '../services/episode-mapper';
@@ -14,9 +10,7 @@ import {
   PROVIDER_ID_PATTERN,
   type FulfillmentProviderRegistry,
 } from '../services/providers/registry';
-import {
-  installStandaloneExternalSubtitles,
-} from '../services/subtitles/external';
+import { installStandaloneExternalSubtitles } from '../services/subtitles/external';
 import { MAX_PROBE_URLS, probeUrls } from '../services/url-probe';
 
 export interface ExternalSourcesRouterDeps {
@@ -199,10 +193,7 @@ export function createExternalSourcesRouter(
 
   router.post('/probe-urls', async (c) => {
     if (providerRegistry && !providerRegistry.isEnabled(db, 'direct_url')) {
-      return c.json(
-        { error: 'Direct URLs provider is disabled', code: 'PROVIDER_DISABLED' },
-        400,
-      );
+      return c.json({ error: 'Direct URLs provider is disabled', code: 'PROVIDER_DISABLED' }, 400);
     }
 
     let body: unknown;
@@ -214,10 +205,7 @@ export function createExternalSourcesRouter(
 
     const parsed = probeUrlsSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid URL probe payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid URL probe payload' }, 400);
     }
 
     const result = await probeUrls(parsed.data.items, {

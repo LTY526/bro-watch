@@ -52,7 +52,14 @@ class FakeAdapter implements DownloaderAdapter {
       totalLength: 4096,
       completedLength: 512,
       downloadSpeed: 1024,
-      files: [{ path: path.join(input.dir, input.out ?? 'file.mkv'), length: 4096, completedLength: 512, selected: true }],
+      files: [
+        {
+          path: path.join(input.dir, input.out ?? 'file.mkv'),
+          length: 4096,
+          completedLength: 512,
+          selected: true,
+        },
+      ],
     });
     return gid;
   }
@@ -292,7 +299,9 @@ describe('Subtitle Routes, Admin RBAC, Atomic Status Re-check, Downloads & Fulfi
       }),
     });
     expect(stageDup.status).toBe(200);
-    expect(((await stageDup.json()) as { result: { deduplicated?: boolean } }).result.deduplicated).toBe(true);
+    expect(
+      ((await stageDup.json()) as { result: { deduplicated?: boolean } }).result.deduplicated,
+    ).toBe(true);
     expect(provider.downloadCalls).toEqual(['5001']);
 
     // 2. Simulate race: download completes while provider.downloadFile('5002') is in flight!
@@ -374,7 +383,9 @@ describe('Subtitle Routes, Admin RBAC, Atomic Status Re-check, Downloads & Fulfi
     expect(singleBody.subtitleWarnings![0]!.code).toBe('OPENSUBTITLES_QUOTA_EXCEEDED');
 
     const stagedRows = db
-      .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+      .query<DownloadSubtitleRow, [number]>(
+        'SELECT * FROM download_subtitles WHERE download_id = ?',
+      )
       .all(singleBody.download.id);
     expect(stagedRows).toHaveLength(1);
     expect(stagedRows[0]!.provider_file_id).toBe('5001');

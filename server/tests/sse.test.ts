@@ -499,18 +499,24 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
           if (!eventMatch || !dataMatch) return null;
           const event = eventMatch[1]!.trim();
           if (event !== 'notification.created' && event !== 'notification.read') return null;
-          return { event, data: JSON.parse(dataMatch[1]!) as { userId: number; [k: string]: unknown } };
+          return {
+            event,
+            data: JSON.parse(dataMatch[1]!) as { userId: number; [k: string]: unknown },
+          };
         })
-        .filter((item): item is { event: string; data: { userId: number; [k: string]: unknown } } => item !== null);
+        .filter(
+          (item): item is { event: string; data: { userId: number; [k: string]: unknown } } =>
+            item !== null,
+        );
 
     const admin1NotifEvents = parseNotifEvents(admin1Out.text);
     const admin2NotifEvents = parseNotifEvents(admin2Out.text);
     const aliceNotifEvents = parseNotifEvents(aliceOut.text);
     const bobNotifEvents = parseNotifEvents(bobOut.text);
 
-    const admin1Id = (
-      runtime.db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'").get()!
-    ).id;
+    const admin1Id = runtime.db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'")
+      .get()!.id;
 
     expect(admin1NotifEvents.map((e) => e.event)).toEqual(['notification.created']);
     expect(admin1NotifEvents.every((e) => e.data.userId === admin1Id)).toBe(true);
@@ -674,8 +680,7 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
 
     // Cookie SSE stream with aged session (>24h) omits Set-Cookie on text/event-stream response
     const cookieToken = adminCookie.split('=')[1]!;
-    const agedWebExpiry =
-      Date.now() + WEB_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
+    const agedWebExpiry = Date.now() + WEB_SESSION_TTL_MS - SLIDING_RENEWAL_THRESHOLD_MS - 60_000;
     db.query('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').run(
       agedWebExpiry,
       hashSessionToken(cookieToken),
@@ -691,9 +696,9 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
     await readChunksUntil(cookieReader, (s) => s.includes(': connected\n\n'));
 
     // Password change disconnects alice's Bearer SSE stream immediately
-    const aliceId = (
-      db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'alice'").get()!
-    ).id;
+    const aliceId = db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'alice'")
+      .get()!.id;
     const patchAlice = await app.request(`/api/users/${aliceId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -731,9 +736,9 @@ describe('Hardened SseBroker (auth, headers, heartbeats, isolation, revocation)'
       }),
     );
 
-    const admin1Id = (
-      db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'").get()!
-    ).id;
+    const admin1Id = db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'")
+      .get()!.id;
 
     const admin1Stream = await app.request('/api/downloads/events', {
       headers: { Cookie: adminCookie },

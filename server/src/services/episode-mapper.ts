@@ -3,15 +3,9 @@ import path from 'node:path';
 import type { DownloadRow, MediaType } from '../db';
 import { getRawSettings } from '../routes/settings';
 import { extractDownloadProvenance } from './download-provenance';
-import {
-  checkJellyfinAvailability,
-  type JellyfinAvailabilityCache,
-} from './jellyfin';
+import { checkJellyfinAvailability, type JellyfinAvailabilityCache } from './jellyfin';
 import { ALLOWED_MEDIA_EXTENSIONS } from './media-validator';
-import {
-  ALLOWED_SUBTITLE_EXTENSIONS,
-  normalizeSubtitleLanguage,
-} from './subtitles/naming';
+import { ALLOWED_SUBTITLE_EXTENSIONS, normalizeSubtitleLanguage } from './subtitles/naming';
 
 export type EpisodeMapperRole = 'video' | 'subtitle' | 'uncategorized';
 export type EpisodeMapperAction = 'download' | 'remove';
@@ -234,7 +228,9 @@ export function parseEpisodeFromFilename(
   }
 
   // Tier 1: explicit season + episode
-  const sxeMatch = stem.match(/(?:^|[^A-Za-z0-9])S(\d{1,3})[._\-\s]*E(\d{1,4})(?:v\d+)?(?=$|[^0-9])/i);
+  const sxeMatch = stem.match(
+    /(?:^|[^A-Za-z0-9])S(\d{1,3})[._\-\s]*E(\d{1,4})(?:v\d+)?(?=$|[^0-9])/i,
+  );
   if (sxeMatch?.[1] && sxeMatch[2]) {
     return {
       season: Number.parseInt(sxeMatch[1], 10),
@@ -341,9 +337,7 @@ export function parseEpisodeFromFilename(
     };
   }
 
-  const dashCandidates = Array.from(
-    stem.matchAll(/ - (\d{1,4})(?:v\d+)?(?=$|[\s\[.(])/gi),
-  );
+  const dashCandidates = Array.from(stem.matchAll(/ - (\d{1,4})(?:v\d+)?(?=$|[\s\[.(])/gi));
   for (const match of dashCandidates) {
     const rawNum = match[1];
     if (!rawNum) continue;
@@ -381,7 +375,9 @@ export function inferSubtitleLanguage(
 ): string {
   const stem = stripKnownExtension(filename).normalize('NFC').trim();
   const fallback =
-    preferredLanguages && preferredLanguages.length > 0 && normalizeSubtitleLanguage(preferredLanguages[0]!)
+    preferredLanguages &&
+    preferredLanguages.length > 0 &&
+    normalizeSubtitleLanguage(preferredLanguages[0]!)
       ? normalizeSubtitleLanguage(preferredLanguages[0]!)!
       : 'zh';
 

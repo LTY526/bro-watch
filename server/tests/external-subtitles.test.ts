@@ -377,9 +377,7 @@ describe('T01: Paired & Standalone External Subtitles and Uncategorized Target E
         fileRole: 'uncategorized',
         sourceUrl: 'https://cdn.example.com/README.txt',
         destinationBaseDir: mediaRoot,
-        externalSubtitles: [
-          { language: 'en', sourceUrl: 'https://cdn.example.com/sub.srt' },
-        ],
+        externalSubtitles: [{ language: 'en', sourceUrl: 'https://cdn.example.com/sub.srt' }],
       }),
     });
     expect(badUncatRes.status).toBe(400);

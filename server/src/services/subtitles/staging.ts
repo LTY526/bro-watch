@@ -22,6 +22,7 @@ import {
   getCanonicalMediaRoots,
   resolveSafeMediaPath,
   type MoveFsOps,
+  type ResolvedMediaPath,
 } from '../filesystem';
 import {
   buildSubtitleFilename,
@@ -88,7 +89,7 @@ function verifyDestinationDirectory(
   videoPath: string,
   mediaRoots: readonly string[],
 ): { realDestDir: string; videoStem: string; mountRoot: string; resolvedVideoPath: string } {
-  let verifiedVideo;
+  let verifiedVideo: ResolvedMediaPath;
   try {
     verifiedVideo = resolveSafeMediaPath(videoPath, mediaRoots, { rejectSymlinkLeaf: true });
   } catch (err) {
@@ -145,7 +146,11 @@ export function writeSubtitleToStagingSync(options: {
 }): string {
   const normalizedLang = normalizeSubtitleLanguage(options.language);
   if (!normalizedLang) {
-    throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${options.language}"`, 400);
+    throw new SubtitleError(
+      'INVALID_LANGUAGE',
+      `Invalid subtitle language "${options.language}"`,
+      400,
+    );
   }
   const normalizedExt = normalizeSubtitleExtension(options.extension);
   if (!normalizedExt) {
@@ -157,7 +162,7 @@ export function writeSubtitleToStagingSync(options: {
   }
 
   const stagingDir = getSubtitleStagingDir(options.mountRoot, options.downloadId);
-  let verifiedDir;
+  let verifiedDir: ResolvedMediaPath;
   try {
     verifiedDir = resolveSafeMediaPath(stagingDir, options.mediaRoots, {
       allowIncomplete: true,
@@ -179,7 +184,7 @@ export function writeSubtitleToStagingSync(options: {
   const stagedFilename = `${safeProvider}-${safeFileId}.${normalizedLang}${normalizedExt}`;
   const candidatePath = path.join(verifiedDir.resolvedPath, stagedFilename);
 
-  let verifiedFile;
+  let verifiedFile: ResolvedMediaPath;
   try {
     verifiedFile = resolveSafeMediaPath(candidatePath, options.mediaRoots, {
       allowIncomplete: true,
@@ -207,8 +212,7 @@ export function writeSubtitleToStagingSync(options: {
     if (tmpCreated) {
       try {
         unlinkSync(tmpPath);
-      } catch {
-      }
+      } catch {}
     }
   }
 }
@@ -218,7 +222,11 @@ export function writeSubtitleNextToVideoSync(
 ): WrittenSubtitleFile {
   const normalizedLang = normalizeSubtitleLanguage(options.language);
   if (!normalizedLang) {
-    throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${options.language}"`, 400);
+    throw new SubtitleError(
+      'INVALID_LANGUAGE',
+      `Invalid subtitle language "${options.language}"`,
+      400,
+    );
   }
   const normalizedExt = normalizeSubtitleExtension(options.extension);
   if (!normalizedExt) {
@@ -319,8 +327,7 @@ export function writeSubtitleNextToVideoSync(
     if (tmpCreated) {
       try {
         ops.unlinkSync(tmpPath);
-      } catch {
-      }
+      } catch {}
     }
   }
 }
@@ -330,7 +337,11 @@ export function moveStagedSubtitleNextToVideoSync(
 ): WrittenSubtitleFile {
   const normalizedLang = normalizeSubtitleLanguage(options.language);
   if (!normalizedLang) {
-    throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${options.language}"`, 400);
+    throw new SubtitleError(
+      'INVALID_LANGUAGE',
+      `Invalid subtitle language "${options.language}"`,
+      400,
+    );
   }
   const normalizedExt = normalizeSubtitleExtension(options.extension);
   if (!normalizedExt) {
@@ -341,7 +352,7 @@ export function moveStagedSubtitleNextToVideoSync(
     );
   }
 
-  let verifiedStaged;
+  let verifiedStaged: ResolvedMediaPath;
   try {
     verifiedStaged = resolveSafeMediaPath(options.stagedPath, options.mediaRoots, {
       allowIncomplete: true,
@@ -356,7 +367,11 @@ export function moveStagedSubtitleNextToVideoSync(
 
   const srcStat = safeLstat(verifiedStaged.resolvedPath);
   if (!srcStat || !srcStat.isFile() || srcStat.isSymbolicLink()) {
-    throw new SubtitleError('STAGED_SUBTITLE_MISSING', 'Staged subtitle file is missing or invalid', 404);
+    throw new SubtitleError(
+      'STAGED_SUBTITLE_MISSING',
+      'Staged subtitle file is missing or invalid',
+      404,
+    );
   }
 
   const ops = {
@@ -504,8 +519,7 @@ export function cleanupStagedSubtitles(
     if (existsSync(verified.resolvedPath)) {
       rmSync(verified.resolvedPath, { recursive: true, force: true });
     }
-  } catch {
-  }
+  } catch {}
 }
 
 export function finalizeStagedSubtitles(

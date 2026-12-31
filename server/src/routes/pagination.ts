@@ -45,28 +45,13 @@ export function parsePaginationQuery(
   const pageRes = parseNonNegativeIntParam(getQuery('page'), 'page', 1, MAX_PAGE);
   if (!pageRes.ok) return pageRes;
 
-  const pageSizeRes = parseNonNegativeIntParam(
-    getQuery('pageSize'),
-    'pageSize',
-    1,
-    MAX_PAGE_SIZE,
-  );
+  const pageSizeRes = parseNonNegativeIntParam(getQuery('pageSize'), 'pageSize', 1, MAX_PAGE_SIZE);
   if (!pageSizeRes.ok) return pageSizeRes;
 
-  const limitRes = parseNonNegativeIntParam(
-    getQuery('limit'),
-    'limit',
-    1,
-    MAX_LEGACY_LIMIT,
-  );
+  const limitRes = parseNonNegativeIntParam(getQuery('limit'), 'limit', 1, MAX_LEGACY_LIMIT);
   if (!limitRes.ok) return limitRes;
 
-  const offsetRes = parseNonNegativeIntParam(
-    getQuery('offset'),
-    'offset',
-    0,
-    MAX_OFFSET,
-  );
+  const offsetRes = parseNonNegativeIntParam(getQuery('offset'), 'offset', 0, MAX_OFFSET);
   if (!offsetRes.ok) return offsetRes;
 
   const effectivePageSize = pageSizeRes.value ?? limitRes.value ?? DEFAULT_PAGE_SIZE;
@@ -94,11 +79,7 @@ export function parsePaginationQuery(
   };
 }
 
-export function buildPaginationMeta(
-  page: number,
-  pageSize: number,
-  total: number,
-): PaginationMeta {
+export function buildPaginationMeta(page: number, pageSize: number, total: number): PaginationMeta {
   const safePageSize = Math.max(1, Math.floor(pageSize));
   const safeTotal = Math.max(0, Math.floor(total));
   const safePage = Math.max(1, Math.floor(page));

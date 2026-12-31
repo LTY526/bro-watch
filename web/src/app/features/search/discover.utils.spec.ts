@@ -108,9 +108,7 @@ describe('discover.utils', () => {
         resolveShelfTitle(makeShelf({ mediaType: 'movie', catalogId: 'year', genre: 'current' })),
       ).toBe('New Movies');
       expect(
-        resolveShelfTitle(
-          makeShelf({ mediaType: 'series', catalogId: 'year', genre: 'current' }),
-        ),
+        resolveShelfTitle(makeShelf({ mediaType: 'series', catalogId: 'year', genre: 'current' })),
       ).toBe('New TV Series');
       expect(
         resolveShelfTitle(
@@ -160,7 +158,13 @@ describe('discover.utils', () => {
     const shelves: UserCatalogShelf[] = [
       makeShelf({ id: 'm-top', mediaType: 'movie', catalogId: 'top', enabled: true }),
       makeShelf({ id: 's-top', mediaType: 'series', catalogId: 'top', enabled: true }),
-      makeShelf({ id: 'm-year', mediaType: 'movie', catalogId: 'year', genre: 'current', enabled: false }),
+      makeShelf({
+        id: 'm-year',
+        mediaType: 'movie',
+        catalogId: 'year',
+        genre: 'current',
+        enabled: false,
+      }),
       makeShelf({ id: 's-rate', mediaType: 'series', catalogId: 'imdbRating', enabled: true }),
     ];
 
@@ -222,7 +226,10 @@ describe('discover.utils', () => {
   describe('preview slicing, page merging, and availability ID deduplication', () => {
     it('caps carousel preview items to DISCOVER_SHELF_PREVIEW_LIMIT by default', () => {
       const cards = Array.from({ length: 30 }, (_, idx) =>
-        makeCard({ imdbId: `tt0000${String(idx + 1).padStart(3, '0')}`, title: `Title ${idx + 1}` }),
+        makeCard({
+          imdbId: `tt0000${String(idx + 1).padStart(3, '0')}`,
+          title: `Title ${idx + 1}`,
+        }),
       );
       const preview = sliceShelfPreview(cards);
       expect(preview.length).toBe(DISCOVER_SHELF_PREVIEW_LIMIT);
@@ -487,7 +494,11 @@ describe('discover.utils', () => {
         hasDuplicateShelf(shelves, { mediaType: 'series', catalogId: 'top', genre: 'Sci-Fi' }),
       ).toBe(false);
       expect(
-        hasDuplicateShelf(shelves, { mediaType: 'movie', catalogId: 'imdbRating', genre: 'Sci-Fi' }),
+        hasDuplicateShelf(shelves, {
+          mediaType: 'movie',
+          catalogId: 'imdbRating',
+          genre: 'Sci-Fi',
+        }),
       ).toBe(false);
       expect(
         hasDuplicateShelf(shelves, { mediaType: 'movie', catalogId: 'year', genre: '2025' }),
@@ -598,13 +609,15 @@ describe('discover.utils', () => {
         expect(ctrlLabel.code).toBe('INVALID_LABEL');
       }
 
-      const fullList: UserCatalogShelf[] = Array.from({ length: MAX_USER_CATALOG_SHELVES }, (_, i) =>
-        makeShelf({
-          id: `custom-shelf-${i + 1}`,
-          mediaType: 'movie',
-          catalogId: 'top',
-          genre: `Genre-${i + 1}`,
-        }),
+      const fullList: UserCatalogShelf[] = Array.from(
+        { length: MAX_USER_CATALOG_SHELVES },
+        (_, i) =>
+          makeShelf({
+            id: `custom-shelf-${i + 1}`,
+            mediaType: 'movie',
+            catalogId: 'top',
+            genre: `Genre-${i + 1}`,
+          }),
       );
       const overflow = addCustomShelf(fullList, {
         mediaType: 'series',

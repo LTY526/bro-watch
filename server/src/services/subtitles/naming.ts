@@ -115,7 +115,9 @@ export function buildSubtitleFilename(
   const maxStemBytes = Math.max(1, MAX_COMPONENT_UTF8_BYTES - suffixBytes);
 
   const clampedStem =
-    clampUtf8Bytes(videoStem, maxStemBytes).replace(/[.\s]+$/, '').trim() || 'subtitle';
+    clampUtf8Bytes(videoStem, maxStemBytes)
+      .replace(/[.\s]+$/, '')
+      .trim() || 'subtitle';
   return `${clampedStem}${suffix}`;
 }
 

@@ -368,7 +368,9 @@ describe('SubtitlesService: Naming, Targets, Serialized No-Clobber Writes & Batc
         episode: 1,
         source: 'jellyfin',
         videoPath: ep1Path,
-        existingSubtitles: [{ filename: 'Andor - S01E01.en.srt', language: 'en', extension: '.srt' }],
+        existingSubtitles: [
+          { filename: 'Andor - S01E01.en.srt', language: 'en', extension: '.srt' },
+        ],
       });
       expect(response.targets[1]).toMatchObject({
         season: 1,

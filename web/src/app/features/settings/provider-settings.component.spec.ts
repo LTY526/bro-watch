@@ -216,17 +216,18 @@ describe('ProviderSettingsComponent (T02)', () => {
       },
     };
 
-    const { component, putCalls, postCalls, emittedUpdates, toastSuccesses } = createProviderHarness({
-      provider: aiostreams,
-      postHandler: async () => ({
-        ok: true,
-        message: 'Connected to AIOStreams Pro',
-        details: [
-          { label: 'Addon Name', value: 'AIOStreams Pro' },
-          { label: 'Version', value: '2.1.0' },
-        ],
-      }),
-    });
+    const { component, putCalls, postCalls, emittedUpdates, toastSuccesses } =
+      createProviderHarness({
+        provider: aiostreams,
+        postHandler: async () => ({
+          ok: true,
+          message: 'Connected to AIOStreams Pro',
+          details: [
+            { label: 'Addon Name', value: 'AIOStreams Pro' },
+            { label: 'Version', value: '2.1.0' },
+          ],
+        }),
+      });
 
     // Stored secret allows Test Connection without re-typing URL
     expect(component.canTest()).toBe(true);
@@ -350,30 +351,31 @@ describe('ProviderSettingsComponent (T02)', () => {
     };
 
     let testFailOnce = true;
-    const { component, putCalls, postCalls, emittedUpdates, toastSuccesses } = createProviderHarness({
-      provider: syntheticFourthProvider,
-      globalLimits: {
-        maxConcurrentDownloads: 4,
-        downloadSpeedLimit: '50M',
-        downloadPerFileSpeedLimit: '25M',
-        downloadSplit: 16,
-      },
-      postHandler: async () => {
-        if (testFailOnce) {
-          testFailOnce = false;
-          return { ok: false, error: 'Invalid CloudBox token' };
-        }
-        return {
-          ok: true,
-          message: 'Connected to CloudBox Drive (2 mounts)',
-          details: [{ label: 'Region', value: 'eu-west' }],
-          items: [
-            { name: 'movies', path: '/movies' },
-            { name: 'shows', path: '/shows' },
-          ],
-        };
-      },
-    });
+    const { component, putCalls, postCalls, emittedUpdates, toastSuccesses } =
+      createProviderHarness({
+        provider: syntheticFourthProvider,
+        globalLimits: {
+          maxConcurrentDownloads: 4,
+          downloadSpeedLimit: '50M',
+          downloadPerFileSpeedLimit: '25M',
+          downloadSplit: 16,
+        },
+        postHandler: async () => {
+          if (testFailOnce) {
+            testFailOnce = false;
+            return { ok: false, error: 'Invalid CloudBox token' };
+          }
+          return {
+            ok: true,
+            message: 'Connected to CloudBox Drive (2 mounts)',
+            details: [{ label: 'Region', value: 'eu-west' }],
+            items: [
+              { name: 'movies', path: '/movies' },
+              { name: 'shows', path: '/shows' },
+            ],
+          };
+        },
+      });
 
     // Initially disabled and missing requiredForTest fields -> cannot test
     expect(component.statusBadge()).toEqual({ label: 'DISABLED', tone: 'disabled' });
@@ -512,9 +514,19 @@ describe('ProviderSettingsComponent (T02)', () => {
       uiKind: 'remote_browser',
       retryStrategy: 'auto_resolve_ref',
       supportsTest: true,
-      endpoints: { browse: '/api/providers/openlist/list', probe: null, test: '/api/providers/openlist/test' },
+      endpoints: {
+        browse: '/api/providers/openlist/list',
+        probe: null,
+        test: '/api/providers/openlist/test',
+      },
       configSchema: [
-        { key: 'url', label: 'Server URL', type: 'url', requiredWhenEnabled: true, requiredForTest: true },
+        {
+          key: 'url',
+          label: 'Server URL',
+          type: 'url',
+          requiredWhenEnabled: true,
+          requiredForTest: true,
+        },
       ],
       config: { url: 'http://192.168.1.50:5244' },
       secretFields: {},

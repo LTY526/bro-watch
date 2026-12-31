@@ -62,9 +62,7 @@ const OPENLIST_CONFIG_SCHEMA: readonly ProviderConfigFieldSchema[] = [
   },
 ];
 
-export function createOpenListProvider(
-  deps: OpenListProviderDeps,
-): FulfillmentProviderDefinition {
+export function createOpenListProvider(deps: OpenListProviderDeps): FulfillmentProviderDefinition {
   const { openlistService } = deps;
 
   return {

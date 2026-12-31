@@ -25,10 +25,7 @@ export class SourcePickerPreferencesError extends Error {
   readonly status: 400;
   readonly code: SourcePickerPreferencesErrorCode;
 
-  constructor(
-    message: string,
-    code: SourcePickerPreferencesErrorCode = 'INVALID_PREFERENCES',
-  ) {
+  constructor(message: string, code: SourcePickerPreferencesErrorCode = 'INVALID_PREFERENCES') {
     super(message);
     this.name = 'SourcePickerPreferencesError';
     this.status = 400;

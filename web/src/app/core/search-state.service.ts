@@ -139,7 +139,10 @@ export function clampVisibleCount(
 ): number {
   const safeTotal = Math.max(0, Math.floor(Number.isFinite(totalResults) ? totalResults : 0));
   if (safeTotal === 0) return 0;
-  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SEARCH_BATCH_SIZE));
+  const safeBatch = Math.max(
+    1,
+    Math.floor(Number.isFinite(batchSize) ? batchSize : SEARCH_BATCH_SIZE),
+  );
   if (visibleCount === undefined || !Number.isFinite(visibleCount) || visibleCount <= 0) {
     return Math.min(safeTotal, safeBatch);
   }
@@ -168,11 +171,7 @@ export class SearchStateService {
     const key = buildSearchCacheKey(input.type, query);
     const existing = query ? this.cache.get(key) : undefined;
     const scrollY =
-      input.scrollY !== undefined
-        ? clampScrollY(input.scrollY)
-        : existing
-          ? existing.scrollY
-          : 0;
+      input.scrollY !== undefined ? clampScrollY(input.scrollY) : existing ? existing.scrollY : 0;
     const visibleCount = clampVisibleCount(
       input.visibleCount !== undefined ? input.visibleCount : existing?.visibleCount,
       input.results.length,

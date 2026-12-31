@@ -194,15 +194,17 @@ function createHarness(options: {
       getCalls.push(path);
       if (path === '/api/downloads') {
         const list =
-          options.downloadsResponses?.[Math.min(dlCallIdx, (options.downloadsResponses?.length ?? 1) - 1)] ??
-          [];
+          options.downloadsResponses?.[
+            Math.min(dlCallIdx, (options.downloadsResponses?.length ?? 1) - 1)
+          ] ?? [];
         dlCallIdx += 1;
         return { downloads: list } as T;
       }
       if (path === '/api/requests') {
         const list =
-          options.requestsResponses?.[Math.min(reqCallIdx, (options.requestsResponses?.length ?? 1) - 1)] ??
-          [];
+          options.requestsResponses?.[
+            Math.min(reqCallIdx, (options.requestsResponses?.length ?? 1) - 1)
+          ] ?? [];
         const counts =
           options.requestStatusCounts?.[
             Math.min(reqCallIdx, (options.requestStatusCounts?.length ?? 1) - 1)
@@ -272,7 +274,7 @@ function createHarness(options: {
       }
       if (path === '/api/requests/bulk-hide') {
         const ids = Array.isArray((body as { requestIds?: unknown })?.requestIds)
-          ? ((body as { requestIds: number[] }).requestIds)
+          ? (body as { requestIds: number[] }).requestIds
           : [];
         return {
           hiddenIds: ids.filter((id) => id !== 33),
@@ -282,7 +284,7 @@ function createHarness(options: {
       }
       if (path === '/api/requests/bulk-unhide') {
         const ids = Array.isArray((body as { requestIds?: unknown })?.requestIds)
-          ? ((body as { requestIds: number[] }).requestIds)
+          ? (body as { requestIds: number[] }).requestIds
           : [];
         return {
           unhiddenIds: ids,
@@ -357,8 +359,18 @@ async function flushMicrotasks(): Promise<void> {
 
 describe('DownloadsStoreService', () => {
   it('connects Admins to /api/downloads/events, fetches both snapshots, and syncs QueueStateService', async () => {
-    const activeDl = makeDownload({ id: 1, status: 'downloading', downloadedBytes: 500_000_000, totalBytes: 1_000_000_000 });
-    const completedDl = makeDownload({ id: 2, status: 'completed', downloadedBytes: 1_000_000_000, totalBytes: 1_000_000_000 });
+    const activeDl = makeDownload({
+      id: 1,
+      status: 'downloading',
+      downloadedBytes: 500_000_000,
+      totalBytes: 1_000_000_000,
+    });
+    const completedDl = makeDownload({
+      id: 2,
+      status: 'completed',
+      downloadedBytes: 1_000_000_000,
+      totalBytes: 1_000_000_000,
+    });
     const req = makeRequest({ id: 10 });
 
     const { store, queueState, createdSources, getCalls } = createHarness({
@@ -435,12 +447,25 @@ describe('DownloadsStoreService', () => {
   });
 
   it('refetches fresh REST snapshots automatically upon SSE reconnect after a drop', async () => {
-    const firstDl = makeDownload({ id: 1, status: 'downloading', downloadedBytes: 100_000_000, totalBytes: 1_000_000_000 });
-    const secondDl = makeDownload({ id: 1, status: 'completed', downloadedBytes: 1_000_000_000, totalBytes: 1_000_000_000 });
+    const firstDl = makeDownload({
+      id: 1,
+      status: 'downloading',
+      downloadedBytes: 100_000_000,
+      totalBytes: 1_000_000_000,
+    });
+    const secondDl = makeDownload({
+      id: 1,
+      status: 'completed',
+      downloadedBytes: 1_000_000_000,
+      totalBytes: 1_000_000_000,
+    });
 
     const { store, queueState, createdSources, getCalls } = createHarness({
       downloadsResponses: [[firstDl], [secondDl]],
-      requestsResponses: [[makeRequest({ status: 'downloading' })], [makeRequest({ status: 'available' })]],
+      requestsResponses: [
+        [makeRequest({ status: 'downloading' })],
+        [makeRequest({ status: 'available' })],
+      ],
     });
 
     store.syncForUser({ id: 1, username: 'admin', role: 'admin' });
@@ -622,10 +647,7 @@ describe('DownloadsStoreService', () => {
   it('refreshes non-admin credits when cancelling a request', async () => {
     const { store, getCalls, deleteCalls } = createHarness({
       requestsResponses: [[makeRequest({ id: 77, status: 'pending' })]],
-      creditsResponses: [
-        makeCreditSummary({ balance: 4 }),
-        makeCreditSummary({ balance: 5 }),
-      ],
+      creditsResponses: [makeCreditSummary({ balance: 4 }), makeCreditSummary({ balance: 5 })],
     });
 
     store.syncForUser({ id: 2, username: 'alex', role: 'user' });
@@ -790,11 +812,7 @@ describe('DownloadsStoreService', () => {
     const otherReq = makeRequest({ id: 22, status: 'available' });
 
     const { store, createdSources, postCalls, deleteCalls } = createHarness({
-      requestsResponses: [
-        [finishedReq, otherReq],
-        [finishedReq, otherReq],
-        [finishedReq],
-      ],
+      requestsResponses: [[finishedReq, otherReq], [finishedReq, otherReq], [finishedReq]],
       hiddenCounts: [0, 0, 1],
     });
 

@@ -71,8 +71,7 @@ describe('T01: Explicit Direct URL Probe (R05, D10)', () => {
           status: 206,
           headers: {
             'content-type': 'video/mp4; charset=binary',
-            'content-disposition':
-              "attachment; filename*=UTF-8''%E7%AC%AC01%E9%9B%86.mp4",
+            'content-disposition': "attachment; filename*=UTF-8''%E7%AC%AC01%E9%9B%86.mp4",
             'content-range': 'bytes 0-0/987654321',
             'content-length': '1',
           },

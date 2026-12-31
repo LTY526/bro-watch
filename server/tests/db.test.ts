@@ -12,11 +12,7 @@ import {
   withImmediateTx,
   type Migration,
 } from '../src/db';
-import {
-  maskManifestHost,
-  redactSecrets,
-  sanitizeErrorMessage,
-} from '../src/security/redact';
+import { maskManifestHost, redactSecrets, sanitizeErrorMessage } from '../src/security/redact';
 
 const tempDirs: string[] = [];
 
@@ -220,31 +216,39 @@ describe('SQLite database initialization and migrations', () => {
 
     try {
       withImmediateTx(db, () => {
-        db.query(
-          'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-        ).run('k1', '"v1"', now);
+        db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+          'k1',
+          '"v1"',
+          now,
+        );
       });
 
       expect(() => {
         withImmediateTx(db, () => {
-          db.query(
-            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('k2', '"v2"', now);
+          db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+            'k2',
+            '"v2"',
+            now,
+          );
           throw new Error('rollback outer');
         });
       }).toThrow('rollback outer');
 
       // Nested savepoint: inner error caught preserves outer work
       withImmediateTx(db, () => {
-        db.query(
-          'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-        ).run('k3', '"v3"', now);
+        db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+          'k3',
+          '"v3"',
+          now,
+        );
 
         try {
           withImmediateTx(db, () => {
-            db.query(
-              'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-            ).run('k4', '"v4"', now);
+            db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+              'k4',
+              '"v4"',
+              now,
+            );
             throw new Error('rollback inner');
           });
         } catch {
@@ -255,22 +259,28 @@ describe('SQLite database initialization and migrations', () => {
       // Async function must be rejected BEFORE starting tx so neither pre- nor post-await writes run
       expect(() => {
         withImmediateTx(db, (async () => {
-          db.query(
-            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('k5_before_await', '"v5"', now);
+          db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+            'k5_before_await',
+            '"v5"',
+            now,
+          );
           await Promise.resolve();
-          db.query(
-            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('k5_after_await', '"v5"', now);
+          db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+            'k5_after_await',
+            '"v5"',
+            now,
+          );
         }) as unknown as () => void);
       }).toThrow('withImmediateTx callback must be synchronous');
 
       // Plain function returning a rejected Promise must roll back cleanly without unhandled rejection
       expect(() => {
         withImmediateTx(db, (() => {
-          db.query(
-            'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-          ).run('k6_thenable', '"v6"', now);
+          db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+            'k6_thenable',
+            '"v6"',
+            now,
+          );
           return Promise.reject(new Error('late promise rejection'));
         }) as unknown as () => void);
       }).toThrow('withImmediateTx callback must be synchronous');
@@ -941,8 +951,9 @@ describe('SQLite database initialization and migrations', () => {
           .run(aliceId, now, now).lastInsertRowid,
       );
       expect(
-        db.query<{ origin: string }, [number]>('SELECT origin FROM requests WHERE id = ?').get(directReqId)
-          ?.origin,
+        db
+          .query<{ origin: string }, [number]>('SELECT origin FROM requests WHERE id = ?')
+          .get(directReqId)?.origin,
       ).toBe('direct');
 
       expect(() => {
@@ -993,7 +1004,9 @@ describe('SQLite database initialization and migrations', () => {
       ) VALUES ('movie', ?, ?, -1, -1, 'completed', ?, '/media', '/media/x.mkv', '/media/.incomplete/1', 'error', 1, ?, ?)`,
     );
 
-    const nullFpId = Number(insertLegacyDownload.run('tt0000001', 'Null FP', null, now, now).lastInsertRowid);
+    const nullFpId = Number(
+      insertLegacyDownload.run('tt0000001', 'Null FP', null, now, now).lastInsertRowid,
+    );
     const noProvId = Number(
       insertLegacyDownload.run('tt0000002', 'No Provider Key', '{"resolution":"1080p"}', now, now)
         .lastInsertRowid,
@@ -1081,7 +1094,8 @@ describe('SQLite database initialization and migrations', () => {
 
 describe('Secret redaction and host masking', () => {
   test('redactSecrets scrubs configured manifest URLs, stream tokens, headers, and query params', () => {
-    const manifestUrl = 'https://addon.example.com/secret-config-blob-xyz987/manifest.json?apikey=myAddonKey123';
+    const manifestUrl =
+      'https://addon.example.com/secret-config-blob-xyz987/manifest.json?apikey=myAddonKey123';
     const jellyfinKey = 'jf_super_secret_api_key_999';
 
     const rawLog = [
@@ -1123,7 +1137,9 @@ describe('Secret redaction and host masking', () => {
 
   test('maskManifestHost extracts host safely without credentials, path, or query', () => {
     expect(
-      maskManifestHost('https://user:pass@addon.example.com:8443/very/secret/manifest.json?key=abc'),
+      maskManifestHost(
+        'https://user:pass@addon.example.com:8443/very/secret/manifest.json?key=abc',
+      ),
     ).toBe('addon.example.com:8443');
     expect(maskManifestHost('https://addon.example.com/secret/manifest.json')).toBe(
       'addon.example.com',

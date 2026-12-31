@@ -8,10 +8,7 @@ import {
   type DownloadSubtitleRow,
   type MediaType,
 } from '../../db';
-import {
-  DEFAULT_JELLYFIN_DEBOUNCE_MS,
-  enqueueJellyfinRefresh,
-} from '../../listeners/jellyfin';
+import { DEFAULT_JELLYFIN_DEBOUNCE_MS, enqueueJellyfinRefresh } from '../../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
 import {
@@ -20,21 +17,16 @@ import {
   getEffectiveMediaRootsWithRowRoot,
   resolveSafeMediaPath,
   type MoveFsOps,
+  type ResolvedMediaPath,
 } from '../filesystem';
-import {
-  normalizeSubtitleLanguage,
-  normalizeSubtitlePreferredLanguages,
-} from './naming';
+import { normalizeSubtitleLanguage, normalizeSubtitlePreferredLanguages } from './naming';
 import {
   SubtitleError,
   type SubtitleCandidateDTO,
   type SubtitleProvider,
   type SubtitleQuotaInfo,
 } from './provider';
-import {
-  writeSubtitleNextToVideoSync,
-  writeSubtitleToStagingSync,
-} from './staging';
+import { writeSubtitleNextToVideoSync, writeSubtitleToStagingSync } from './staging';
 import { getSubtitleTargets, type SubtitleTargetsResponse } from './targets';
 
 export const DEFAULT_SUBTITLE_BATCH_CONCURRENCY = 2;
@@ -173,7 +165,10 @@ export class SubtitlesService {
     this.provider = options.provider;
     this.jellyfinFetch = options.jellyfinFetch;
     this.jellyfinDebounceMs = options.jellyfinDebounceMs ?? DEFAULT_JELLYFIN_DEBOUNCE_MS;
-    this.batchConcurrency = Math.max(1, options.batchConcurrency ?? DEFAULT_SUBTITLE_BATCH_CONCURRENCY);
+    this.batchConcurrency = Math.max(
+      1,
+      options.batchConcurrency ?? DEFAULT_SUBTITLE_BATCH_CONCURRENCY,
+    );
     this.batchDelayMs = Math.max(0, options.batchDelayMs ?? DEFAULT_SUBTITLE_BATCH_DELAY_MS);
     this.denylistedSystemRoots = options.denylistedSystemRoots;
     this.fsOps = options.fsOps;
@@ -206,9 +201,7 @@ export class SubtitlesService {
       return normalized;
     }
     const raw = getRawSettings(this.db);
-    return raw.subtitlePreferredLanguages.length > 0
-      ? raw.subtitlePreferredLanguages
-      : ['en'];
+    return raw.subtitlePreferredLanguages.length > 0 ? raw.subtitlePreferredLanguages : ['en'];
   }
 
   private async withDirectoryLock<T>(targetDir: string, fn: () => T | Promise<T>): Promise<T> {
@@ -267,9 +260,7 @@ export class SubtitlesService {
     };
   }
 
-  async batchMatchSubtitles(
-    input: BatchSubtitleMatchRequest,
-  ): Promise<BatchSubtitleMatchResponse> {
+  async batchMatchSubtitles(input: BatchSubtitleMatchRequest): Promise<BatchSubtitleMatchResponse> {
     const languages = this.resolveLanguages(input.languages);
     const matchImdb = input.matchImdb !== false;
     const normalizedImdb = input.imdbId.trim().toLowerCase();
@@ -298,8 +289,7 @@ export class SubtitlesService {
         const rankingParts = [ep.videoFilename, releaseHint].filter(
           (v): v is string => typeof v === 'string' && v.trim().length > 0,
         );
-        const videoFilenameContext =
-          rankingParts.length > 1 ? rankingParts : rankingParts[0];
+        const videoFilenameContext = rankingParts.length > 1 ? rankingParts : rankingParts[0];
 
         try {
           const candidates = await this.provider.search({
@@ -380,11 +370,15 @@ export class SubtitlesService {
   }): Promise<{ result: DownloadSubtitleItemResult; quota: SubtitleQuotaInfo }> {
     const normalizedLang = normalizeSubtitleLanguage(input.language);
     if (!normalizedLang) {
-      throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${input.language}"`, 400);
+      throw new SubtitleError(
+        'INVALID_LANGUAGE',
+        `Invalid subtitle language "${input.language}"`,
+        400,
+      );
     }
 
     const effectiveRoots = this.getEffectiveMediaRoots();
-    let verifiedVideo;
+    let verifiedVideo: ResolvedMediaPath;
     try {
       verifiedVideo = resolveSafeMediaPath(input.videoPath, effectiveRoots, {
         rejectSymlinkLeaf: true,
@@ -436,7 +430,11 @@ export class SubtitlesService {
   }): Promise<{ result: DownloadSubtitleItemResult; quota: SubtitleQuotaInfo }> {
     const normalizedLang = normalizeSubtitleLanguage(input.language);
     if (!normalizedLang) {
-      throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${input.language}"`, 400);
+      throw new SubtitleError(
+        'INVALID_LANGUAGE',
+        `Invalid subtitle language "${input.language}"`,
+        400,
+      );
     }
 
     const providerId = this.provider.id;
@@ -459,7 +457,7 @@ export class SubtitlesService {
     }
 
     if (preRow.status === 'completed') {
-      let verifiedCompleted;
+      let verifiedCompleted: ResolvedMediaPath;
       try {
         verifiedCompleted = resolveSafeMediaPath(
           preRow.destination_path,
@@ -489,7 +487,11 @@ export class SubtitlesService {
         )
         .get(input.downloadId, providerId, providerFileId);
 
-      if (existingStaged && existingStaged.status === 'staged' && existsSync(existingStaged.staged_path)) {
+      if (
+        existingStaged &&
+        existingStaged.status === 'staged' &&
+        existsSync(existingStaged.staged_path)
+      ) {
         const quota = this.provider.getLastKnownQuota?.() ?? {
           remaining: null,
           resetTimeUtc: null,
@@ -534,13 +536,11 @@ export class SubtitlesService {
         const rowMediaRoots = this.getMediaRootsForRow(currentRow.destination_root);
 
         if (currentRow.status === 'completed') {
-          let verifiedCompleted;
+          let verifiedCompleted: ResolvedMediaPath;
           try {
-            verifiedCompleted = resolveSafeMediaPath(
-              currentRow.destination_path,
-              rowMediaRoots,
-              { rejectSymlinkLeaf: true },
-            );
+            verifiedCompleted = resolveSafeMediaPath(currentRow.destination_path, rowMediaRoots, {
+              rejectSymlinkLeaf: true,
+            });
           } catch (err) {
             if (err instanceof FilesystemError) {
               throw new SubtitleError(err.code, err.message, err.statusCode);
@@ -762,9 +762,7 @@ export class SubtitlesService {
         const message = sanitizeErrorMessage(err, secrets) || 'Failed to stage subtitle';
         warnings.push({
           downloadId,
-          ...(options?.requestItemId !== undefined
-            ? { requestItemId: options.requestItemId }
-            : {}),
+          ...(options?.requestItemId !== undefined ? { requestItemId: options.requestItemId } : {}),
           provider: sub.provider ?? this.provider.id,
           providerFileId: String(sub.providerFileId),
           language: sub.language.trim().toLowerCase(),

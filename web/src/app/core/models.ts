@@ -19,11 +19,7 @@ export interface CreditSummaryDTO {
 }
 
 export type CreditLedgerReason =
-  | 'initial_grant'
-  | 'daily_refill'
-  | 'request_spend'
-  | 'request_refund'
-  | 'admin_adjust';
+  'initial_grant' | 'daily_refill' | 'request_spend' | 'request_refund' | 'admin_adjust';
 
 export interface CreditLedgerEntryDTO {
   id: number;
@@ -259,17 +255,9 @@ export interface OpenListTestResult {
 export type ProviderUiKind = 'stream_search' | 'remote_browser' | 'url_paste';
 
 export type ProviderRetryStrategy =
-  | 'auto_refetch_stream'
-  | 'auto_resolve_ref'
-  | 'fresh_url_required';
+  'auto_refetch_stream' | 'auto_resolve_ref' | 'fresh_url_required';
 
-export type ProviderConfigFieldType =
-  | 'url'
-  | 'secret'
-  | 'text'
-  | 'boolean'
-  | 'select'
-  | 'number';
+export type ProviderConfigFieldType = 'url' | 'secret' | 'text' | 'boolean' | 'select' | 'number';
 
 export interface ProviderConfigFieldOption {
   value: string;
@@ -628,14 +616,7 @@ export interface LibraryAvailabilityResult {
 export type CacheStatus = 'cached' | 'uncached' | 'unknown';
 
 export type UnsupportedReason =
-  | 'infoHash'
-  | 'nzb'
-  | 'youtube'
-  | 'external'
-  | 'archive'
-  | 'error_row'
-  | 'invalid_url'
-  | null;
+  'infoHash' | 'nzb' | 'youtube' | 'external' | 'archive' | 'error_row' | 'invalid_url' | null;
 
 export type BatchConfidence = 'high' | 'medium' | 'none';
 
@@ -940,33 +921,15 @@ export interface RetryDownloadPayload {
 /* ---------- Requests (server/src/routes/requests.ts) ---------- */
 
 export type RequestStatus =
-  | 'pending'
-  | 'downloading'
-  | 'available'
-  | 'partial'
-  | 'failed'
-  | 'declined'
-  | 'cancelled';
+  'pending' | 'downloading' | 'available' | 'partial' | 'failed' | 'declined' | 'cancelled';
 
 export type RequestItemStatus =
-  | 'pending'
-  | 'queued'
-  | 'downloading'
-  | 'available'
-  | 'failed'
-  | 'declined'
-  | 'cancelled';
+  'pending' | 'queued' | 'downloading' | 'available' | 'failed' | 'declined' | 'cancelled';
 
 export type RequestOrigin = 'request' | 'direct';
 
 export type RequestSortBy =
-  | 'createdAt'
-  | 'fulfilledAt'
-  | 'updatedAt'
-  | 'title'
-  | 'status'
-  | 'username'
-  | 'hiddenAt';
+  'createdAt' | 'fulfilledAt' | 'updatedAt' | 'title' | 'status' | 'username' | 'hiddenAt';
 
 export type RequestSortDir = 'asc' | 'desc';
 
@@ -1016,10 +979,7 @@ export interface RequestNotificationTargetDTO {
 
 export type NotificationChannel = 'email';
 
-export type NotificationCategory =
-  | 'request_created'
-  | 'request_resolved'
-  | 'download_failed';
+export type NotificationCategory = 'request_created' | 'request_resolved' | 'download_failed';
 
 export interface NotificationTargetDTO {
   id: number;

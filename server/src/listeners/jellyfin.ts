@@ -112,7 +112,9 @@ export function enqueueJellyfinRefresh(
 
   if (existingPending) {
     try {
-      const prevPayload = JSON.parse(existingPending.payload_json) as Partial<JellyfinRefreshJobPayload>;
+      const prevPayload = JSON.parse(
+        existingPending.payload_json,
+      ) as Partial<JellyfinRefreshJobPayload>;
       if (typeof prevPayload.targetPath === 'string' && prevPayload.targetPath.length > 0) {
         targetPath = computeCommonAncestor(prevPayload.targetPath, folderPath, boundaryRoot);
       }
@@ -171,9 +173,7 @@ export function registerJellyfinListener(deps: RegisterJellyfinListenerDeps): ()
     if (!settings.jellyfinEnabled) {
       return;
     }
-    const effectiveRoots = config
-      ? getEffectiveMediaRoots(db, config, denylistedSystemRoots)
-      : [];
+    const effectiveRoots = config ? getEffectiveMediaRoots(db, config, denylistedSystemRoots) : [];
     const defaultRoot = settings.libraryRoots[0]?.containerPath ?? effectiveRoots[0];
     if (!defaultRoot) {
       return;

@@ -1,9 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { openDatabase } from '../src/db';
 import { redactSecrets } from '../src/security/redact';
-import {
-  OpenSubtitlesProvider,
-} from '../src/services/subtitles/opensubtitles';
+import { OpenSubtitlesProvider } from '../src/services/subtitles/opensubtitles';
 import { SubtitleError } from '../src/services/subtitles/provider';
 import { rankSubtitleCandidates } from '../src/services/subtitles/ranker';
 
@@ -25,9 +23,7 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
   test('redactSecrets redacts Api-Key headers in text and JSON', () => {
     const sampleHeaderValue = ['sample', 'header', 'value'].join('-');
     expect(redactSecrets(`Api-Key: ${sampleHeaderValue}`)).toBe('Api-Key: [REDACTED]');
-    expect(redactSecrets(`{"api-key":"${sampleHeaderValue}"}`)).toBe(
-      '{"api-key":"[REDACTED]"}',
-    );
+    expect(redactSecrets(`{"api-key":"${sampleHeaderValue}"}`)).toBe('{"api-key":"[REDACTED]"}');
   });
 
   test('rankSubtitleCandidates prefers matching release group, source, resolution, and codec', () => {
@@ -220,7 +216,10 @@ describe('OpenSubtitlesProvider & Release-Token Ranker', () => {
         if (url === 'https://vip-api.opensubtitles.com/api/v1/download') {
           downloadEndpointCalls += 1;
           // Simulate expired token on the 2nd download call
-          if (downloadEndpointCalls === 2 && headers.get('authorization') === 'Bearer jwt-token-1') {
+          if (
+            downloadEndpointCalls === 2 &&
+            headers.get('authorization') === 'Bearer jwt-token-1'
+          ) {
             return new Response('Token expired', { status: 401 });
           }
           return new Response(

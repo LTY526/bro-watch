@@ -33,13 +33,15 @@ import {
 describe('external-fulfillment.utils', () => {
   describe('Direct URL & Header parsing', () => {
     it('parses plain HTTP(S) URLs and "filename | url" lines while reporting invalid lines', () => {
-      const parsed = parseDirectUrlLines([
-        'https://cdn.example.com/files/Show.S01E01.mkv?token=abc',
-        'Episode 02.mp4 | https://cdn.example.com/dl/987654?sig=xyz',
-        'https://cdn.example.com/dl/noext?id=123',
-        'ftp://unsupported.example.com/file.mkv',
-        '   ',
-      ].join('\n'));
+      const parsed = parseDirectUrlLines(
+        [
+          'https://cdn.example.com/files/Show.S01E01.mkv?token=abc',
+          'Episode 02.mp4 | https://cdn.example.com/dl/987654?sig=xyz',
+          'https://cdn.example.com/dl/noext?id=123',
+          'ftp://unsupported.example.com/file.mkv',
+          '   ',
+        ].join('\n'),
+      );
 
       expect(parsed.errors).toEqual([
         'Line 4: Enter a valid http:// or https:// URL (or "filename | url").',
@@ -93,7 +95,9 @@ describe('external-fulfillment.utils', () => {
 
     it('chunks probe requests to <= 50 items without skipRedirectResolve and merges probe results', () => {
       const parsed = parseDirectUrlLines(
-        Array.from({ length: 55 }, (_, idx) => `https://cdn.example.com/item/${idx + 1}`).join('\n'),
+        Array.from({ length: 55 }, (_, idx) => `https://cdn.example.com/item/${idx + 1}`).join(
+          '\n',
+        ),
       );
       const chunks = chunkProbeUrlItems(parsed.entries, { Cookie: 'a=1' });
       expect(chunks.length).toBe(2);
@@ -160,7 +164,10 @@ describe('external-fulfillment.utils', () => {
       ];
       const candidates = buildOpenListCandidates(entries);
       expect(candidates.length).toBe(1);
-      expect(candidates[0].sourceRef).toEqual({ kind: 'openlist', path: '/quark/Show/Show.E01.mp4' });
+      expect(candidates[0].sourceRef).toEqual({
+        kind: 'openlist',
+        path: '/quark/Show/Show.E01.mp4',
+      });
       expect(candidates[0].sourceUrl).toBe(undefined);
       expect(candidates[0].sourceProvider).toBe('openlist');
 
@@ -839,7 +846,9 @@ describe('external-fulfillment.utils', () => {
 
   describe('Downloads badges, filter options, retry strategies & Direct URL Retry payload builder', () => {
     it('resolves uniform provider badges, fallback formatting, metadata retry strategies, and filter options (V16)', () => {
-      const makeProvider = (overrides: Partial<FulfillmentProviderDTO>): FulfillmentProviderDTO => ({
+      const makeProvider = (
+        overrides: Partial<FulfillmentProviderDTO>,
+      ): FulfillmentProviderDTO => ({
         id: 'aiostreams',
         displayName: 'AIOStreams',
         shortLabel: 'AIOStreams',

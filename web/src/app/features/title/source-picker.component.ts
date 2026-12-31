@@ -1855,7 +1855,9 @@ export class SourcePickerComponent {
   );
 
   protected readonly batchDownloadCount = computed(
-    () => this.allBatchRows().filter((r) => r.action === 'download' && Boolean(r.selectedStream?.url)).length,
+    () =>
+      this.allBatchRows().filter((r) => r.action === 'download' && Boolean(r.selectedStream?.url))
+        .length,
   );
 
   protected readonly batchExternalCount = computed(
@@ -2093,9 +2095,7 @@ export class SourcePickerComponent {
       if (seq !== this.subSearchSeq) return;
       this.subSearchResults.set([]);
       this.subHasSearched.set(true);
-      this.subSearchError.set(
-        err instanceof ApiError ? err.message : 'Subtitle search failed.',
-      );
+      this.subSearchError.set(err instanceof ApiError ? err.message : 'Subtitle search failed.');
     } finally {
       if (seq === this.subSearchSeq) {
         this.subSearching.set(false);
@@ -2577,9 +2577,7 @@ export class SourcePickerComponent {
 
     const season = this.activeSeason();
     const seasonEps = this.currentSeasonEpisodes();
-    const targetEpisodes = seasonEps
-      .map((e) => e.episode)
-      .filter((ep) => ep !== anchorEp);
+    const targetEpisodes = seasonEps.map((e) => e.episode).filter((ep) => ep !== anchorEp);
 
     this.matchingBatch.set(true);
     this.submitError.set(null);
@@ -2658,10 +2656,7 @@ export class SourcePickerComponent {
         `/api/streams/series/${encodeURIComponent(stremioId)}`,
       );
       const playable = res.streams.filter((s) => s.playable && Boolean(s.url));
-      const best =
-        playable.find((s) => s.cacheStatus === 'cached') ??
-        playable[0] ??
-        null;
+      const best = playable.find((s) => s.cacheStatus === 'cached') ?? playable[0] ?? null;
 
       this.mutateRow(season, episode, (row) => ({
         ...row,
@@ -2670,7 +2665,8 @@ export class SourcePickerComponent {
         selectedStream: best,
         confidence: best ? 'medium' : 'none',
         action: best ? 'download' : row.action,
-        error: playable.length === 0 ? 'No playable HTTP streams returned for this episode.' : undefined,
+        error:
+          playable.length === 0 ? 'No playable HTTP streams returned for this episode.' : undefined,
       }));
     } catch (err) {
       this.mutateRow(season, episode, (row) => ({
@@ -2752,7 +2748,8 @@ export class SourcePickerComponent {
           title: ctx.title,
           year: ctx.year,
           ...(posterUrl ? { posterUrl } : {}),
-          season: ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : null,
+          season:
+            ctx.mediaType === 'series' ? (ctx.episodes[0]?.season ?? this.activeSeason()) : null,
           episode: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episode ?? 1) : null,
           episodeTitle: ctx.mediaType === 'series' ? (ctx.episodes[0]?.episodeTitle ?? null) : null,
           sourceUrl: stream.url,
@@ -2813,7 +2810,8 @@ export class SourcePickerComponent {
           useJellyfinNaming: this.useJellyfinNaming(),
           smartNaming: ctx.mediaType === 'series' ? this.smartNaming() : undefined,
           collisionPolicy: this.collisionPolicy(),
-          triggerJellyfinRefresh: this.batchExternalCount() > 0 ? this.triggerJellyfinRefresh() : undefined,
+          triggerJellyfinRefresh:
+            this.batchExternalCount() > 0 ? this.triggerJellyfinRefresh() : undefined,
           subtitlesByEpisode: batchSubtitlesMap,
         });
 
@@ -3230,7 +3228,7 @@ export class SourcePickerComponent {
     const ep = this.currentAnchorEpisode();
     const anchorSelection =
       ctx.mediaType === 'series' && ep !== null
-        ? this.currentSeasonEpisodes().find((item) => item.episode === ep) ?? ctx.episodes[0]
+        ? (this.currentSeasonEpisodes().find((item) => item.episode === ep) ?? ctx.episodes[0])
         : null;
 
     this.previewLoading.set(true);

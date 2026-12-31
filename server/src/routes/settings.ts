@@ -2,11 +2,7 @@ import type { Database } from 'bun:sqlite';
 import path from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { AppConfig } from '../config';
 import { withImmediateTx, type SettingRow } from '../db';
 import { maskManifestHost } from '../security/redact';
@@ -344,7 +340,10 @@ const putSettingsSchema = z
     downloadSpeedLimit: z
       .string()
       .trim()
-      .regex(/^(0|[1-9]\d*[KMG]?)$/i, 'downloadSpeedLimit must be "0" or a rate such as "10M" or "500K"')
+      .regex(
+        /^(0|[1-9]\d*[KMG]?)$/i,
+        'downloadSpeedLimit must be "0" or a rate such as "10M" or "500K"',
+      )
       .optional(),
     downloadPerFileSpeedLimit: z
       .string()
@@ -972,9 +971,7 @@ function upsertSetting(db: Database, key: string, value: unknown, now: number): 
   ).run(key, JSON.stringify(value), now);
 }
 
-export function createSettingsRouter(
-  deps: SettingsRouterDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createSettingsRouter(deps: SettingsRouterDeps): Hono<{ Variables: AuthVariables }> {
   const {
     db,
     config,
@@ -1007,10 +1004,7 @@ export function createSettingsRouter(
 
     const parsed = putSettingsSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid settings payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings payload' }, 400);
     }
 
     const input = parsed.data;
@@ -1051,20 +1045,14 @@ export function createSettingsRouter(
       let nextResendApiKey = current.resendApiKey;
       if (input.clearResendApiKey) {
         nextResendApiKey = null;
-      } else if (
-        typeof input.resendApiKey === 'string' &&
-        input.resendApiKey.trim().length > 0
-      ) {
+      } else if (typeof input.resendApiKey === 'string' && input.resendApiKey.trim().length > 0) {
         nextResendApiKey = input.resendApiKey.trim();
       }
 
       let nextSmtpPass = current.smtpPass;
       if (input.clearSmtpPassword) {
         nextSmtpPass = null;
-      } else if (
-        typeof input.smtpPass === 'string' &&
-        input.smtpPass.trim().length > 0
-      ) {
+      } else if (typeof input.smtpPass === 'string' && input.smtpPass.trim().length > 0) {
         nextSmtpPass = input.smtpPass.trim();
       }
 
@@ -1142,10 +1130,7 @@ export function createSettingsRouter(
       let nextOpenlistToken = current.openlistToken;
       if (input.clearOpenlistToken) {
         nextOpenlistToken = null;
-      } else if (
-        typeof input.openlistToken === 'string' &&
-        input.openlistToken.trim().length > 0
-      ) {
+      } else if (typeof input.openlistToken === 'string' && input.openlistToken.trim().length > 0) {
         nextOpenlistToken = input.openlistToken.trim();
       }
 
@@ -1162,8 +1147,7 @@ export function createSettingsRouter(
       if (nextEmailEnabled && !nextEmailFromAddress) {
         return {
           ok: false as const,
-          error:
-            'emailFromAddress must be a valid email address when emailEnabled is true',
+          error: 'emailFromAddress must be a valid email address when emailEnabled is true',
           code: undefined,
           status: 400 as const,
         };
@@ -1171,8 +1155,7 @@ export function createSettingsRouter(
       if (nextAdminDigest.maxWaitMinutes < nextAdminDigest.debounceMinutes) {
         return {
           ok: false as const,
-          error:
-            'adminDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
+          error: 'adminDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
           code: undefined,
           status: 400 as const,
         };
@@ -1180,8 +1163,7 @@ export function createSettingsRouter(
       if (nextUserDigest.maxWaitMinutes < nextUserDigest.debounceMinutes) {
         return {
           ok: false as const,
-          error:
-            'userDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
+          error: 'userDigest.maxWaitMinutes must be greater than or equal to debounceMinutes',
           code: undefined,
           status: 400 as const,
         };
@@ -1248,8 +1230,7 @@ export function createSettingsRouter(
           if (matchesRemovedRoot || dropsDynamicActiveRoot) {
             return {
               ok: false as const,
-              error:
-                'Cannot remove or replace a library root while active downloads are using it',
+              error: 'Cannot remove or replace a library root while active downloads are using it',
               code: 'LIBRARY_ROOT_IN_USE',
               status: 409 as const,
             };

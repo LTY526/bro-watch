@@ -8,11 +8,7 @@ export const DEFAULT_PROBE_MAX_REDIRECTS = 5;
 export const DEFAULT_PROBE_CONCURRENCY = 5;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
-  'authorization',
-  'cookie',
-  'proxy-authorization',
-]);
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
 const CONTENT_TYPE_EXTENSION_MAP: Record<string, string> = {
   'video/mp4': '.mp4',
@@ -353,7 +349,9 @@ export async function probeUrls(
   const maxRedirects = Math.max(0, options.maxRedirects ?? DEFAULT_PROBE_MAX_REDIRECTS);
   const concurrency = Math.max(1, options.concurrency ?? DEFAULT_PROBE_CONCURRENCY);
   const knownSecrets = options.knownSecrets
-    ? Array.from(options.knownSecrets).filter((s): s is string => typeof s === 'string' && s.length > 0)
+    ? Array.from(options.knownSecrets).filter(
+        (s): s is string => typeof s === 'string' && s.length > 0,
+      )
     : [];
 
   const results: ProbeUrlItemResult[] = new Array(items.length);

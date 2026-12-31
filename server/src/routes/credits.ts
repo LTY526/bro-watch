@@ -9,9 +9,7 @@ export interface CreditsRouterDeps {
   creditsService: CreditsService;
 }
 
-export function createCreditsRouter(
-  deps: CreditsRouterDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createCreditsRouter(deps: CreditsRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db, creditsService } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);

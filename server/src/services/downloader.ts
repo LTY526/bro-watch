@@ -23,10 +23,7 @@ import {
   type RequestRollupSnapshot,
 } from './request-rollup';
 import type { DomainEventBus } from '../events/bus';
-import {
-  DEFAULT_JELLYFIN_DEBOUNCE_MS,
-  enqueueJellyfinRefresh,
-} from '../listeners/jellyfin';
+import { DEFAULT_JELLYFIN_DEBOUNCE_MS, enqueueJellyfinRefresh } from '../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../routes/settings';
 import {
   DEFAULT_PAGE_SIZE,
@@ -39,12 +36,12 @@ import {
   Aria2Adapter,
   validateProxyHeaders,
   type DownloaderAdapter,
+  type DownloadTaskStatus,
 } from './aria2';
 import {
   DownloadRateLimitError,
   classifyAria2TransientError,
   extractHostname,
-  isAria2RateLimitError,
   isAria2ResumeMismatchError,
   resolveDownloadUrl,
 } from './url-resolver';
@@ -58,7 +55,9 @@ import {
   getStagingDir,
   moveStagedFileSafely,
   resolveSafeMediaPath,
+  type BuiltDestinationPath,
   type MoveFsOps,
+  type MoveStagedFileResult,
 } from './filesystem';
 import {
   DEFAULT_MIN_MEDIA_BYTES,
@@ -83,10 +82,7 @@ import {
   type FulfillmentProviderRegistry,
 } from './providers/registry';
 import { ProviderError, type ProviderDownloadLimitsDTO } from './providers/types';
-import {
-  cleanupStagedSubtitles,
-  finalizeStagedSubtitles,
-} from './subtitles/staging';
+import { cleanupStagedSubtitles, finalizeStagedSubtitles } from './subtitles/staging';
 
 export type { DownloadFileRole, DownloadSourceProvider, DownloadSourceRef };
 
@@ -203,9 +199,7 @@ export interface ResolvedFreshStream {
   expectedBytes?: number | null;
 }
 
-export type FreshStreamUrlResolver = (
-  download: DownloadDTO,
-) => Promise<ResolvedFreshStream | null>;
+export type FreshStreamUrlResolver = (download: DownloadDTO) => Promise<ResolvedFreshStream | null>;
 
 export interface DownloadSourceResolver {
   readonly provider: DownloadSourceProvider;
@@ -485,9 +479,7 @@ export class DownloadManager {
     );
     this.maxRetainedFailedStagingDirs = Math.max(
       0,
-      Math.floor(
-        options.maxRetainedFailedStagingDirs ?? DEFAULT_MAX_RETAINED_FAILED_STAGING_DIRS,
-      ),
+      Math.floor(options.maxRetainedFailedStagingDirs ?? DEFAULT_MAX_RETAINED_FAILED_STAGING_DIRS),
     );
     this.fsOps = options.fsOps;
     this.now = options.now ?? (() => Date.now());
@@ -614,9 +606,7 @@ export class DownloadManager {
 
     const providerLimits = this.getProviderLimits(providerId);
     const providerMaxSpeedBytes = parseSpeedLimitToBytesPerSec(providerLimits.maxSpeedLimit);
-    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(
-      rawSettings.downloadPerFileSpeedLimit,
-    );
+    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(rawSettings.downloadPerFileSpeedLimit);
 
     const computed = computeTaskSpeedLimitBytes({
       providerMaxSpeedBytes,
@@ -656,9 +646,7 @@ export class DownloadManager {
     }
 
     const rawSettings = getRawSettings(this.db);
-    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(
-      rawSettings.downloadPerFileSpeedLimit,
-    );
+    const globalPerFileBytes = parseSpeedLimitToBytesPerSec(rawSettings.downloadPerFileSpeedLimit);
 
     const rows = providerId
       ? this.db
@@ -1091,7 +1079,8 @@ export class DownloadManager {
     input: EnqueueDownloadInput,
     options?: { directGroupTracker?: DirectRequestGroupTracker },
   ): PreparedDownloadRecord {
-    const fileRole: DownloadFileRole = input.fileRole === 'uncategorized' ? 'uncategorized' : 'video';
+    const fileRole: DownloadFileRole =
+      input.fileRole === 'uncategorized' ? 'uncategorized' : 'video';
     const validationMode = fileRole === 'uncategorized' ? 'raw' : 'media';
 
     let sourceUrl: string | null = null;
@@ -1220,7 +1209,7 @@ export class DownloadManager {
     const useJellyfinNaming = input.useJellyfinNaming ?? rawSettings.jellyfinNamingEnabled;
     const collisionPolicy: CollisionPolicy = input.collisionPolicy ?? 'error';
 
-    let built;
+    let built: BuiltDestinationPath;
     try {
       const pathInput = {
         baseDir: input.destinationBaseDir,
@@ -1321,17 +1310,13 @@ export class DownloadManager {
         const groupKey = `${input.mediaType}:${normalizedImdbId}`;
         const itemKey = `${seasonKey}:${episodeKey}`;
         const safeYear =
-          input.year !== undefined &&
-          input.year !== null &&
-          String(input.year).trim().length > 0
+          input.year !== undefined && input.year !== null && String(input.year).trim().length > 0
             ? String(input.year).trim()
             : null;
         const safePoster =
           input.posterUrl && input.posterUrl.trim().length > 0 ? input.posterUrl.trim() : null;
         const safeEpisodeTitle =
-          input.mediaType === 'series' &&
-          input.episodeTitle &&
-          input.episodeTitle.trim().length > 0
+          input.mediaType === 'series' && input.episodeTitle && input.episodeTitle.trim().length > 0
             ? redactSecrets(input.episodeTitle.trim(), this.collectSecrets())
             : null;
 
@@ -1449,8 +1434,7 @@ export class DownloadManager {
           built.detectedNaming && isSeasonFolderName(path.basename(built.baseDir))
             ? built.detectedNaming.showDir
             : built.baseDir;
-        const smartNamingPref =
-          input.mediaType === 'series' ? (input.smartNaming ?? true) : false;
+        const smartNamingPref = input.mediaType === 'series' ? (input.smartNaming ?? true) : false;
 
         this.db
           .query(
@@ -1691,9 +1675,7 @@ export class DownloadManager {
               )
               .run(resolvedBytes, resolvedBytes, downloadId);
           } else {
-            this.db
-              .query('UPDATE downloads SET downloaded_bytes = 0 WHERE id = ?')
-              .run(downloadId);
+            this.db.query('UPDATE downloads SET downloaded_bytes = 0 WHERE id = ?').run(downloadId);
           }
         } else if (resolvedBytes !== null && row.expected_bytes === null) {
           this.db
@@ -1727,10 +1709,7 @@ export class DownloadManager {
           if (err instanceof DownloadRateLimitError) {
             if (entry.retryCount < this.maxRateLimitRetries) {
               const nextRetryCount = entry.retryCount + 1;
-              const backoffMs = this.computeRateLimitBackoffMs(
-                nextRetryCount,
-                err.retryAfterMs,
-              );
+              const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, err.retryAfterMs);
               this.recordHostCooldown(err.host, backoffMs);
               if (sourceHost && sourceHost !== err.host) {
                 this.recordHostCooldown(sourceHost, backoffMs);
@@ -2145,9 +2124,7 @@ export class DownloadManager {
   async enqueueBatch(inputs: EnqueueDownloadInput[]): Promise<DownloadDTO[]> {
     const preparedList = withImmediateTx(this.db, () => {
       const directGroupTracker: DirectRequestGroupTracker = new Map();
-      return inputs.map((input) =>
-        this.createDownloadRecordInTx(input, { directGroupTracker }),
-      );
+      return inputs.map((input) => this.createDownloadRecordInTx(input, { directGroupTracker }));
     });
     emitAutoUnhideEvents(
       this.db,
@@ -2354,7 +2331,11 @@ export class DownloadManager {
       throw new DownloadError('NOT_FOUND', 'Download not found', 404);
     }
     if (row.status !== 'queued' && row.status !== 'downloading') {
-      throw new DownloadError('INVALID_STATE', `Cannot pause download in "${row.status}" state`, 409);
+      throw new DownloadError(
+        'INVALID_STATE',
+        `Cannot pause download in "${row.status}" state`,
+        409,
+      );
     }
 
     const wasDownloading = row.status === 'downloading' && Boolean(row.aria2_gid);
@@ -2393,7 +2374,11 @@ export class DownloadManager {
       throw new DownloadError('NOT_FOUND', 'Download not found', 404);
     }
     if (row.status !== 'paused') {
-      throw new DownloadError('INVALID_STATE', `Cannot resume download in "${row.status}" state`, 409);
+      throw new DownloadError(
+        'INVALID_STATE',
+        `Cannot resume download in "${row.status}" state`,
+        409,
+      );
     }
 
     const providerId = row.source_provider || 'aiostreams';
@@ -2576,7 +2561,8 @@ export class DownloadManager {
           .all(row.media_type, row.imdb_id, downloadId);
         const prior = priorCandidates.find(
           (candidate) =>
-            extractDownloadProvenance(candidate.source_fingerprint_json).fileRole !== 'uncategorized',
+            extractDownloadProvenance(candidate.source_fingerprint_json).fileRole !==
+            'uncategorized',
         );
 
         if (prior?.destination_base_dir) {
@@ -3080,7 +3066,7 @@ export class DownloadManager {
 
       const rowProviderId = row.source_provider || 'aiostreams';
 
-      let taskStatus;
+      let taskStatus: DownloadTaskStatus | null;
       try {
         taskStatus = await this.adapter.tellStatus(row.aria2_gid);
       } catch {
@@ -3266,7 +3252,8 @@ export class DownloadManager {
           const reasonLabel = rateLimited
             ? 'HTTP 429'
             : sanitizeErrorMessage(
-                taskStatus.errorMessage || `transient error code ${taskStatus.errorCode ?? 'unknown'}`,
+                taskStatus.errorMessage ||
+                  `transient error code ${taskStatus.errorCode ?? 'unknown'}`,
                 this.collectSecrets(),
               );
           console.warn(
@@ -3284,7 +3271,8 @@ export class DownloadManager {
         const errMsg = rateLimited
           ? RATE_LIMIT_FAILED_MESSAGE
           : sanitizeErrorMessage(
-              taskStatus.errorMessage || `Download engine error code ${taskStatus.errorCode ?? 'unknown'}`,
+              taskStatus.errorMessage ||
+                `Download engine error code ${taskStatus.errorCode ?? 'unknown'}`,
               this.collectSecrets(),
             );
         const finalTotalBytes = taskStatus.totalLength || row.total_bytes;
@@ -3381,7 +3369,11 @@ export class DownloadManager {
 
       const lastPersisted = this.lastDbPersistAt.get(row.id) ?? 0;
 
-      if (!this.lastDbPersistAt.has(row.id) || statusChanged || now - lastPersisted >= this.dbCheckpointMs) {
+      if (
+        !this.lastDbPersistAt.has(row.id) ||
+        statusChanged ||
+        now - lastPersisted >= this.dbCheckpointMs
+      ) {
         const requestRollups = withImmediateTx(this.db, () => {
           this.db
             .query(
@@ -3516,7 +3508,11 @@ export class DownloadManager {
           let recoveredRef: DownloadSourceRef | null = null;
           if (providerDef?.buildStartupPendingSourceRef) {
             recoveredRef = providerDef.buildStartupPendingSourceRef(prov);
-          } else if (!this.providerRegistry && prov.sourceProvider === 'openlist' && prov.openlistPath) {
+          } else if (
+            !this.providerRegistry &&
+            prov.sourceProvider === 'openlist' &&
+            prov.openlistPath
+          ) {
             try {
               recoveredRef = {
                 kind: 'openlist',
@@ -3529,7 +3525,11 @@ export class DownloadManager {
 
           if (recoveredRef) {
             const recoveredPartial = this.canPreservePartialStaging(row);
-            if (!recoveredPartial.preserve && this.isExpectedStagingPath(row) && existsSync(row.staging_dir)) {
+            if (
+              !recoveredPartial.preserve &&
+              this.isExpectedStagingPath(row) &&
+              existsSync(row.staging_dir)
+            ) {
               this.cleanupStagingDir(row.staging_dir);
               if (row.downloaded_bytes > 0) {
                 this.db
@@ -3581,11 +3581,16 @@ export class DownloadManager {
           const finalTotal = taskStatus.totalLength || row.total_bytes;
           this.markDownloadFailed(
             row,
-            sanitizeErrorMessage(taskStatus.errorMessage || 'Download failed', this.collectSecrets()),
+            sanitizeErrorMessage(
+              taskStatus.errorMessage || 'Download failed',
+              this.collectSecrets(),
+            ),
             partial.preserve
               ? {
                   downloadedBytes:
-                    finalTotal > 0 ? Math.min(finalTotal, partial.partialBytes) : partial.partialBytes,
+                    finalTotal > 0
+                      ? Math.min(finalTotal, partial.partialBytes)
+                      : partial.partialBytes,
                   totalBytes: finalTotal,
                 }
               : undefined,
@@ -3681,7 +3686,9 @@ export class DownloadManager {
     try {
       const validatingAt = this.now();
       this.db
-        .query("UPDATE downloads SET status = 'validating', speed_bytes = 0, updated_at = ? WHERE id = ?")
+        .query(
+          "UPDATE downloads SET status = 'validating', speed_bytes = 0, updated_at = ? WHERE id = ?",
+        )
         .run(validatingAt, row.id);
 
       const validation = this.validateStagedForRow(row);
@@ -3698,7 +3705,7 @@ export class DownloadManager {
         .run(this.now(), row.id);
 
       const rowMediaRoots = this.getMediaRootsForRow(row.destination_root);
-      let moved;
+      let moved: MoveStagedFileResult;
       try {
         moved = moveStagedFileSafely({
           sourcePath: validation.filePath,
@@ -4152,8 +4159,7 @@ export class DownloadManager {
         continue;
       }
       const expired =
-        this.failedStagingRetentionMs >= 0 &&
-        now - row.updated_at > this.failedStagingRetentionMs;
+        this.failedStagingRetentionMs >= 0 && now - row.updated_at > this.failedStagingRetentionMs;
       if (expired || retainedCount >= this.maxRetainedFailedStagingDirs) {
         this.cleanupStagingDir(row.staging_dir);
       } else {

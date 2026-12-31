@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import {
   JellyfinServiceError,
   checkJellyfinAvailability,
@@ -160,9 +156,7 @@ export function createJellyfinAdminRouter(
   return router;
 }
 
-export function createLibraryRouter(
-  deps: JellyfinRoutesDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createLibraryRouter(deps: JellyfinRoutesDeps): Hono<{ Variables: AuthVariables }> {
   const { db, fetchFn, timeoutMs, availabilityCache } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);

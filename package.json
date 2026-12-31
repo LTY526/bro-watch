@@ -8,8 +8,17 @@
     "dev:web": "bun --cwd web run start",
     "test": "bun --cwd server test",
     "test:server": "bun --cwd server test",
+    "test:web": "bun --cwd web test",
     "build": "bun --cwd web run build",
     "build:web": "bun --cwd web run build",
-    "typecheck:server": "bun --cwd server run typecheck"
+    "typecheck:server": "bun --cwd server run typecheck",
+    "check": "./scripts/check.sh",
+    "check:static": "./scripts/check.sh --static-only",
+    "lint": "bunx --bun biome check",
+    "format": "bunx --bun biome format --write",
+    "format:check": "bunx --bun biome format"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12"
   }
 }

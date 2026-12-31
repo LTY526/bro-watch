@@ -22,9 +22,7 @@ export interface CatalogRouterDeps {
   cinemetaService?: CinemetaService;
 }
 
-export function createCatalogRouter(
-  deps: CatalogRouterDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createCatalogRouter(deps: CatalogRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db } = deps;
   const cinemeta = deps.cinemetaService ?? new CinemetaService();
   const router = new Hono<{ Variables: AuthVariables }>();
@@ -165,7 +163,10 @@ export function createCatalogRouter(
     const rawType = (c.req.query('type') ?? 'all').trim().toLowerCase();
     if (!isValidCatalogSearchType(rawType)) {
       return c.json(
-        { error: 'Query parameter type must be one of: all, movie, series', code: 'INVALID_MEDIA_TYPE' },
+        {
+          error: 'Query parameter type must be one of: all, movie, series',
+          code: 'INVALID_MEDIA_TYPE',
+        },
         400,
       );
     }

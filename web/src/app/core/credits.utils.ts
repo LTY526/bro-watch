@@ -60,9 +60,7 @@ export function extractCreditSummary(source: CreditSummaryDTO): CreditSummaryDTO
   };
 }
 
-export function isRequestBlockedByCredits(
-  summary: CreditSummaryDTO | null | undefined,
-): boolean {
+export function isRequestBlockedByCredits(summary: CreditSummaryDTO | null | undefined): boolean {
   if (!summary || !summary.enabled || summary.unlimited) {
     return false;
   }
@@ -152,8 +150,7 @@ export function detectBrowserTimeZone(): string {
     if (resolved && isValidIanaTimeZone(resolved)) {
       return resolved;
     }
-  } catch {
-  }
+  } catch {}
   return 'UTC';
 }
 
@@ -184,10 +181,7 @@ export function formatRefillTime(
   }
 }
 
-export function formatLedgerTimestamp(
-  epochMs: number,
-  serverTimezone?: string | null,
-): string {
+export function formatLedgerTimestamp(epochMs: number, serverTimezone?: string | null): string {
   if (!Number.isFinite(epochMs)) return '';
   const date = new Date(epochMs);
   const options: Intl.DateTimeFormatOptions = {

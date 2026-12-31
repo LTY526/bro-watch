@@ -595,9 +595,7 @@ export class AccountDialogComponent {
       this.newReceiveAdminAlerts.set(false);
       this.toast.success(`Saved ${res.target.target}`);
     } catch (err) {
-      this.formError.set(
-        err instanceof ApiError ? err.message : 'Unable to save email address.',
-      );
+      this.formError.set(err instanceof ApiError ? err.message : 'Unable to save email address.');
     } finally {
       this.adding.set(false);
     }
@@ -623,9 +621,7 @@ export class AccountDialogComponent {
       this.targets.update((list) => list.filter((entry) => entry.id !== item.id));
       this.toast.info(`Removed ${item.target}`);
     } catch (err) {
-      this.toast.error(
-        err instanceof ApiError ? err.message : 'Unable to delete email target.',
-      );
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to delete email target.');
     } finally {
       this.busyTargetId.set(null);
     }
@@ -646,9 +642,7 @@ export class AccountDialogComponent {
         list.map((entry) => (entry.id === res.target.id ? res.target : entry)),
       );
     } catch (err) {
-      this.toast.error(
-        err instanceof ApiError ? err.message : 'Unable to update email target.',
-      );
+      this.toast.error(err instanceof ApiError ? err.message : 'Unable to update email target.');
     } finally {
       this.busyTargetId.set(null);
     }

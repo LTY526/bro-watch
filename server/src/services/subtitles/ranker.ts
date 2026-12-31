@@ -164,10 +164,7 @@ export function scoreSubtitleCandidate(
       if (videoTokens.releaseGroup === subTokens.releaseGroup) {
         score += 30;
       }
-    } else if (
-      videoTokens.releaseGroup &&
-      subTokens.tokens.has(videoTokens.releaseGroup)
-    ) {
+    } else if (videoTokens.releaseGroup && subTokens.tokens.has(videoTokens.releaseGroup)) {
       score += 24;
     }
 
@@ -184,7 +181,11 @@ export function scoreSubtitleCandidate(
       }
     }
 
-    if (videoTokens.resolution && subTokens.resolution && videoTokens.resolution === subTokens.resolution) {
+    if (
+      videoTokens.resolution &&
+      subTokens.resolution &&
+      videoTokens.resolution === subTokens.resolution
+    ) {
       score += 10;
     }
 

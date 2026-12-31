@@ -875,9 +875,7 @@ export class ProviderSettingsComponent {
       this.toast.success(`${res.provider.displayName} settings saved`);
     } catch (err) {
       const msg =
-        err instanceof ApiError
-          ? err.message
-          : `Failed to save ${provider.displayName} settings.`;
+        err instanceof ApiError ? err.message : `Failed to save ${provider.displayName} settings.`;
       this.error.set(msg);
       this.toast.error(msg);
     } finally {
@@ -900,8 +898,7 @@ export class ProviderSettingsComponent {
     this.testing.set(true);
     try {
       const endpoint =
-        provider.endpoints.test?.trim() ||
-        `/api/providers/${encodeURIComponent(provider.id)}/test`;
+        provider.endpoints.test?.trim() || `/api/providers/${encodeURIComponent(provider.id)}/test`;
       const payload = buildProviderTestPayload(provider, currentDraft);
       const res = await this.api.post<ProviderTestResult>(endpoint, payload);
       this.testResult.set(res);
@@ -909,9 +906,7 @@ export class ProviderSettingsComponent {
       this.testResult.set({
         ok: false,
         error:
-          err instanceof ApiError
-            ? err.message
-            : `${provider.displayName} connection test failed.`,
+          err instanceof ApiError ? err.message : `${provider.displayName} connection test failed.`,
       });
     } finally {
       this.testing.set(false);

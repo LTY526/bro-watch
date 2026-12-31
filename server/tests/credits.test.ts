@@ -77,7 +77,14 @@ class MockDownloaderAdapter implements DownloaderAdapter {
       totalLength: 4096,
       completedLength: 512,
       downloadSpeed: 256,
-      files: [{ path: path.join(input.dir, input.out ?? 'media.mkv'), length: 4096, completedLength: 512, selected: true }],
+      files: [
+        {
+          path: path.join(input.dir, input.out ?? 'media.mkv'),
+          length: 4096,
+          completedLength: 512,
+          selected: true,
+        },
+      ],
     });
     return gid;
   }
@@ -322,7 +329,9 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
       body: JSON.stringify({ delta: 3, note: 'VIP bonus' }),
     });
     expect(addBonus.status).toBe(200);
-    expect(((await addBonus.json()) as { creditSummary: CreditSummaryDTO }).creditSummary.balance).toBe(8);
+    expect(
+      ((await addBonus.json()) as { creditSummary: CreditSummaryDTO }).creditSummary.balance,
+    ).toBe(8);
 
     nowMs = Date.UTC(2026, 2, 10, 5, 0, 0);
     const aliceAfterBonusDay = (await (
@@ -338,7 +347,9 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
       body: JSON.stringify({ delta: -6, note: 'Correction' }),
     });
     expect(deductRes.status).toBe(200);
-    expect(((await deductRes.json()) as { creditSummary: CreditSummaryDTO }).creditSummary.balance).toBe(2);
+    expect(
+      ((await deductRes.json()) as { creditSummary: CreditSummaryDTO }).creditSummary.balance,
+    ).toBe(2);
 
     nowMs = Date.UTC(2026, 2, 10, 23, 0, 0);
     const aliceSameDay = (await (
@@ -537,7 +548,9 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
     expect(sixthBody.nextRefillAt).toBeGreaterThan(Date.now());
 
     const aliceReqCount = db
-      .query<{ count: number }, [number]>('SELECT COUNT(*) AS count FROM requests WHERE user_id = ?')
+      .query<{ count: number }, [number]>(
+        'SELECT COUNT(*) AS count FROM requests WHERE user_id = ?',
+      )
       .get(aliceId)!.count;
     expect(aliceReqCount).toBe(5);
 
@@ -793,7 +806,7 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
   });
 
   test('supports toggling creditsEnabled off/on (D14): bypasses checks, preserves history, broadcasts SSE, and prevents phantom refunds', async () => {
-    let nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+    const nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
     const { runtime, adminCookie, aliceCookie, aliceId } = await createTestEnv({
       clock: () => nowMs,
     });
@@ -805,8 +818,11 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
       body: JSON.stringify({ delta: -5, note: 'Drain' }),
     });
     expect(
-      ((await (await app.request('/api/credits/me', { headers: { Cookie: aliceCookie } })).json()) as CreditSummaryDTO)
-        .balance,
+      (
+        (await (
+          await app.request('/api/credits/me', { headers: { Cookie: aliceCookie } })
+        ).json()) as CreditSummaryDTO
+      ).balance,
     ).toBe(0);
 
     const aliceSse = await app.request('/api/requests/events', {
@@ -864,9 +880,7 @@ describe('T01: Request Credits Ledger, DST Refills, Atomic Spend/Refund, and HTT
     });
     expect(enableRes.status).toBe(200);
 
-    const sseOn = await readChunksUntil(aliceReader, (s) =>
-      s.includes('{"enabled":true}'),
-    );
+    const sseOn = await readChunksUntil(aliceReader, (s) => s.includes('{"enabled":true}'));
     expect(sseOn.text).toContain('event: credits.config_updated');
     expect(sseOn.text).toContain('{"enabled":true}');
     await aliceReader.cancel();

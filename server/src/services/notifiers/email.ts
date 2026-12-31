@@ -2,11 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../../config';
-import {
-  getKnownSecrets,
-  getRawSettings,
-  type RawSettings,
-} from '../../routes/settings';
+import { getKnownSecrets, getRawSettings, type RawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
 import {
   createEmailProvider,
@@ -218,7 +214,9 @@ function lookupRequestFallbackMedia(
   requestIds: readonly number[],
 ): Map<number, { posterUrl: string | null; year: string | null }> {
   const map = new Map<number, { posterUrl: string | null; year: string | null }>();
-  const uniqueIds = Array.from(new Set(requestIds.filter((id) => Number.isSafeInteger(id) && id > 0)));
+  const uniqueIds = Array.from(
+    new Set(requestIds.filter((id) => Number.isSafeInteger(id) && id > 0)),
+  );
   if (uniqueIds.length === 0) return map;
 
   try {
@@ -387,7 +385,9 @@ function describeDigestItem(
       }
     }
 
-    const metaLine = [mediaLabel, extraMeta].filter((part): part is string => Boolean(part)).join(' · ');
+    const metaLine = [mediaLabel, extraMeta]
+      .filter((part): part is string => Boolean(part))
+      .join(' · ');
 
     return {
       eventType: item.eventType,
@@ -577,7 +577,10 @@ function statusColors(tone: StatusTone): { light: string; className: string } {
 }
 
 function renderBrandWordmarkHtml(brandName: string): string {
-  const normalized = brandName.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const normalized = brandName
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
   if (!normalized || normalized === 'browatch') {
     return `<span class="bw-text" style="color:#18181b;">BRO</span><span class="bw-accent" style="color:#0891b2;">WATCH</span>`;
   }
@@ -683,9 +686,7 @@ function renderPosterCellHtml(item: EnrichedDigestItem): string {
 function renderEditorialItemHtml(item: EnrichedDigestItem, index: number): string {
   const status = statusColors(item.statusTone);
   const dividerStyle =
-    index > 0
-      ? 'border-top:1px solid #e4e4e7;padding-top:18px;margin-top:18px;'
-      : '';
+    index > 0 ? 'border-top:1px solid #e4e4e7;padding-top:18px;margin-top:18px;' : '';
   const dividerClass = index > 0 ? ' class="bw-divider"' : '';
   const yearHtml = item.year
     ? ` <span class="bw-subtle" style="font-weight:400;color:#71717a;font-size:14px;">(${escapeHtml(item.year)})</span>`
@@ -887,9 +888,7 @@ export function resolveTestEmailSettings(
   let smtpHost = saved.smtpHost;
   if (overrides?.smtpHost !== undefined) {
     smtpHost =
-      overrides.smtpHost && overrides.smtpHost.trim().length > 0
-        ? overrides.smtpHost.trim()
-        : null;
+      overrides.smtpHost && overrides.smtpHost.trim().length > 0 ? overrides.smtpHost.trim() : null;
   }
 
   const smtpPort = overrides?.smtpPort ?? saved.smtpPort;
@@ -898,9 +897,7 @@ export function resolveTestEmailSettings(
   let smtpUser = saved.smtpUser;
   if (overrides?.smtpUser !== undefined) {
     smtpUser =
-      overrides.smtpUser && overrides.smtpUser.trim().length > 0
-        ? overrides.smtpUser.trim()
-        : null;
+      overrides.smtpUser && overrides.smtpUser.trim().length > 0 ? overrides.smtpUser.trim() : null;
   }
 
   let smtpPass = saved.smtpPass;

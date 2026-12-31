@@ -1,12 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -151,9 +144,9 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
         errorMessage: 'The response status is not successful. status=416',
       }),
     ).toBe(true);
-    expect(isAria2ResumeMismatchError({ errorCode: '13', errorMessage: 'File already existed.' })).toBe(
-      true,
-    );
+    expect(
+      isAria2ResumeMismatchError({ errorCode: '13', errorMessage: 'File already existed.' }),
+    ).toBe(true);
     expect(
       isAria2ResumeMismatchError({ errorCode: '25', errorMessage: 'Invalid control file' }),
     ).toBe(true);

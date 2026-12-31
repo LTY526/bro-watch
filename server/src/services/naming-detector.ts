@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, type Dirent, type Stats } from 'node:fs';
 import path from 'node:path';
 import {
   INCOMPLETE_DIR_NAME,
@@ -29,11 +29,7 @@ const RAW_RELEASE_TOKEN_PATTERN =
   /(?:^|[.\s_\-\[\(])(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|web-?dl|webrip|bluray|blu-?ray|bdrip|brrip|hdtv|remux|x264|x265|h\.?264|h\.?265|hevc|avc|av1|ddp\d|dd\+|eac3|ac3|truehd|atmos|dts-?hd|proper|repack)(?=$|[.\s_\-\]\)])/i;
 
 export type SeasonFolderPattern =
-  | 'season_pad2'
-  | 'season_unpadded'
-  | 's_pad2'
-  | 's_unpadded'
-  | 'flat';
+  'season_pad2' | 'season_unpadded' | 's_pad2' | 's_unpadded' | 'flat';
 
 export type EpisodeFilenameStyle = 'sxe_token' | 'x_token' | 'ep_only' | 'raw';
 
@@ -168,7 +164,7 @@ function listSafeDirectoryEntries(
     return { subdirs, videoFiles };
   }
 
-  let entries;
+  let entries: Dirent[];
   try {
     entries = readdirSync(dirPath, { withFileTypes: true });
   } catch {
@@ -180,7 +176,7 @@ function listSafeDirectoryEntries(
     if (entry.name.toLowerCase() === INCOMPLETE_DIR_NAME) continue;
 
     const candidatePath = path.join(dirPath, entry.name);
-    let stat;
+    let stat: Stats;
     try {
       stat = lstatSync(candidatePath);
     } catch {
@@ -672,9 +668,7 @@ export function detectSeriesNamingInDirectory(options: {
     }
   }
 
-  const seasonConvention = hasSeasonDirs
-    ? chooseSeasonFolderConvention(located.seasonDirs)
-    : null;
+  const seasonConvention = hasSeasonDirs ? chooseSeasonFolderConvention(located.seasonDirs) : null;
 
   const seasonFolderPattern: SeasonFolderPattern = seasonConvention
     ? seasonConvention.pattern

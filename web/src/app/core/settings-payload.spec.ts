@@ -573,7 +573,9 @@ describe('Notifications & Email Settings Validation and Payloads', () => {
 
   it('parses and normalizes admin email recipient inputs cleanly', () => {
     expect(
-      parseAdminEmailRecipientsInput(' Alice@Example.com, bad-addr; bob@example.com\nalice@example.com '),
+      parseAdminEmailRecipientsInput(
+        ' Alice@Example.com, bad-addr; bob@example.com\nalice@example.com ',
+      ),
     ).toEqual({
       valid: ['alice@example.com', 'bob@example.com'],
       invalid: ['bad-addr'],

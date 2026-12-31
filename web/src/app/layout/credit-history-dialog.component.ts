@@ -364,10 +364,10 @@ export class CreditHistoryDialogComponent {
 
     try {
       if (targetUserId !== null) {
-        const res = await this.api.get<UserCreditsResponse>(
-          `/api/users/${targetUserId}/credits`,
-          { page, pageSize },
-        );
+        const res = await this.api.get<UserCreditsResponse>(`/api/users/${targetUserId}/credits`, {
+          page,
+          pageSize,
+        });
         if (seq !== this.loadSeq) return;
         this.summary.set(extractCreditSummary(res));
         this.entries.set(res.entries);

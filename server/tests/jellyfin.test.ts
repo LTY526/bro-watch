@@ -8,10 +8,7 @@ import { openDatabase, type EventJobRow } from '../src/db';
 import { DomainEventBus } from '../src/events/bus';
 import { OutboxWorker } from '../src/events/outbox';
 import { createAppRuntime, type AppRuntime } from '../src/index';
-import {
-  enqueueJellyfinRefresh,
-  registerJellyfinListener,
-} from '../src/listeners/jellyfin';
+import { enqueueJellyfinRefresh, registerJellyfinListener } from '../src/listeners/jellyfin';
 import {
   JellyfinAvailabilityCache,
   checkJellyfinAvailability,
@@ -31,10 +28,7 @@ function extractCookie(res: Response): string {
   return `${SESSION_COOKIE_NAME}=${match[1]}`;
 }
 
-function seedSettings(
-  db: ReturnType<typeof openDatabase>,
-  values: Record<string, unknown>,
-): void {
+function seedSettings(db: ReturnType<typeof openDatabase>, values: Record<string, unknown>): void {
   const now = Date.now();
   for (const [key, value] of Object.entries(values)) {
     db.query(
@@ -102,7 +96,7 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         ],
       });
 
-      let now = 100_000;
+      const now = 100_000;
       // Enqueue 5 episodes within the debounce window
       for (let ep = 1; ep <= 5; ep++) {
         enqueueJellyfinRefresh(db, {
@@ -386,10 +380,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       const auth = new Headers(init?.headers).get('authorization') ?? '';
       if (url === 'http://candidate-jf.local:8096/System/Info') {
         if (auth.includes('candidate-key-12345')) {
-          return new Response(
-            JSON.stringify({ ServerName: 'Home Jellyfin', Version: '10.10.3' }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+          return new Response(JSON.stringify({ ServerName: 'Home Jellyfin', Version: '10.10.3' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         return new Response('Unauthorized', { status: 401 });
       }
@@ -739,8 +733,18 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         if (parsed.pathname === '/Library/VirtualFolders') {
           return new Response(
             JSON.stringify([
-              { ItemId: 'lib-movies', Name: 'Movies', CollectionType: 'movies', Locations: ['/movies'] },
-              { ItemId: 'lib-private', Name: 'Private', CollectionType: 'movies', Locations: ['/private'] },
+              {
+                ItemId: 'lib-movies',
+                Name: 'Movies',
+                CollectionType: 'movies',
+                Locations: ['/movies'],
+              },
+              {
+                ItemId: 'lib-private',
+                Name: 'Private',
+                CollectionType: 'movies',
+                Locations: ['/private'],
+              },
             ]),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
@@ -802,7 +806,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       const cache = new JellyfinAvailabilityCache({ ttlMs: 60_000 });
 
       // 1) Title ONLY in excluded library is hidden AND does not leak via local request_items
-      const hidden = await checkJellyfinAvailability(db, 'tt1111111', { fetchFn: mockFetch, cache });
+      const hidden = await checkJellyfinAvailability(db, 'tt1111111', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(hidden).toEqual({
         imdbId: 'tt1111111',
         inLibrary: false,
@@ -815,7 +822,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       expect(requestedUrls.some((u) => u.includes('ParentId=lib-private'))).toBe(false);
 
       // 2) Title present in BOTH excluded + included libraries remains visible
-      const shared = await checkJellyfinAvailability(db, 'tt2222222', { fetchFn: mockFetch, cache });
+      const shared = await checkJellyfinAvailability(db, 'tt2222222', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(shared).toEqual({
         imdbId: 'tt2222222',
         inLibrary: true,
@@ -825,7 +835,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       });
 
       // 3) Newly downloaded local title NOT in Jellyfin yet still merges cleanly as hybrid
-      const localOnly = await checkJellyfinAvailability(db, 'tt4444444', { fetchFn: mockFetch, cache });
+      const localOnly = await checkJellyfinAvailability(db, 'tt4444444', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(localOnly).toEqual({
         imdbId: 'tt4444444',
         inLibrary: true,
@@ -838,7 +851,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       seedSettings(db, {
         jellyfinExcludedLibraryIds: ['lib-movies', 'lib-private'],
       });
-      const allExcluded = await checkJellyfinAvailability(db, 'tt2222222', { fetchFn: mockFetch, cache });
+      const allExcluded = await checkJellyfinAvailability(db, 'tt2222222', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(allExcluded).toEqual({
         imdbId: 'tt2222222',
         inLibrary: false,
@@ -888,8 +904,20 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
           return new Response(
             JSON.stringify({
               Items: [
-                { Id: 'ep-1', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 1, Tags: ['Private'] },
-                { Id: 'ep-2', Type: 'Episode', ParentIndexNumber: 1, IndexNumber: 2, Tags: ['Public'] },
+                {
+                  Id: 'ep-1',
+                  Type: 'Episode',
+                  ParentIndexNumber: 1,
+                  IndexNumber: 1,
+                  Tags: ['Private'],
+                },
+                {
+                  Id: 'ep-2',
+                  Type: 'Episode',
+                  ParentIndexNumber: 1,
+                  IndexNumber: 2,
+                  Tags: ['Public'],
+                },
               ],
               TotalRecordCount: 2,
             }),
@@ -938,7 +966,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       const cache = new JellyfinAvailabilityCache({ ttlMs: 60_000 });
 
       // 1) Movie with excluded tag -> hidden
-      const hiddenMovie = await checkJellyfinAvailability(db, 'tt5555551', { fetchFn: mockFetch, cache });
+      const hiddenMovie = await checkJellyfinAvailability(db, 'tt5555551', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(hiddenMovie).toEqual({
         imdbId: 'tt5555551',
         inLibrary: false,
@@ -949,12 +980,18 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       expect(requestedUrls[0]).toContain('Fields=ProviderIds,Tags,Path');
 
       // 2) Movie with non-excluded tags -> visible
-      const visibleMovie = await checkJellyfinAvailability(db, 'tt5555552', { fetchFn: mockFetch, cache });
+      const visibleMovie = await checkJellyfinAvailability(db, 'tt5555552', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(visibleMovie.inLibrary).toBe(true);
       expect(visibleMovie.movieAvailable).toBe(true);
 
       // 3) Series with excluded tag -> hides entire series, skips episode fetch, and suppresses local leak
-      const hiddenSeries = await checkJellyfinAvailability(db, 'tt5555555', { fetchFn: mockFetch, cache });
+      const hiddenSeries = await checkJellyfinAvailability(db, 'tt5555555', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(hiddenSeries).toEqual({
         imdbId: 'tt5555555',
         inLibrary: false,
@@ -965,7 +1002,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
       expect(requestedUrls.some((u) => u.includes('ParentId=s-hidden'))).toBe(false);
 
       // 4) Episode-level tag hides only tagged episode, keeps others
-      const mixedSeries = await checkJellyfinAvailability(db, 'tt5555556', { fetchFn: mockFetch, cache });
+      const mixedSeries = await checkJellyfinAvailability(db, 'tt5555556', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(mixedSeries).toEqual({
         imdbId: 'tt5555556',
         inLibrary: true,
@@ -976,7 +1016,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
 
       // 5) Cache key changes immediately when excluded tags change
       seedSettings(db, { jellyfinExcludedTags: [] });
-      const nowVisibleMovie = await checkJellyfinAvailability(db, 'tt5555551', { fetchFn: mockFetch, cache });
+      const nowVisibleMovie = await checkJellyfinAvailability(db, 'tt5555551', {
+        fetchFn: mockFetch,
+        cache,
+      });
       expect(nowVisibleMovie.inLibrary).toBe(true);
       expect(nowVisibleMovie.movieAvailable).toBe(true);
     } finally {
@@ -994,8 +1037,18 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         virtualFolderFetches += 1;
         return new Response(
           JSON.stringify([
-            { ItemId: 'lib-movies', Name: 'Movies', CollectionType: 'movies', Locations: ['/movies'] },
-            { ItemId: 'lib-private', Name: 'Private', CollectionType: 'movies', Locations: ['/private'] },
+            {
+              ItemId: 'lib-movies',
+              Name: 'Movies',
+              CollectionType: 'movies',
+              Locations: ['/movies'],
+            },
+            {
+              ItemId: 'lib-private',
+              Name: 'Private',
+              CollectionType: 'movies',
+              Locations: ['/private'],
+            },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -1112,7 +1165,12 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
     const roots = [
       { id: 'all', label: 'All', containerPath: '/media', jellyfinPath: '/data' },
       { id: 'tv', label: 'TV', containerPath: '/media/tv', jellyfinPath: '/data/shows' },
-      { id: 'movies', label: 'Movies', containerPath: '/media/movies/', jellyfinPath: '/data/films/' },
+      {
+        id: 'movies',
+        label: 'Movies',
+        containerPath: '/media/movies/',
+        jellyfinPath: '/data/films/',
+      },
     ];
 
     // Longest-prefix match picks /data/shows over /data
@@ -1180,7 +1238,10 @@ describe('Jellyfin path mapping, connection test, coalesced refresh & availabili
         const url = String(input);
         requestedUrls.push(url);
         const parsed = new URL(url);
-        if (parsed.pathname === '/Items' && parsed.searchParams.get('ParentId') === 'series-andor') {
+        if (
+          parsed.pathname === '/Items' &&
+          parsed.searchParams.get('ParentId') === 'series-andor'
+        ) {
           expect(parsed.searchParams.get('Fields')).toContain('Path');
           return new Response(
             JSON.stringify({

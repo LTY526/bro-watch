@@ -138,8 +138,7 @@ function parseMetadataJson(raw: string): Record<string, unknown> {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
-  } catch {
-  }
+  } catch {}
   return {};
 }
 
@@ -433,11 +432,7 @@ export class NotificationsService {
 
   addTarget(actor: AuthUser, input: AddNotificationTargetInput): NotificationTargetDTO {
     if (actor.role !== 'admin' && input.receiveAdminAlerts !== undefined) {
-      throw new NotificationError(
-        'FORBIDDEN',
-        'Only admins can configure receiveAdminAlerts',
-        403,
-      );
+      throw new NotificationError('FORBIDDEN', 'Only admins can configure receiveAdminAlerts', 403);
     }
 
     const channel = normalizeNotificationChannel(input.channel);
@@ -501,11 +496,7 @@ export class NotificationsService {
     input: UpdateNotificationTargetInput,
   ): NotificationTargetDTO {
     if (actor.role !== 'admin' && input.receiveAdminAlerts !== undefined) {
-      throw new NotificationError(
-        'FORBIDDEN',
-        'Only admins can configure receiveAdminAlerts',
-        403,
-      );
+      throw new NotificationError('FORBIDDEN', 'Only admins can configure receiveAdminAlerts', 403);
     }
 
     const now = this.now();
@@ -800,14 +791,7 @@ export class NotificationsService {
       }> = [];
 
       for (const admin of admins) {
-        const inserted = insertNotifStmt.run(
-          admin.id,
-          req.id,
-          title,
-          body,
-          metadataJson,
-          now,
-        );
+        const inserted = insertNotifStmt.run(admin.id, req.id, title, body, metadataJson, now);
         const notifId = Number(inserted.lastInsertRowid);
         adminNotificationIdByUserId.set(admin.id, notifId);
         const row = this.db

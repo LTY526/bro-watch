@@ -107,10 +107,7 @@ export function createAioStreamsRouter(
           err.status,
         );
       }
-      return c.json(
-        { ok: false, ...(hostHint ? { hostHint } : {}), error: safeError },
-        502,
-      );
+      return c.json({ ok: false, ...(hostHint ? { hostHint } : {}), error: safeError }, 502);
     }
   });
 
@@ -129,10 +126,7 @@ export function createAioStreamsRouter(
     }
 
     if (providerRegistry && !providerRegistry.isEnabled(db, 'aiostreams')) {
-      return c.json(
-        { error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' },
-        400,
-      );
+      return c.json({ error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' }, 400);
     }
 
     const manifestUrl = getRawSettings(db).aiostreamsManifestUrl;
@@ -179,10 +173,7 @@ export function createAioStreamsRouter(
     }
 
     if (providerRegistry && !providerRegistry.isEnabled(db, 'aiostreams')) {
-      return c.json(
-        { error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' },
-        400,
-      );
+      return c.json({ error: 'AIOStreams provider is disabled', code: 'PROVIDER_DISABLED' }, 400);
     }
 
     const manifestUrl = getRawSettings(db).aiostreamsManifestUrl;

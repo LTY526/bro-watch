@@ -335,7 +335,13 @@ describe('T01: Redaction, OpenList Settings, Connection Test, and Directory Brow
     });
 
     // Traversal & malformed paths rejected
-    for (const badPath of ['../etc', '/quark/../secret', '/quark\\bad', 'quark/no-slash', '/a/\0b']) {
+    for (const badPath of [
+      '../etc',
+      '/quark/../secret',
+      '/quark\\bad',
+      'quark/no-slash',
+      '/a/\0b',
+    ]) {
       const badRes = await app.request('/api/openlist/list', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Cookie: adminCookie },

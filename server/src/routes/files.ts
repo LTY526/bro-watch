@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { AppConfig } from '../config';
 import {
   FilesystemError,
@@ -46,7 +42,9 @@ const previewPathSchema = z.object({
   fileRole: z.enum(['video', 'uncategorized']).optional(),
 });
 
-function handleFsError(err: unknown): { body: Record<string, unknown>; status: 400 | 403 | 404 | 409 } | null {
+function handleFsError(
+  err: unknown,
+): { body: Record<string, unknown>; status: 400 | 403 | 404 | 409 } | null {
   if (err instanceof FilesystemError) {
     return {
       status: err.statusCode,
@@ -66,8 +64,7 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
   const requireAuth = createRequireAuth(db);
   const requireAdmin = createRequireAdmin();
 
-  const resolveEffectiveRoots = () =>
-    getEffectiveMediaRoots(db, config, denylistedSystemRoots);
+  const resolveEffectiveRoots = () => getEffectiveMediaRoots(db, config, denylistedSystemRoots);
 
   router.use('*', requireAuth, requireAdmin);
 
@@ -134,10 +131,7 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
 
     const parsed = mkdirSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid directory payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid directory payload' }, 400);
     }
 
     try {
@@ -164,10 +158,7 @@ export function createFilesRouter(deps: FilesRouterDeps): Hono<{ Variables: Auth
 
     const parsed = previewPathSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid preview payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid preview payload' }, 400);
     }
 
     try {

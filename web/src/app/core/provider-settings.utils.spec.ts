@@ -22,7 +22,8 @@ function makeAioStreamsProvider(
     id: 'aiostreams',
     displayName: 'AIOStreams',
     shortLabel: 'AIOStreams',
-    description: 'Search cached debrid streams through a configured AIOStreams Stremio addon manifest.',
+    description:
+      'Search cached debrid streams through a configured AIOStreams Stremio addon manifest.',
     icon: 'sparkles',
     accentToken: 'cyan',
     showBadge: true,
@@ -79,7 +80,11 @@ function makeOpenListProvider(
     uiKind: 'remote_browser',
     retryStrategy: 'auto_resolve_ref',
     supportsTest: true,
-    endpoints: { browse: '/api/providers/openlist/list', probe: null, test: '/api/providers/openlist/test' },
+    endpoints: {
+      browse: '/api/providers/openlist/list',
+      probe: null,
+      test: '/api/providers/openlist/test',
+    },
     configSchema: [
       {
         key: 'url',
@@ -318,11 +323,36 @@ describe('provider-settings.utils (T02)', () => {
       uiKind: 'remote_browser',
       retryStrategy: 'auto_resolve_ref',
       supportsTest: true,
-      endpoints: { browse: '/api/providers/webdav_vault/list', probe: null, test: '/api/providers/webdav_vault/test' },
+      endpoints: {
+        browse: '/api/providers/webdav_vault/list',
+        probe: null,
+        test: '/api/providers/webdav_vault/test',
+      },
       configSchema: [
-        { key: 'endpoint', label: 'Endpoint URL', type: 'url', requiredWhenEnabled: true, requiredForTest: true, maxLength: 512 },
-        { key: 'apiKey', label: 'API Key', type: 'secret', sensitive: true, requiredWhenEnabled: true, requiredForTest: true, maxLength: 256 },
-        { key: 'rootFolder', label: 'Root Folder', type: 'text', defaultValue: '/media', maxLength: 128 },
+        {
+          key: 'endpoint',
+          label: 'Endpoint URL',
+          type: 'url',
+          requiredWhenEnabled: true,
+          requiredForTest: true,
+          maxLength: 512,
+        },
+        {
+          key: 'apiKey',
+          label: 'API Key',
+          type: 'secret',
+          sensitive: true,
+          requiredWhenEnabled: true,
+          requiredForTest: true,
+          maxLength: 256,
+        },
+        {
+          key: 'rootFolder',
+          label: 'Root Folder',
+          type: 'text',
+          defaultValue: '/media',
+          maxLength: 128,
+        },
         { key: 'verifyTls', label: 'Verify TLS', type: 'boolean', defaultValue: true },
         {
           key: 'region',
@@ -336,7 +366,13 @@ describe('provider-settings.utils (T02)', () => {
         },
         { key: 'timeoutSec', label: 'Timeout (s)', type: 'number', defaultValue: 30 },
       ],
-      config: { endpoint: null, rootFolder: '/media', verifyTls: true, region: 'us', timeoutSec: 30 },
+      config: {
+        endpoint: null,
+        rootFolder: '/media',
+        verifyTls: true,
+        region: 'us',
+        timeoutSec: 30,
+      },
       secretFields: { apiKey: { hasValue: false, hint: null } },
       downloadLimits: {
         maxConcurrentDownloads: null,

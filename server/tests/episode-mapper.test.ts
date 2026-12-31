@@ -2,10 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
 import { createAppRuntime, type AppRuntime } from '../src/index';
-import {
-  inferSubtitleLanguage,
-  parseEpisodeFromFilename,
-} from '../src/services/episode-mapper';
+import { inferSubtitleLanguage, parseEpisodeFromFilename } from '../src/services/episode-mapper';
 
 const runtimes: AppRuntime[] = [];
 

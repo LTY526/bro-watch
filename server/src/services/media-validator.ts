@@ -69,10 +69,7 @@ function stripBomAndLeadingWhitespace(buf: Buffer): Buffer {
   }
   while (
     offset < buf.length &&
-    (buf[offset] === 0x20 ||
-      buf[offset] === 0x09 ||
-      buf[offset] === 0x0a ||
-      buf[offset] === 0x0d)
+    (buf[offset] === 0x20 || buf[offset] === 0x09 || buf[offset] === 0x0a || buf[offset] === 0x0d)
   ) {
     offset += 1;
   }
@@ -131,7 +128,7 @@ function detectTextErrorPayload(
   }
 
   if (
-    (trimmed[0] === 0x7b /* { */ || trimmed[0] === 0x5b /* [ */) &&
+    (trimmed[0] === 0x7b /* { */ || trimmed[0] === 0x5b) /* [ */ &&
     isLikelyPrintableText(trimmed)
   ) {
     return {
@@ -159,12 +156,7 @@ function verifyContainerMagic(ext: string, header: Buffer): string | null {
     case '.mkv':
     case '.webm': {
       // EBML header: 1A 45 DF A3
-      if (
-        header[0] === 0x1a &&
-        header[1] === 0x45 &&
-        header[2] === 0xdf &&
-        header[3] === 0xa3
-      ) {
+      if (header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) {
         return ext === '.webm' ? 'webm' : 'matroska';
       }
       return null;

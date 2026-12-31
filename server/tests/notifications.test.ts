@@ -12,10 +12,7 @@ import type {
   DownloaderAdapter,
   GlobalDownloaderOptions,
 } from '../src/services/aria2';
-import type {
-  NotificationAudience,
-  NotificationDTO,
-} from '../src/services/notifications';
+import type { NotificationAudience, NotificationDTO } from '../src/services/notifications';
 import type { RequestDTO } from '../src/services/requests';
 
 function makeMkvBuffer(size: number): Buffer {
@@ -148,9 +145,9 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
         body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
       }),
     );
-    const adminId = (
-      runtime.db.query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'").get()!
-    ).id;
+    const adminId = runtime.db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE username = 'admin'")
+      .get()!.id;
 
     const createAdmin2 = await app.request('/api/users', {
       method: 'POST',
@@ -255,7 +252,8 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
     expect(badRes.status).toBe(400);
     expect(((await badRes.json()) as { code: string }).code).toBe('INVALID_NOTIFICATION_TARGET');
     expect(
-      runtime.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM requests').get()?.count,
+      runtime.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM requests').get()
+        ?.count,
     ).toBe(0);
 
     const otherUserTargetRes = await app.request('/api/requests', {
@@ -330,21 +328,13 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
 
   test('request.created notifies admins (excluding self-requester), deduplicates targets with user_notification_targets precedence, and queues deliveries only when channel enabled', async () => {
     const enabledChannels = new Set<string>();
-    const {
-      runtime,
-      app,
-      queuedCalls,
-      adminId,
-      admin2Id,
-      adminCookie,
-      admin2Cookie,
-      aliceCookie,
-    } = await setupEnv({
-      enabledChannels,
-      staticAdminTargets: {
-        email: ['OPS@EXAMPLE.COM', 'fallback@example.com'],
-      },
-    });
+    const { runtime, app, queuedCalls, adminId, admin2Id, adminCookie, admin2Cookie, aliceCookie } =
+      await setupEnv({
+        enabledChannels,
+        staticAdminTargets: {
+          email: ['OPS@EXAMPLE.COM', 'fallback@example.com'],
+        },
+      });
 
     await app.request('/api/me/notification-targets', {
       method: 'POST',
@@ -492,16 +482,8 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
 
   test('3-episode series emits 0 user notifications while pending/downloading and exactly 1 consolidated notification on terminal settlement', async () => {
     const enabledChannels = new Set<string>(['email']);
-    const {
-      runtime,
-      app,
-      adapter,
-      mediaRoot,
-      queuedCalls,
-      aliceId,
-      adminCookie,
-      aliceCookie,
-    } = await setupEnv({ enabledChannels });
+    const { runtime, app, adapter, mediaRoot, queuedCalls, aliceId, adminCookie, aliceCookie } =
+      await setupEnv({ enabledChannels });
 
     const enableEmailRes = await app.request('/api/settings', {
       method: 'PUT',
@@ -577,7 +559,8 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
 
     const ep3Entry = adapter.addedInputs[2]!;
     adapter.tasks.get(ep3Entry.gid)!.status = 'error';
-    adapter.tasks.get(ep3Entry.gid)!.errorMessage = 'The response status is not successful. status=404';
+    adapter.tasks.get(ep3Entry.gid)!.errorMessage =
+      'The response status is not successful. status=404';
     await runtime.downloadManager.pollOnce();
 
     const afterSettle = await getAliceNotifs();
@@ -620,7 +603,8 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
   test('handles partial pending->settled, failed->declined, declined->available, admin cancel vs self-cancel, and post-dispatch failure without double-emit', async () => {
     const { runtime, app, adapter, mediaRoot, adminCookie, aliceCookie } = await setupEnv();
 
-    const resolvedEvents: Array<{ requestId: number; status: string; creditRefunded: boolean }> = [];
+    const resolvedEvents: Array<{ requestId: number; status: string; creditRefunded: boolean }> =
+      [];
     runtime.eventBus.on('request.resolved', (evt) => {
       resolvedEvents.push({
         requestId: evt.requestId,
@@ -810,7 +794,11 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
         await app.request('/api/requests', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
-          body: JSON.stringify({ mediaType: 'movie', imdbId: 'tt0167260', title: 'Return of the King' }),
+          body: JSON.stringify({
+            mediaType: 'movie',
+            imdbId: 'tt0167260',
+            title: 'Return of the King',
+          }),
         })
       ).json()) as { request: RequestDTO }
     ).request;
@@ -942,9 +930,7 @@ describe('T03: NotificationsService, /api/notifications, saved notifyTargets, an
       .query<{ id: number }, [number]>('SELECT id FROM notifications WHERE user_id = ?')
       .all(adminId);
     expect(admin1Notifs).toHaveLength(0);
-    const deliveries = db
-      .query<{ id: number }, []>('SELECT id FROM notification_deliveries')
-      .all();
+    const deliveries = db.query<{ id: number }, []>('SELECT id FROM notification_deliveries').all();
     expect(deliveries).toHaveLength(0);
   });
 });

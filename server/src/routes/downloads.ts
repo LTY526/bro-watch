@@ -1,18 +1,11 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import type { AppConfig } from '../config';
 import type { DownloadStatus } from '../db';
 import type { SseBroker } from '../listeners/sse';
-import {
-  DownloadError,
-  type DownloadManager,
-} from '../services/downloader';
+import { DownloadError, type DownloadManager } from '../services/downloader';
 import type { OpenListService } from '../services/openlist';
 import {
   PROVIDER_ID_PATTERN,
@@ -20,14 +13,8 @@ import {
 } from '../services/providers/registry';
 import type { RequestDTO, RequestsService } from '../services/requests';
 import { attachExternalSubtitlesToDownload } from '../services/subtitles/external';
-import type {
-  SubtitleWarningDTO,
-  SubtitlesService,
-} from '../services/subtitles/service';
-import {
-  downloadSourceRefSchema,
-  externalSubtitleInputSchema,
-} from './external-sources';
+import type { SubtitleWarningDTO, SubtitlesService } from '../services/subtitles/service';
+import { downloadSourceRefSchema, externalSubtitleInputSchema } from './external-sources';
 import { parsePaginationQuery } from './pagination';
 import { subtitleSelectionInputSchema } from './subtitles';
 
@@ -359,19 +346,15 @@ export function createDownloadsRouter(
         subtitleWarnings.push(...warnings);
       }
       if (config && externalSubtitles && externalSubtitles.length > 0) {
-        const warnings = await attachExternalSubtitlesToDownload(
-          download.id,
-          externalSubtitles,
-          {
-            db,
-            config,
-            openlistService,
-            providerRegistry,
-            fetchFn: externalSubtitleFetch,
-            jellyfinDebounceMs,
-            denylistedSystemRoots,
-          },
-        );
+        const warnings = await attachExternalSubtitlesToDownload(download.id, externalSubtitles, {
+          db,
+          config,
+          openlistService,
+          providerRegistry,
+          fetchFn: externalSubtitleFetch,
+          jellyfinDebounceMs,
+          denylistedSystemRoots,
+        });
         subtitleWarnings.push(...warnings);
       }
       let request: RequestDTO | undefined;
@@ -456,10 +439,7 @@ export function createDownloadsRouter(
 
     const parsed = retrySchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid retry payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid retry payload' }, 400);
     }
 
     try {

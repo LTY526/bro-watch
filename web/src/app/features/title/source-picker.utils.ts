@@ -183,7 +183,10 @@ export function sliceVisibleStreams(
   limit: number,
   batchSize = SOURCE_PICKER_BATCH_SIZE,
 ): StreamBatchSlice {
-  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE));
+  const safeBatch = Math.max(
+    1,
+    Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE),
+  );
   const safeLimit = Math.max(safeBatch, Math.floor(Number.isFinite(limit) ? limit : safeBatch));
   const items = streams.slice(0, safeLimit);
   const remainingCount = Math.max(0, streams.length - items.length);
@@ -201,8 +204,14 @@ export function nextStreamBatchLimit(
   totalCount: number,
   batchSize = SOURCE_PICKER_BATCH_SIZE,
 ): number {
-  const safeBatch = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE));
-  const base = Math.max(safeBatch, Math.floor(Number.isFinite(currentLimit) ? currentLimit : safeBatch));
+  const safeBatch = Math.max(
+    1,
+    Math.floor(Number.isFinite(batchSize) ? batchSize : SOURCE_PICKER_BATCH_SIZE),
+  );
+  const base = Math.max(
+    safeBatch,
+    Math.floor(Number.isFinite(currentLimit) ? currentLimit : safeBatch),
+  );
   const safeTotal = Math.max(0, Math.floor(Number.isFinite(totalCount) ? totalCount : 0));
   if (safeTotal <= 0) return safeBatch;
   return Math.min(safeTotal, base + safeBatch);
@@ -251,7 +260,8 @@ export function filterAndSortStreams(
   streams: readonly ParsedStreamDTO[],
   criteria: StreamFilterCriteria,
 ): ParsedStreamDTO[] {
-  const targetRes = criteria.resolution === 'all' ? 'all' : normalizeResolutionTag(criteria.resolution);
+  const targetRes =
+    criteria.resolution === 'all' ? 'all' : normalizeResolutionTag(criteria.resolution);
   const query = criteria.query.trim().toLowerCase();
 
   const filtered = streams.filter((stream) => {
@@ -467,13 +477,8 @@ export function shouldShowAlternativeSelector(
   return row.alternatives.length > 1 || (!row.selectedStream && row.alternatives.length === 1);
 }
 
-export function applyAlternativeSelection(
-  row: BatchReviewRow,
-  streamId: string,
-): BatchReviewRow {
-  const nextStream = streamId
-    ? (row.alternatives.find((a) => a.id === streamId) ?? null)
-    : null;
+export function applyAlternativeSelection(row: BatchReviewRow, streamId: string): BatchReviewRow {
+  const nextStream = streamId ? (row.alternatives.find((a) => a.id === streamId) ?? null) : null;
   return {
     ...row,
     selectedStream: nextStream,
@@ -502,7 +507,9 @@ export function buildFulfillRequestPayload(
 
     if (row.action === 'download') {
       if (!row.selectedStream?.url) {
-        throw new Error(`Episode S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')} has no playable stream selected`);
+        throw new Error(
+          `Episode S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')} has no playable stream selected`,
+        );
       }
       const stream = row.selectedStream;
       const attachedSubtitles =
@@ -536,7 +543,9 @@ export function buildFulfillRequestPayload(
     } else if (row.action === 'decline') {
       const reason = row.reason.trim();
       if (!reason) {
-        throw new Error(`Please enter a rejection reason for S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')}`);
+        throw new Error(
+          `Please enter a rejection reason for S${String(row.season).padStart(2, '0')}E${String(row.episode).padStart(2, '0')}`,
+        );
       }
       dispositions.push({
         requestItemId: row.requestItemId,
@@ -647,8 +656,7 @@ export function buildDirectDownloadPayloads(
   for (const row of rows) {
     if (row.action !== 'download' || !row.selectedStream?.url) continue;
     const stream = row.selectedStream;
-    const attachedSubtitles =
-      options.subtitlesByEpisode?.get(`${row.season}:${row.episode}`) ?? [];
+    const attachedSubtitles = options.subtitlesByEpisode?.get(`${row.season}:${row.episode}`) ?? [];
     payloads.push({
       mediaType: options.mediaType,
       imdbId: options.imdbId,

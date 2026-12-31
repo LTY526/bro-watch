@@ -21,11 +21,7 @@ export const MAX_CATALOG_YEAR = 2100;
 export type DiscoverShelfLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
 
 export type DiscoverViewState =
-  | 'loading'
-  | 'fallback-empty'
-  | 'no-enabled-shelves'
-  | 'no-matching-filter'
-  | 'shelves';
+  'loading' | 'fallback-empty' | 'no-enabled-shelves' | 'no-matching-filter' | 'shelves';
 
 export interface DiscoverViewStateInput {
   preferencesLoading: boolean;
@@ -47,10 +43,7 @@ export interface AddCustomShelfInput {
 }
 
 export type AddCustomShelfErrorCode =
-  | 'MAX_SHELVES_REACHED'
-  | 'DUPLICATE_SHELF'
-  | 'INVALID_GENRE'
-  | 'INVALID_LABEL';
+  'MAX_SHELVES_REACHED' | 'DUPLICATE_SHELF' | 'INVALID_GENRE' | 'INVALID_LABEL';
 
 export type AddCustomShelfResult =
   | { ok: true; shelves: UserCatalogShelf[]; added: UserCatalogShelf }
@@ -86,9 +79,7 @@ export function resolveShelfTitle(
   return genre ? `${genre} ${mediaNoun}` : `Popular ${mediaNoun}`;
 }
 
-export function getEnabledShelves(
-  shelves: readonly UserCatalogShelf[],
-): UserCatalogShelf[] {
+export function getEnabledShelves(shelves: readonly UserCatalogShelf[]): UserCatalogShelf[] {
   return shelves.filter((shelf) => shelf.enabled);
 }
 
@@ -131,7 +122,10 @@ export function sliceShelfPreview(
   items: readonly CatalogSearchCard[],
   limit = DISCOVER_SHELF_PREVIEW_LIMIT,
 ): CatalogSearchCard[] {
-  const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : DISCOVER_SHELF_PREVIEW_LIMIT));
+  const safeLimit = Math.max(
+    0,
+    Math.floor(Number.isFinite(limit) ? limit : DISCOVER_SHELF_PREVIEW_LIMIT),
+  );
   return items.slice(0, safeLimit);
 }
 
@@ -159,9 +153,7 @@ export function mergeDiscoverPageItems(
   return { items: merged, addedCount };
 }
 
-export function resolveDiscoverViewState(
-  input: DiscoverViewStateInput,
-): DiscoverViewState {
+export function resolveDiscoverViewState(input: DiscoverViewStateInput): DiscoverViewState {
   if (input.preferencesLoading) {
     return 'loading';
   }

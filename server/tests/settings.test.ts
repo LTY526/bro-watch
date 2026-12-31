@@ -53,7 +53,9 @@ describe('Admin Write-Only Settings API', () => {
     const userCookie = await loginAs(app, 'viewer', 'ViewerPassword123!');
 
     expect((await app.request('/api/settings')).status).toBe(401);
-    expect((await app.request('/api/settings', { headers: { Cookie: userCookie } })).status).toBe(403);
+    expect((await app.request('/api/settings', { headers: { Cookie: userCookie } })).status).toBe(
+      403,
+    );
     expect(
       (
         await app.request('/api/settings', {
@@ -612,7 +614,12 @@ describe('Admin Write-Only Settings API', () => {
     const testApiKey = ['test', 'os', 'key', 'fixture'].join('-');
     const testUserPass = ['test', 'os', 'pass', 'fixture'].join('-');
     const testJwt = ['test', 'jwt', 'fixture'].join('-');
-    const fetchCalls: Array<{ url: string; method: string; apiKey: string | null; auth: string | null }> = [];
+    const fetchCalls: Array<{
+      url: string;
+      method: string;
+      apiKey: string | null;
+      auth: string | null;
+    }> = [];
     const opensubtitlesFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
@@ -629,7 +636,10 @@ describe('Admin Write-Only Settings API', () => {
         return new Response('Unauthorized', { status: 401 });
       }
       if (url.endsWith('/login')) {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { username?: string; password?: string };
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          username?: string;
+          password?: string;
+        };
         if (body.username === 'alice' && body.password === testUserPass) {
           return new Response(
             JSON.stringify({
@@ -688,7 +698,9 @@ describe('Admin Write-Only Settings API', () => {
     expect(initial.settings.subtitlePreferredLanguages).toEqual(['en', 'zh-cn', 'zh-tw']);
 
     // Admin RBAC on /api/settings/test-opensubtitles
-    expect((await app.request('/api/settings/test-opensubtitles', { method: 'POST' })).status).toBe(401);
+    expect((await app.request('/api/settings/test-opensubtitles', { method: 'POST' })).status).toBe(
+      401,
+    );
     expect(
       (
         await app.request('/api/settings/test-opensubtitles', {

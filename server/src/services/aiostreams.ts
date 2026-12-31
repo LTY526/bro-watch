@@ -99,14 +99,7 @@ const NON_RELEASE_GROUP_TOKENS = new Set([
 export type CacheStatus = 'cached' | 'uncached' | 'unknown';
 
 export type UnsupportedReason =
-  | 'infoHash'
-  | 'nzb'
-  | 'youtube'
-  | 'external'
-  | 'archive'
-  | 'error_row'
-  | 'invalid_url'
-  | null;
+  'infoHash' | 'nzb' | 'youtube' | 'external' | 'archive' | 'error_row' | 'invalid_url' | null;
 
 export type BatchConfidence = 'high' | 'medium' | 'none';
 
@@ -301,7 +294,10 @@ interface RawStreamObject {
 
 const parsedEpisodeInfoMap = new WeakMap<ParsedStreamDTO, ParsedEpisodeInfo>();
 
-export function validateStreamRequest(type: string, stremioId: string): {
+export function validateStreamRequest(
+  type: string,
+  stremioId: string,
+): {
   type: CatalogMediaType;
   stremioId: string;
 } {
@@ -397,11 +393,7 @@ export function sanitizeProxyHeaders(rawHeaders: unknown): {
     const name = rawName.trim();
     const lowerName = name.toLowerCase();
 
-    if (
-      !name ||
-      !RFC7230_HEADER_NAME_PATTERN.test(name) ||
-      HOP_BY_HOP_HEADERS.has(lowerName)
-    ) {
+    if (!name || !RFC7230_HEADER_NAME_PATTERN.test(name) || HOP_BY_HOP_HEADERS.has(lowerName)) {
       rejectedHeaders.push(rawName);
       continue;
     }
@@ -509,7 +501,19 @@ function extractAudioTags(input: string | string[]): string[] {
   if (/\baac\b/i.test(joined)) found.add('AAC');
   if (/\bl?pcm\b/i.test(joined)) found.add('PCM');
 
-  const order = ['Atmos', 'TrueHD', 'DTS-HD MA', 'DTS-X', 'DTS', 'DD+', 'DD', 'FLAC', 'Opus', 'AAC', 'PCM'];
+  const order = [
+    'Atmos',
+    'TrueHD',
+    'DTS-HD MA',
+    'DTS-X',
+    'DTS',
+    'DD+',
+    'DD',
+    'FLAC',
+    'Opus',
+    'AAC',
+    'PCM',
+  ];
   return order.filter((tag) => found.has(tag));
 }
 
@@ -520,7 +524,14 @@ function extractAudioChannels(input: string | string[]): string[] {
   const matches = joined.matchAll(/(?:^|[^0-9.])([1-9]\.[01])(?:ch)?(?=$|[^0-9.])/gi);
   for (const m of matches) {
     const ch = m[1];
-    if (ch === '7.1' || ch === '6.1' || ch === '5.1' || ch === '2.1' || ch === '2.0' || ch === '1.0') {
+    if (
+      ch === '7.1' ||
+      ch === '6.1' ||
+      ch === '5.1' ||
+      ch === '2.1' ||
+      ch === '2.0' ||
+      ch === '1.0'
+    ) {
       found.add(ch);
     }
   }
@@ -530,7 +541,14 @@ function extractAudioChannels(input: string | string[]): string[] {
   );
   for (const m of compactMatches) {
     const ch = m[1];
-    if (ch === '7.1' || ch === '6.1' || ch === '5.1' || ch === '2.1' || ch === '2.0' || ch === '1.0') {
+    if (
+      ch === '7.1' ||
+      ch === '6.1' ||
+      ch === '5.1' ||
+      ch === '2.1' ||
+      ch === '2.0' ||
+      ch === '1.0'
+    ) {
       found.add(ch);
     }
   }
@@ -797,9 +815,7 @@ function extractSubtitles(
 
   // 2. Explicit subtitle lines in rawDescription (e.g. "💬 English, Chinese", "Subtitles: EN, ZH", "Subs: ...")
   for (const rawLine of text.split(/\r?\n/)) {
-    const subLineMatch = rawLine.match(
-      /(?:💬|📝|\bsubtitles?\b|\bsubs\b)\s*[:\-–]?\s*(.+)$/iu,
-    );
+    const subLineMatch = rawLine.match(/(?:💬|📝|\bsubtitles?\b|\bsubs\b)\s*[:\-–]?\s*(.+)$/iu);
     if (subLineMatch?.[1]) {
       const rest = subLineMatch[1].trim();
       for (const [flag, lang] of FLAG_TO_LANGUAGE) {
@@ -875,7 +891,7 @@ function extractSizeBytesFromText(text: string): number | null {
 
 function extractFilenameFromText(text: string): string | null {
   for (const rawLine of text.split(/\r?\n/)) {
-    const cleaned = rawLine.replace(/^[📄📁🎬🎥💾⚡⏳✅❌ℹ️⚠️\s]+/u, '').trim();
+    const cleaned = rawLine.replace(/^(?:ℹ️|⚠️|[📄📁🎬🎥💾⚡⏳✅❌\s])+/u, '').trim();
     const match = cleaned.match(MEDIA_FILENAME_PATTERN);
     if (match?.[1]) {
       return match[1].trim();
@@ -914,7 +930,10 @@ function extractReleaseGroupFromFilename(filename: string | null): string | null
   return null;
 }
 
-function detectCacheStatus(streamData: RawStreamData | undefined, combinedText: string): CacheStatus {
+function detectCacheStatus(
+  streamData: RawStreamData | undefined,
+  combinedText: string,
+): CacheStatus {
   if (typeof streamData?.service?.cached === 'boolean') {
     return streamData.service.cached ? 'cached' : 'uncached';
   }
@@ -1025,7 +1044,10 @@ function extractEpisodeInfoFromText(text: string): ParsedEpisodeInfo {
     if (Number.isInteger(e)) episodes.add(e);
   }
 
-  if (episodes.size === 0 && /\b(?:complete\s+season|season\s+\d+\s+complete|s\d{1,2}\s+complete)\b/i.test(text)) {
+  if (
+    episodes.size === 0 &&
+    /\b(?:complete\s+season|season\s+\d+\s+complete|s\d{1,2}\s+complete)\b/i.test(text)
+  ) {
     isCompleteSeasonPack = true;
   }
 
@@ -1058,17 +1080,14 @@ function buildParsedEpisodeInfo(
   ]);
 
   // Also parse filename (or fallback to description/name) to catch ranges like S01E01-E02 even if parsedFile only listed first ep
-  const textInfo = extractEpisodeInfoFromText(
-    filename ?? `${rawName}\n${rawDescription}`,
-  );
+  const textInfo = extractEpisodeInfoFromText(filename ?? `${rawName}\n${rawDescription}`);
 
   for (const s of textInfo.seasons) structuredSeasons.add(s);
   for (const e of textInfo.episodes) structuredEpisodes.add(e);
 
   const seasons = Array.from(structuredSeasons);
   const episodes = Array.from(structuredEpisodes);
-  const isMultiEpisode =
-    textInfo.isMultiEpisode || episodes.length > 1 || seasons.length > 1;
+  const isMultiEpisode = textInfo.isMultiEpisode || episodes.length > 1 || seasons.length > 1;
 
   return {
     seasons,
@@ -1234,8 +1253,7 @@ export function parseStreamMetadata(rawInput: unknown, index = 0): ParsedStreamD
   const subtitles = extractSubtitles(raw, streamData, metadataFallbackSource);
 
   const releaseGroup =
-    normalizeOptionalNonEmpty(pf?.releaseGroup) ??
-    extractReleaseGroupFromFilename(filename);
+    normalizeOptionalNonEmpty(pf?.releaseGroup) ?? extractReleaseGroupFromFilename(filename);
 
   const cacheStatus = detectCacheStatus(streamData, combinedText);
   const addonName =
@@ -1503,12 +1521,7 @@ function scoreCandidateStream(
     corroborations >= 2 ||
     (bingeGroupMatch && (releaseGroupMatch || resolutionMatch) && !codecConflict);
 
-  if (
-    score >= 60 &&
-    !releaseGroupConflict &&
-    !resolutionConflict &&
-    meetsHighCorroboration
-  ) {
+  if (score >= 60 && !releaseGroupConflict && !resolutionConflict && meetsHighCorroboration) {
     confidence = preferCached && candidate.cacheStatus === 'uncached' ? 'medium' : 'high';
   } else if (score >= 25) {
     confidence = 'medium';
@@ -1732,7 +1745,11 @@ export class AioStreamsService {
           (err instanceof DOMException && err.name === 'AbortError') ||
           (err instanceof Error && err.name === 'AbortError')
         ) {
-          throw new AioStreamsError(502, 'UPSTREAM_TIMEOUT', 'AIOStreams upstream request timed out');
+          throw new AioStreamsError(
+            502,
+            'UPSTREAM_TIMEOUT',
+            'AIOStreams upstream request timed out',
+          );
         }
         throw new AioStreamsError(
           502,
@@ -1759,7 +1776,11 @@ export class AioStreamsService {
 
     const payload = await this.fetchAddonJson(normalized.manifestUrl, secrets);
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-      throw new AioStreamsError(502, 'UPSTREAM_ERROR', 'Addon manifest response is not a JSON object');
+      throw new AioStreamsError(
+        502,
+        'UPSTREAM_ERROR',
+        'Addon manifest response is not a JSON object',
+      );
     }
 
     const manifest = payload as {
@@ -1863,7 +1884,11 @@ export class AioStreamsService {
       throw new AioStreamsError(400, 'INVALID_STREAM_REQUEST', 'imdbId must match ^tt\\d+$');
     }
     if (!Number.isInteger(request.season) || request.season < 0) {
-      throw new AioStreamsError(400, 'INVALID_STREAM_REQUEST', 'season must be a non-negative integer');
+      throw new AioStreamsError(
+        400,
+        'INVALID_STREAM_REQUEST',
+        'season must be a non-negative integer',
+      );
     }
 
     const normalized = normalizeManifestUrl(rawManifestUrl);
@@ -1885,7 +1910,8 @@ export class AioStreamsService {
     }
 
     const preferCached = request.preferCached ?? true;
-    const anchorBingeGroup = request.anchorBingeGroup ?? request.anchorFingerprint.bingeGroup ?? null;
+    const anchorBingeGroup =
+      request.anchorBingeGroup ?? request.anchorFingerprint.bingeGroup ?? null;
     const results: BatchMatchEpisodeResult[] = new Array(uniqueEpisodes.length);
     let cursor = 0;
     let sharedCooldownUntil = 0;
@@ -1999,9 +2025,7 @@ export async function fetchParsedStreams(
   return service.fetchParsedStreams(manifestUrl, type, stremioId, options.knownSecrets);
 }
 
-export async function matchSourceForRetry(
-  params: RetryMatchParams,
-): Promise<RetryMatchResult> {
+export async function matchSourceForRetry(params: RetryMatchParams): Promise<RetryMatchResult> {
   const service = new AioStreamsService({
     fetchFn: params.fetchFn,
     timeoutMs: params.timeoutMs,

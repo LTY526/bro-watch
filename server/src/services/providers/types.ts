@@ -3,16 +3,8 @@ import type { DownloadProvenance, DownloadSourceRef } from '../download-provenan
 
 export type ProviderUiKind = 'stream_search' | 'remote_browser' | 'url_paste';
 export type ProviderRetryStrategy =
-  | 'auto_refetch_stream'
-  | 'auto_resolve_ref'
-  | 'fresh_url_required';
-export type ProviderConfigFieldType =
-  | 'url'
-  | 'secret'
-  | 'text'
-  | 'boolean'
-  | 'select'
-  | 'number';
+  'auto_refetch_stream' | 'auto_resolve_ref' | 'fresh_url_required';
+export type ProviderConfigFieldType = 'url' | 'secret' | 'text' | 'boolean' | 'select' | 'number';
 
 export interface ProviderConfigFieldOption {
   value: string;
@@ -240,9 +232,7 @@ export interface FulfillmentProviderDefinition {
   /**
    * Resolves a fresh stream URL on empty-body retry (`auto_refetch_stream`).
    */
-  resolveRetry?: (
-    download: ProviderRetryDownloadContext,
-  ) => Promise<ProviderResolvedTarget | null>;
+  resolveRetry?: (download: ProviderRetryDownloadContext) => Promise<ProviderResolvedTarget | null>;
 
   /**
    * Browses directories for `remote_browser` providers.
@@ -252,10 +242,7 @@ export interface FulfillmentProviderDefinition {
   /**
    * Executes a live connection test (supporting unsaved draft overrides).
    */
-  testConnection?: (
-    db: Database,
-    draft?: ProviderTestDraftInput,
-  ) => Promise<ProviderTestResult>;
+  testConnection?: (db: Database, draft?: ProviderTestDraftInput) => Promise<ProviderTestResult>;
 
   /**
    * Computes a host-pacing key for rate-limit / dispatch interval tracking.

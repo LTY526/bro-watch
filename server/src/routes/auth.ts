@@ -62,8 +62,7 @@ const loginSchema = z.object({
 export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db, config, rateLimiter, eventBus } = deps;
   const resolveSessionTtlMs = (clientType: SessionClientType): number =>
-    deps.sessionTtlMs ??
-    (clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
+    deps.sessionTtlMs ?? (clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);
 
@@ -89,10 +88,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Hono<{ Variables: AuthVa
 
     const parsed = setupSchema.safeParse(body);
     if (!parsed.success) {
-      return c.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid setup payload' },
-        400,
-      );
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid setup payload' }, 400);
     }
 
     const existingBeforeHash = db

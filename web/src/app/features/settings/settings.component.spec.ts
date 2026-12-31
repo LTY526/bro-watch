@@ -276,8 +276,7 @@ function createSettingsHarness(options: {
         return (options.providersResponse ?? defaultProvidersResponse) as T;
       }
       if (path === '/api/files/roots') {
-        const res =
-          options.rootsResponses[Math.min(rootsIndex, options.rootsResponses.length - 1)];
+        const res = options.rootsResponses[Math.min(rootsIndex, options.rootsResponses.length - 1)];
         rootsIndex += 1;
         return res as T;
       }

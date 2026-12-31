@@ -212,7 +212,9 @@ describe('OpenListBrowserComponent dynamic provider browsing & race safety (T03,
             path: reqPath,
             parentPath: reqPath === '/' ? null : '/',
             total: 1,
-            entries: [makeEntry('OpenList.E01.mp4', `${reqPath === '/' ? '' : reqPath}/OpenList.E01.mp4`)],
+            entries: [
+              makeEntry('OpenList.E01.mp4', `${reqPath === '/' ? '' : reqPath}/OpenList.E01.mp4`),
+            ],
           } as T;
         }
         if (path === '/api/providers/webdav/list') {

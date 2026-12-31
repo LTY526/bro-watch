@@ -153,10 +153,7 @@ function parseMediaRoots(
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): AppConfig {
   const parsed = envSchema.parse(env);
-  const { mediaRoots, mediaRootsExplicit } = parseMediaRoots(
-    parsed.MEDIA_ROOTS,
-    parsed.MEDIA_DIR,
-  );
+  const { mediaRoots, mediaRootsExplicit } = parseMediaRoots(parsed.MEDIA_ROOTS, parsed.MEDIA_DIR);
   const mediaDir = mediaRoots[0] ?? parsed.MEDIA_DIR;
 
   return {

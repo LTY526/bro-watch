@@ -184,8 +184,7 @@ export function getSessionUser(
 
   if (options?.slide !== false) {
     const ttlMs =
-      options?.ttlMs ??
-      (row.client_type === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
+      options?.ttlMs ?? (row.client_type === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS);
     const thresholdMs = options?.thresholdMs ?? SLIDING_RENEWAL_THRESHOLD_MS;
     const newExpiresAt = now + ttlMs;
     const slideCutoff = newExpiresAt - thresholdMs;
@@ -363,11 +362,7 @@ export function isRequestSecure(c: Context, config: AppConfig): boolean {
   return false;
 }
 
-export function buildSessionCookie(
-  token: string,
-  maxAgeSeconds: number,
-  secure: boolean,
-): string {
+export function buildSessionCookie(token: string, maxAgeSeconds: number, secure: boolean): string {
   const parts = [
     `${SESSION_COOKIE_NAME}=${token}`,
     'HttpOnly',
@@ -662,8 +657,7 @@ export function createRequireAuth(db: Database): MiddlewareHandler<{ Variables: 
     c.set('user', session.user);
     c.set('sessionId', session.sessionId);
     if (session.slid && extracted.transport === 'cookie') {
-      const ttlMs =
-        session.clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS;
+      const ttlMs = session.clientType === 'mobile' ? MOBILE_SESSION_TTL_MS : WEB_SESSION_TTL_MS;
       c.set('sessionSlideCookie', {
         token: extracted.token,
         maxAgeSeconds: Math.floor(ttlMs / 1000),

@@ -251,7 +251,9 @@ export function extractFilenameFromHttpUrl(rawUrl: string): string | null {
   }
 }
 
-export function getEffectiveDirectUrlExtension(entry: Pick<DirectUrlDraftEntry, 'extension' | 'extensionOverride' | 'filename'>): string | null {
+export function getEffectiveDirectUrlExtension(
+  entry: Pick<DirectUrlDraftEntry, 'extension' | 'extensionOverride' | 'filename'>,
+): string | null {
   return (
     normalizeExtensionWithDot(entry.extensionOverride) ??
     normalizeExtensionWithDot(entry.extension) ??
@@ -274,7 +276,9 @@ export function toPositiveExpectedBytes(sizeBytes: number | null | undefined): n
   return floored > 0 ? floored : null;
 }
 
-export function directUrlNeedsVideoExtensionWarning(entry: Pick<DirectUrlDraftEntry, 'extension' | 'extensionOverride' | 'filename'>): boolean {
+export function directUrlNeedsVideoExtensionWarning(
+  entry: Pick<DirectUrlDraftEntry, 'extension' | 'extensionOverride' | 'filename'>,
+): boolean {
   const effectiveExt = getEffectiveDirectUrlExtension(entry);
   return effectiveExt === null;
 }
@@ -303,16 +307,16 @@ export function parseDirectUrlLines(rawText: string): DirectUrlParseResult {
     }
 
     if (!isValidHttpUrl(urlPart)) {
-      errors.push(`Line ${lineNumber}: Enter a valid http:// or https:// URL (or "filename | url").`);
+      errors.push(
+        `Line ${lineNumber}: Enter a valid http:// or https:// URL (or "filename | url").`,
+      );
       continue;
     }
 
     const derivedFromUrl = extractFilenameFromHttpUrl(urlPart);
     const filename = explicitLabel || derivedFromUrl || `direct-file-${entries.length + 1}`;
     const extension =
-      extractDotExtension(explicitLabel) ??
-      extractDotExtension(derivedFromUrl) ??
-      null;
+      extractDotExtension(explicitLabel) ?? extractDotExtension(derivedFromUrl) ?? null;
 
     entries.push({
       id: `url-${lineNumber}-${entries.length + 1}`,
@@ -481,9 +485,7 @@ export function buildOpenListCandidates(
   return entries
     .filter((entry) => !entry.isDir)
     .map((entry, idx) => {
-      const compactLeaf = entry.name
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .slice(0, 64);
+      const compactLeaf = entry.name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 64);
       const id = `${idPrefix}-${idx + 1}-${compactLeaf || 'file'}`;
       return {
         id,
@@ -656,10 +658,7 @@ export function applyMapperRowRoleChange(
       subtitleLanguage: isValidSubtitleLanguageCode(row.subtitleLanguage)
         ? row.subtitleLanguage
         : fallbackLang,
-      season:
-        options.mediaType === 'series'
-          ? (row.season ?? options.defaultSeason ?? 1)
-          : null,
+      season: options.mediaType === 'series' ? (row.season ?? options.defaultSeason ?? 1) : null,
       skipReason: null,
     };
   }
@@ -669,27 +668,16 @@ export function applyMapperRowRoleChange(
     ...row,
     role: 'video',
     action: 'download',
-    season:
-      options.mediaType === 'series'
-        ? (row.season ?? options.defaultSeason ?? 1)
-        : null,
-    skipReason: row.inLibrary
-      ? 'in_library'
-      : row.alreadyDownloaded
-        ? 'already_downloaded'
-        : null,
+    season: options.mediaType === 'series' ? (row.season ?? options.defaultSeason ?? 1) : null,
+    skipReason: row.inLibrary ? 'in_library' : row.alreadyDownloaded ? 'already_downloaded' : null,
   };
 }
 
-function hasValidSourceRef(
-  ref: DownloadSourceRef | null | undefined,
-): ref is DownloadSourceRef {
+function hasValidSourceRef(ref: DownloadSourceRef | null | undefined): ref is DownloadSourceRef {
   return Boolean(ref && ref.kind.trim().length > 0 && ref.path.trim().length > 0);
 }
 
-export function buildExternalSubtitleInput(
-  row: EditableExternalMapperRow,
-): ExternalSubtitleInput {
+export function buildExternalSubtitleInput(row: EditableExternalMapperRow): ExternalSubtitleInput {
   const language = (row.subtitleLanguage ?? '').trim().toLowerCase();
   const extension = normalizeExtensionWithDot(row.extension) ?? extractDotExtension(row.filename);
   const base: ExternalSubtitleInput = {
@@ -874,7 +862,9 @@ export function partitionExternalMapperSubmission(
     if (seenVideoTargetKeys.has(key)) {
       const existing = pairedSubtitlesByKey.get(key) ?? [];
       if (existing.length >= MAX_EXTERNAL_SUBTITLES_PER_VIDEO) {
-        errors.push(`At most ${MAX_EXTERNAL_SUBTITLES_PER_VIDEO} subtitles can attach to one video.`);
+        errors.push(
+          `At most ${MAX_EXTERNAL_SUBTITLES_PER_VIDEO} subtitles can attach to one video.`,
+        );
       } else {
         existing.push(subInput);
         pairedSubtitlesByKey.set(key, existing);
@@ -909,7 +899,11 @@ export function partitionExternalMapperSubmission(
     const matchedRequestItemId =
       ctx.requestId && key ? (eligibleRequestItemByKey.get(key) ?? null) : null;
 
-    if (ctx.requestId && matchedRequestItemId !== null && !handledRequestItemIds.has(matchedRequestItemId)) {
+    if (
+      ctx.requestId &&
+      matchedRequestItemId !== null &&
+      !handledRequestItemIds.has(matchedRequestItemId)
+    ) {
       handledRequestItemIds.add(matchedRequestItemId);
       const useSourceRef = hasValidSourceRef(row.sourceRef);
       actionableDispositions.push({
@@ -1218,7 +1212,8 @@ export function buildDownloadsProviderFilterOptions(
     seen.add(provider.id);
     options.push({
       id: provider.id,
-      label: provider.shortLabel || provider.displayName || formatFallbackProviderLabel(provider.id),
+      label:
+        provider.shortLabel || provider.displayName || formatFallbackProviderLabel(provider.id),
       iconName: resolveProviderIconName(provider.icon),
       activeCount: activeCounts.get(provider.id) ?? 0,
     });

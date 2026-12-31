@@ -64,7 +64,8 @@ afterEach(() => {
 describe('Cinemeta Catalog Service & Router', () => {
   test('requires authentication and allows both admin and normal user roles', async () => {
     const fetchFn: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/catalog/movie/')) {
         return jsonResponse({
           metas: [
@@ -142,7 +143,8 @@ describe('Cinemeta Catalog Service & Router', () => {
   test('merges movie & series search, filters non-IMDb IDs, and deduplicates by imdbId', async () => {
     const requestedUrls: string[] = [];
     const fetchFn: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       requestedUrls.push(url);
       if (url.includes('/catalog/movie/')) {
         return jsonResponse({
@@ -380,7 +382,8 @@ describe('Cinemeta Catalog Service & Router', () => {
 
     const fetchFn: FetchLike = async (input, init) => {
       calls += 1;
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
       if (url.includes('tt0000500')) {
         return jsonResponse({ error: 'upstream boom' }, 503);
@@ -470,7 +473,8 @@ describe('Cinemeta Catalog Service & Router', () => {
 
   test('extracts extended credits & metadata from arrays, comma strings, and links with case-insensitive deduplication', async () => {
     const fetchFn: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
       if (url.includes('/meta/movie/tt15239678.json')) {
         return jsonResponse({
@@ -487,11 +491,23 @@ describe('Cinemeta Catalog Service & Router', () => {
             director: ['Denis Villeneuve'],
             writer: 'Denis Villeneuve, Jon Spaihts,  Frank Herbert , ',
             links: [
-              { name: 'TIMOTHÉE CHALAMET', category: 'Cast', url: 'stremio:///search?search=Timothee' },
+              {
+                name: 'TIMOTHÉE CHALAMET',
+                category: 'Cast',
+                url: 'stremio:///search?search=Timothee',
+              },
               { name: 'Javier Bardem', category: 'cast', url: 'stremio:///search?search=Javier' },
               { name: 'Josh Brolin', category: 'Actors', url: 'stremio:///search?search=Josh' },
-              { name: 'denis villeneuve', category: 'Directors', url: 'stremio:///search?search=Denis' },
-              { name: 'Second Unit Director', category: 'director', url: 'stremio:///search?search=Second' },
+              {
+                name: 'denis villeneuve',
+                category: 'Directors',
+                url: 'stremio:///search?search=Denis',
+              },
+              {
+                name: 'Second Unit Director',
+                category: 'director',
+                url: 'stremio:///search?search=Second',
+              },
               { name: 'JON SPAIHTS', category: 'Writers', url: 'stremio:///search?search=Jon' },
               { name: 'Eric Roth', category: 'writer', url: 'stremio:///search?search=Eric' },
               { name: 'Sci-Fi', category: 'Genres', url: 'stremio:///discover/...' },
@@ -542,7 +558,13 @@ describe('Cinemeta Catalog Service & Router', () => {
     expect(rich.imdbRating).toBe('8.5');
     expect(rich.country).toBe('United States, Canada');
     expect(rich.awards).toBe('Won 2 Oscars. 100 wins & 250 nominations total');
-    expect(rich.cast).toEqual(['Timothée Chalamet', 'Zendaya', 'Rebecca Ferguson', 'Javier Bardem', 'Josh Brolin']);
+    expect(rich.cast).toEqual([
+      'Timothée Chalamet',
+      'Zendaya',
+      'Rebecca Ferguson',
+      'Javier Bardem',
+      'Josh Brolin',
+    ]);
     expect(rich.directors).toEqual(['Denis Villeneuve', 'Second Unit Director']);
     expect(rich.writers).toEqual(['Denis Villeneuve', 'Jon Spaihts', 'Frank Herbert', 'Eric Roth']);
 
@@ -579,7 +601,8 @@ describe('Cinemeta Catalog Service & Router', () => {
     let mode: 'ok' | 'http503' | 'timeout' | 'secretError' = 'ok';
 
     const fetchFn: FetchLike = async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith('/manifest.json')) {
         manifestCalls += 1;
         if (mode === 'http503') {
@@ -593,7 +616,9 @@ describe('Cinemeta Catalog Service & Router', () => {
           });
         }
         if (mode === 'secretError') {
-          throw new Error('upstream failed at https://user:topsecret@v3-cinemeta.strem.io/manifest.json?api_key=leakme123');
+          throw new Error(
+            'upstream failed at https://user:topsecret@v3-cinemeta.strem.io/manifest.json?api_key=leakme123',
+          );
         }
         return jsonResponse({
           id: 'com.linvo.cinemeta',
@@ -688,7 +713,11 @@ describe('Cinemeta Catalog Service & Router', () => {
     const createUserRes = await app.request('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-      body: JSON.stringify({ username: 'discoveruser', password: 'ViewerPassword123!', role: 'user' }),
+      body: JSON.stringify({
+        username: 'discoveruser',
+        password: 'ViewerPassword123!',
+        role: 'user',
+      }),
     });
     expect(createUserRes.status).toBe(201);
     const userCookie = await loginAs(app, 'discoveruser', 'ViewerPassword123!');
@@ -811,7 +840,8 @@ describe('Cinemeta Catalog Service & Router', () => {
     let manifestShouldFail = false;
 
     const fetchFn: FetchLike = async (input, init) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       requestedUrls.push(url);
 
       if (url.endsWith('/manifest.json')) {
@@ -824,13 +854,19 @@ describe('Cinemeta Catalog Service & Router', () => {
               type: 'movie',
               id: 'year',
               name: 'New',
-              extra: [{ name: 'genre', options: ['2027', '2026', '2025'], isRequired: true }, { name: 'skip' }],
+              extra: [
+                { name: 'genre', options: ['2027', '2026', '2025'], isRequired: true },
+                { name: 'skip' },
+              ],
             },
             {
               type: 'series',
               id: 'year',
               name: 'New',
-              extra: [{ name: 'genre', options: ['2026', '2025'], isRequired: true }, { name: 'skip' }],
+              extra: [
+                { name: 'genre', options: ['2026', '2025'], isRequired: true },
+                { name: 'skip' },
+              ],
             },
           ],
         });
@@ -954,7 +990,9 @@ describe('Cinemeta Catalog Service & Router', () => {
       }
 
       if (url.includes('genre=SecretLeak')) {
-        throw new Error('socket failed for https://admin:mysecretpw@cinemeta.example.com/catalog?token=secret999');
+        throw new Error(
+          'socket failed for https://admin:mysecretpw@cinemeta.example.com/catalog?token=secret999',
+        );
       }
 
       return jsonResponse({ metas: [] }, 200);
@@ -970,7 +1008,9 @@ describe('Cinemeta Catalog Service & Router', () => {
     const adminCookie = await loginAs(app, 'admin', 'AdminPassword123!');
 
     // Unauthenticated rejected with 401
-    expect((await app.request('/api/catalog/discover/browse?type=movie&catalogId=top')).status).toBe(401);
+    expect(
+      (await app.request('/api/catalog/discover/browse?type=movie&catalogId=top')).status,
+    ).toBe(401);
 
     // Input validation -> 400
     const badInputs = [
@@ -1036,9 +1076,12 @@ describe('Cinemeta Catalog Service & Router', () => {
 
     // Cached hit does not call upstream again
     requestedUrls.length = 0;
-    const topCached = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top&skip=0', {
-      headers: { Cookie: adminCookie },
-    });
+    const topCached = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top&skip=0',
+      {
+        headers: { Cookie: adminCookie },
+      },
+    );
     expect(topCached.status).toBe(200);
     expect(requestedUrls).toHaveLength(0);
 
@@ -1069,15 +1112,21 @@ describe('Cinemeta Catalog Service & Router', () => {
       { headers: { Cookie: adminCookie } },
     );
     expect(maxSkipRes.status).toBe(200);
-    const maxSkipBody = (await maxSkipRes.json()) as { hasMore: boolean; items: CatalogSearchCard[] };
+    const maxSkipBody = (await maxSkipRes.json()) as {
+      hasMore: boolean;
+      items: CatalogSearchCard[];
+    };
     expect(maxSkipBody.items).toHaveLength(1);
     expect(maxSkipBody.hasMore).toBe(false);
 
     // LRU eviction (maxCacheEntries = 2): top(skip=0) was evicted after Sci-Fi + skip=5000
     requestedUrls.length = 0;
-    const topRefetched = await app.request('/api/catalog/discover/browse?type=movie&catalogId=top', {
-      headers: { Cookie: adminCookie },
-    });
+    const topRefetched = await app.request(
+      '/api/catalog/discover/browse?type=movie&catalogId=top',
+      {
+        headers: { Cookie: adminCookie },
+      },
+    );
     expect(topRefetched.status).toBe(200);
     expect(requestedUrls).toHaveLength(2); // original + 307 target
 
@@ -1175,7 +1224,8 @@ describe('Cinemeta Catalog Service & Router', () => {
       | 'ok' = 'invalidManifest';
 
     const fetchFn: FetchLike = async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (scenario === 'invalidManifest') {
         return jsonResponse({ id: 'broken' }, 200);
       }
@@ -1283,7 +1333,11 @@ describe('Cinemeta Catalog Service & Router', () => {
     const createUserRes = await app.request('/api/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
-      body: JSON.stringify({ username: 'browseuser', password: 'ViewerPassword123!', role: 'user' }),
+      body: JSON.stringify({
+        username: 'browseuser',
+        password: 'ViewerPassword123!',
+        role: 'user',
+      }),
     });
     expect(createUserRes.status).toBe(201);
     const userCookie = await loginAs(app, 'browseuser', 'ViewerPassword123!');

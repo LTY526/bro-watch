@@ -24,10 +24,9 @@ import { redactSecrets } from '../src/security/redact';
 
 const runtimes: AppRuntime[] = [];
 
-function makeRuntime(overrides: {
-  env?: Record<string, string | undefined>;
-  rateLimiter?: AuthRateLimiter;
-} = {}): AppRuntime {
+function makeRuntime(
+  overrides: { env?: Record<string, string | undefined>; rateLimiter?: AuthRateLimiter } = {},
+): AppRuntime {
   const runtime = createAppRuntime({
     config: loadConfig(overrides.env ?? {}),
     dbPath: ':memory:',
@@ -87,7 +86,9 @@ describe('Auth setup, startup seed, and session security', () => {
     expect(rawToken).toBeTruthy();
 
     const userRow = db
-      .query<{ password_hash: string }, [string]>('SELECT password_hash FROM users WHERE username = ?')
+      .query<{ password_hash: string }, [string]>(
+        'SELECT password_hash FROM users WHERE username = ?',
+      )
       .get('AdminUser');
     expect(userRow?.password_hash.startsWith('$argon2id$')).toBe(true);
     expect(userRow?.password_hash).not.toContain('StrongPassword123!');
@@ -311,11 +312,14 @@ describe('Auth setup, startup seed, and session security', () => {
         ADMIN_PASSWORD: 'Password123!',
       },
     });
-    const forceInsecureRes = await forceInsecure.app.request('https://watch.example.com/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
-    });
+    const forceInsecureRes = await forceInsecure.app.request(
+      'https://watch.example.com/api/auth/login',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'Password123!' }),
+      },
+    );
     expect(forceInsecureRes.status).toBe(200);
     expect(forceInsecureRes.headers.get('set-cookie')).not.toContain('Secure');
   });
@@ -1165,7 +1169,9 @@ describe('Server info API, mobile Bearer auth, and sliding sessions', () => {
         'SELECT expires_at FROM sessions WHERE token_hash = ?',
       )
       .get(hashSessionToken(webToken));
-    expect(dbAfterWebSlide!.expires_at).toBeGreaterThan(agedWebExpiry + SLIDING_RENEWAL_THRESHOLD_MS);
+    expect(dbAfterWebSlide!.expires_at).toBeGreaterThan(
+      agedWebExpiry + SLIDING_RENEWAL_THRESHOLD_MS,
+    );
 
     // Subsequent immediate request -> NO Set-Cookie header emitted
     const afterSlideRes = await app.request('http://127.0.0.1:8080/api/auth/me', {

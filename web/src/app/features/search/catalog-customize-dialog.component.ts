@@ -543,9 +543,7 @@ export class CatalogCustomizeDialogComponent implements OnDestroy {
     () => this.draftShelves().filter((shelf) => shelf.enabled).length,
   );
 
-  protected readonly isAtShelfCap = computed(
-    () => this.draftShelves().length >= this.maxShelves,
-  );
+  protected readonly isAtShelfCap = computed(() => this.draftShelves().length >= this.maxShelves);
 
   protected readonly isDirty = computed(
     () => !areShelvesEqual(this.draftShelves(), this.shelves()),
@@ -774,8 +772,7 @@ export class CatalogCustomizeDialogComponent implements OnDestroy {
   }
 
   protected onCatalogIdChange(raw: string): void {
-    const catalogId: DiscoverCatalogId =
-      raw === 'imdbRating' || raw === 'year' ? raw : 'top';
+    const catalogId: DiscoverCatalogId = raw === 'imdbRating' || raw === 'year' ? raw : 'top';
     this.newCatalogId.set(catalogId);
     this.addError.set(null);
     this.resetGenreForCatalog(catalogId);

@@ -397,9 +397,7 @@ export class OpenListBrowserComponent {
     return list.filter((e) => e.name.toLowerCase().includes(q));
   });
 
-  protected readonly fileEntries = computed(() =>
-    this.filteredEntries().filter((e) => !e.isDir),
-  );
+  protected readonly fileEntries = computed(() => this.filteredEntries().filter((e) => !e.isDir));
 
   protected readonly selectedCount = computed(() => this.selectedByPath().size);
 

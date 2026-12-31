@@ -992,7 +992,10 @@ export class SubtitlePickerComponent {
   );
 
   protected readonly currentSeasonGroup = computed(
-    () => this.seasonGroups().find((g) => g.season === this.activeSeason()) ?? this.seasonGroups()[0] ?? null,
+    () =>
+      this.seasonGroups().find((g) => g.season === this.activeSeason()) ??
+      this.seasonGroups()[0] ??
+      null,
   );
 
   protected readonly activeSeasonLabel = computed(
@@ -1160,7 +1163,11 @@ export class SubtitlePickerComponent {
     this.searchResults.set([]);
     this.hasSearched.set(false);
     this.syncDefaultTargetsForCurrentSeason();
-    if (this.seriesMode() === 'single' && this.targetsData()?.hasConfiguredProvider && this.activeTarget()) {
+    if (
+      this.seriesMode() === 'single' &&
+      this.targetsData()?.hasConfiguredProvider &&
+      this.activeTarget()
+    ) {
       void this.runSingleSearch();
     }
   }
@@ -1292,9 +1299,7 @@ export class SubtitlePickerComponent {
       if (seq !== this.searchSeq) return;
       this.searchResults.set([]);
       this.hasSearched.set(true);
-      this.searchError.set(
-        err instanceof ApiError ? err.message : 'Subtitle search failed.',
-      );
+      this.searchError.set(err instanceof ApiError ? err.message : 'Subtitle search failed.');
     } finally {
       if (seq === this.searchSeq) {
         this.searching.set(false);
@@ -1370,7 +1375,9 @@ export class SubtitlePickerComponent {
 
     const items = buildStandaloneDownloadItems(target, selected);
     if (items.length === 0) {
-      this.downloadError.set('Selected target does not have a writable video path or active download.');
+      this.downloadError.set(
+        'Selected target does not have a writable video path or active download.',
+      );
       return;
     }
 
@@ -1387,10 +1394,9 @@ export class SubtitlePickerComponent {
         this.lastQuota.set(res.quota);
         this.applyDownloadOutcome([res.result], []);
       } else {
-        const res = await this.api.post<BatchSubtitleDownloadResponse>(
-          '/api/subtitles/download',
-          { items },
-        );
+        const res = await this.api.post<BatchSubtitleDownloadResponse>('/api/subtitles/download', {
+          items,
+        });
         this.lastQuota.set(res.quota);
         this.applyDownloadOutcome(res.results, res.warnings);
       }
@@ -1429,10 +1435,9 @@ export class SubtitlePickerComponent {
       // Chunk cleanly at MAX_BATCH_SUBTITLE_ITEMS (50) to respect strict backend cap
       for (let offset = 0; offset < allItems.length; offset += MAX_BATCH_SUBTITLE_ITEMS) {
         const chunk = allItems.slice(offset, offset + MAX_BATCH_SUBTITLE_ITEMS);
-        const res = await this.api.post<BatchSubtitleDownloadResponse>(
-          '/api/subtitles/download',
-          { items: chunk },
-        );
+        const res = await this.api.post<BatchSubtitleDownloadResponse>('/api/subtitles/download', {
+          items: chunk,
+        });
         this.lastQuota.set(res.quota);
         aggregatedResults.push(...res.results);
         aggregatedWarnings.push(...res.warnings);
@@ -1472,9 +1477,7 @@ export class SubtitlePickerComponent {
       const totalOk = savedCount + stagedCount;
       this.toast.success(
         `Downloaded ${totalOk} subtitle${totalOk === 1 ? '' : 's'}`,
-        stagedCount > 0 && savedCount === 0
-          ? 'Staged alongside active download'
-          : undefined,
+        stagedCount > 0 && savedCount === 0 ? 'Staged alongside active download' : undefined,
       );
     } else if (failedCount > 0 && (savedCount > 0 || stagedCount > 0)) {
       this.toast.warning(
@@ -1576,7 +1579,9 @@ export class SubtitlePickerComponent {
       this.activeTargetKey.set(preferred?.targetKey ?? null);
     }
     const actionableKeys = new Set(this.actionableSeasonTargets().map((t) => t.targetKey));
-    const pruned = new Set([...this.selectedBatchTargetKeys()].filter((k) => actionableKeys.has(k)));
+    const pruned = new Set(
+      [...this.selectedBatchTargetKeys()].filter((k) => actionableKeys.has(k)),
+    );
     if (pruned.size === 0 && actionableKeys.size > 0) {
       this.selectMissingSeasonTargets();
     } else {

@@ -6,11 +6,7 @@ export const MIN_RETRY_AFTER_MS = 1_000;
 export const MAX_RETRY_AFTER_MS = 300_000;
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
-  'authorization',
-  'cookie',
-  'proxy-authorization',
-]);
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
 export class DownloadRateLimitError extends Error {
   readonly statusCode = 429;
@@ -306,7 +302,9 @@ export async function resolveDownloadUrl(
         ...Object.values(currentHeaders),
         ...(options.secrets ?? []),
       ]);
-      console.warn(`[downloader] Redirect probe fallback for host ${parsedCurrent.hostname}: ${safeErr}`);
+      console.warn(
+        `[downloader] Redirect probe fallback for host ${parsedCurrent.hostname}: ${safeErr}`,
+      );
       break;
     } finally {
       clearTimeout(timer);

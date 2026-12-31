@@ -35,7 +35,8 @@ const AIOSTREAMS_CONFIG_SCHEMA: readonly ProviderConfigFieldSchema[] = [
     label: 'Prefer Cached Streams by Default',
     type: 'boolean',
     defaultValue: true,
-    helpText: 'Default preference for cached debrid streams in Source Picker and automatic retries.',
+    helpText:
+      'Default preference for cached debrid streams in Source Picker and automatic retries.',
   },
 ];
 

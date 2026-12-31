@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import { SUBTITLE_LANGUAGE_PATTERN } from '../services/subtitles/naming';
 import { SubtitleError } from '../services/subtitles/provider';
 import type { SubtitlesService } from '../services/subtitles/service';
@@ -133,9 +129,7 @@ const downloadSubtitlesBatchSchema = z
   })
   .strict();
 
-function handleSubtitleError(
-  err: unknown,
-): {
+function handleSubtitleError(err: unknown): {
   status: 400 | 401 | 403 | 404 | 406 | 409 | 429 | 502;
   body: Record<string, unknown>;
 } | null {

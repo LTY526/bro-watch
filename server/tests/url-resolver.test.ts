@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  DownloadRateLimitError,
   extractHostname,
   isAria2RateLimitError,
   parseRetryAfterMs,
@@ -51,7 +50,8 @@ describe('Download URL Redirect Resolver & 429 Helpers', () => {
     const calls: Array<{ url: string; headers: Record<string, string> }> = [];
 
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const headers: Record<string, string> = {};
       new Headers(init?.headers).forEach((v, k) => {
         headers[k.toLowerCase()] = v;

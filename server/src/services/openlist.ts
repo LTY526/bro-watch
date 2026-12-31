@@ -20,11 +20,7 @@ export class OpenListError extends Error {
   public readonly code: string;
   public readonly statusCode: 400 | 401 | 403 | 404 | 502;
 
-  constructor(
-    code: string,
-    message: string,
-    statusCode: 400 | 401 | 403 | 404 | 502 = 502,
-  ) {
+  constructor(code: string, message: string, statusCode: 400 | 401 | 403 | 404 | 502 = 502) {
     super(message);
     this.name = 'OpenListError';
     this.code = code;
@@ -388,11 +384,7 @@ export class OpenListService {
       );
     }
     if (!raw.openlistEnabled) {
-      throw new OpenListError(
-        'PROVIDER_DISABLED',
-        'OpenList provider is disabled',
-        400,
-      );
+      throw new OpenListError('PROVIDER_DISABLED', 'OpenList provider is disabled', 400);
     }
 
     const canonicalPath = normalizeOpenListPath(input.path);
@@ -417,7 +409,12 @@ export class OpenListService {
 
     for (const item of content) {
       if (typeof item.name !== 'string' || item.name.length === 0) continue;
-      if (item.name.includes('/') || item.name.includes('\\') || item.name === '..' || item.name === '.') {
+      if (
+        item.name.includes('/') ||
+        item.name.includes('\\') ||
+        item.name === '..' ||
+        item.name === '.'
+      ) {
         continue;
       }
 
@@ -477,11 +474,7 @@ export class OpenListService {
       );
     }
     if (!options?.allowWhenDisabled && !raw.openlistEnabled) {
-      throw new OpenListError(
-        'PROVIDER_DISABLED',
-        'OpenList provider is disabled',
-        400,
-      );
+      throw new OpenListError('PROVIDER_DISABLED', 'OpenList provider is disabled', 400);
     }
 
     const canonicalPath = normalizeOpenListPath(rawPath);
@@ -545,7 +538,8 @@ export class OpenListService {
     }
 
     const encodedPath = encodeOpenListUrlPath(canonicalPath);
-    const sign = typeof data.sign === 'string' && data.sign.trim().length > 0 ? data.sign.trim() : '';
+    const sign =
+      typeof data.sign === 'string' && data.sign.trim().length > 0 ? data.sign.trim() : '';
     const proxyUrl = sign
       ? `${raw.openlistUrl}/p${encodedPath}?sign=${encodeURIComponent(sign)}`
       : `${raw.openlistUrl}/p${encodedPath}`;

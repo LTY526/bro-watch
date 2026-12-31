@@ -168,9 +168,12 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
     );
 
     // Filter aiostreams with pagination pageSize=1 -> total 2 (both legacy NULL and new!)
-    const aioPage1 = await app.request('/api/downloads?sourceProvider=aiostreams&page=1&pageSize=1', {
-      headers: { Cookie: adminCookie },
-    });
+    const aioPage1 = await app.request(
+      '/api/downloads?sourceProvider=aiostreams&page=1&pageSize=1',
+      {
+        headers: { Cookie: adminCookie },
+      },
+    );
     expect(aioPage1.status).toBe(200);
     const aioBody1 = (await aioPage1.json()) as {
       downloads: Array<{ title: string; sourceProvider: string }>;
@@ -182,9 +185,12 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
       sourceProvider: 'aiostreams',
     });
 
-    const aioPage2 = await app.request('/api/downloads?sourceProvider=aiostreams&page=2&pageSize=1', {
-      headers: { Cookie: adminCookie },
-    });
+    const aioPage2 = await app.request(
+      '/api/downloads?sourceProvider=aiostreams&page=2&pageSize=1',
+      {
+        headers: { Cookie: adminCookie },
+      },
+    );
     const aioBody2 = (await aioPage2.json()) as {
       downloads: Array<{ title: string; sourceProvider: string }>;
       pagination: { page: number; pageSize: number; total: number; totalPages: number };
@@ -385,9 +391,14 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
     // V01: drainPendingDispatches() MUST wake held paused GID aio1 even when pendingDispatch.size === 0!
     await downloadManager.cancelDownload(ol2.id);
     await downloadManager.cancelDownload(ol3.id);
-    const aio2Row = db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(aio2.id)!;
+    const aio2Row = db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(aio2.id)!;
     mkdirSync(aio2Row.staging_dir, { recursive: true });
-    writeFileSync(path.join(aio2Row.staging_dir, path.basename(aio2Row.destination_path)), makeMkvBuffer(2048));
+    writeFileSync(
+      path.join(aio2Row.staging_dir, path.basename(aio2Row.destination_path)),
+      makeMkvBuffer(2048),
+    );
     adapter.statuses.get(aio2.aria2Gid!)!.status = 'complete';
 
     await downloadManager.pollOnce();
@@ -489,9 +500,14 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
     expect(((await blockedRes.json()) as { code: string }).code).toBe('PROVIDER_DISABLED');
 
     // Completing ol1 drains already-queued ol2 cleanly via allowWhenDisabled: true!
-    const ol1Row = db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(ol1.id)!;
+    const ol1Row = db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(ol1.id)!;
     mkdirSync(ol1Row.staging_dir, { recursive: true });
-    writeFileSync(path.join(ol1Row.staging_dir, path.basename(ol1Row.destination_path)), makeMkvBuffer(2048));
+    writeFileSync(
+      path.join(ol1Row.staging_dir, path.basename(ol1Row.destination_path)),
+      makeMkvBuffer(2048),
+    );
     adapter.statuses.get(ol1.aria2Gid!)!.status = 'complete';
 
     await downloadManager.pollOnce();
@@ -671,7 +687,10 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
       });
     }) as typeof fetch;
 
-    const realAdapter = new Aria2Adapter({ rpcUrl: 'http://127.0.0.1:6800/jsonrpc', fetchFn: rpcFetch });
+    const realAdapter = new Aria2Adapter({
+      rpcUrl: 'http://127.0.0.1:6800/jsonrpc',
+      fetchFn: rpcFetch,
+    });
     await realAdapter.addUri({
       url: 'https://cdn.example/unlimited.mkv',
       dir: mediaRoot,
@@ -916,7 +935,9 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
       body: JSON.stringify({ maxConcurrentDownloads: 2 }),
     });
 
-    const adminRow = db.query<{ id: number }, []>("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get()!;
+    const adminRow = db
+      .query<{ id: number }, []>("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+      .get()!;
 
     const d1 = await downloadManager.enqueueDownload({
       mediaType: 'movie',
@@ -985,9 +1006,14 @@ describe('T01: Per-Provider Concurrency Scheduler, Speed Rebalancing, V05 Disabl
       requestUpdatedIds.push(p.requestId);
     });
     progressIds.length = 0;
-    const d1Row = db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(d1.id)!;
+    const d1Row = db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(d1.id)!;
     mkdirSync(d1Row.staging_dir, { recursive: true });
-    writeFileSync(path.join(d1Row.staging_dir, path.basename(d1Row.destination_path)), makeMkvBuffer(2048));
+    writeFileSync(
+      path.join(d1Row.staging_dir, path.basename(d1Row.destination_path)),
+      makeMkvBuffer(2048),
+    );
     adapter.statuses.get(d1.aria2Gid!)!.status = 'complete';
 
     await downloadManager.pollOnce();

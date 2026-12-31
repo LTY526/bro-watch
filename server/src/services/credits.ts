@@ -17,11 +17,7 @@ import {
 } from '../routes/pagination';
 import { getKnownSecrets, getRawSettings, type RawSettings } from '../routes/settings';
 import { redactSecrets } from '../security/redact';
-import {
-  getLocalDayKey,
-  getNextLocalMidnightMs,
-  isValidIanaTimeZone,
-} from './timezone';
+import { getLocalDayKey, getNextLocalMidnightMs, isValidIanaTimeZone } from './timezone';
 
 export { getLocalDayKey, getNextLocalMidnightMs, isValidIanaTimeZone };
 
@@ -508,9 +504,7 @@ export class CreditsService {
     }
 
     const userRow = this.db
-      .query<Pick<UserRow, 'id' | 'role'>, [number]>(
-        'SELECT id, role FROM users WHERE id = ?',
-      )
+      .query<Pick<UserRow, 'id' | 'role'>, [number]>('SELECT id, role FROM users WHERE id = ?')
       .get(spendRow.user_id);
     if (!userRow || userRow.role === 'admin') {
       return { refunded: false, userId: null, summary: null };

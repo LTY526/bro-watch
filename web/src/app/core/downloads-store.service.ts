@@ -132,7 +132,9 @@ export function formatSpeedLabel(speedBytes: number): string | undefined {
   return `${Math.max(1, Math.round(kbps))} KB/s`;
 }
 
-export function computeDownloadPercent(download: Pick<DownloadDTO, 'downloadedBytes' | 'totalBytes' | 'expectedBytes' | 'status'>): number {
+export function computeDownloadPercent(
+  download: Pick<DownloadDTO, 'downloadedBytes' | 'totalBytes' | 'expectedBytes' | 'status'>,
+): number {
   if (download.status === 'completed') return 100;
   const denom = download.totalBytes > 0 ? download.totalBytes : (download.expectedBytes ?? 0);
   if (denom <= 0) return 0;
@@ -512,9 +514,13 @@ export class DownloadsStoreService {
   }
 
   async fulfillExternal(id: number, payload: FulfillExternalPayload): Promise<RequestDTO> {
-    const res = await this.api.post<RequestResponse>(`/api/requests/${id}/fulfill-external`, payload, {
-      headers: { 'Idempotency-Key': createIdempotencyKey('ext') },
-    });
+    const res = await this.api.post<RequestResponse>(
+      `/api/requests/${id}/fulfill-external`,
+      payload,
+      {
+        headers: { 'Idempotency-Key': createIdempotencyKey('ext') },
+      },
+    );
     this.upsertRequest(res.request);
     return res.request;
   }
@@ -911,7 +917,7 @@ export class DownloadsStoreService {
         : null;
     const matched =
       downloadId !== null
-        ? this.downloads().find((item) => item.id === downloadId) ?? null
+        ? (this.downloads().find((item) => item.id === downloadId) ?? null)
         : null;
     this.lastCompletedDownload.update((prev) => ({
       seq: (prev?.seq ?? 0) + 1,

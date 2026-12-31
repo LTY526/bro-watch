@@ -509,15 +509,17 @@ export function buildProviderOverridesSummary(
       if (limits.maxConcurrentDownloads !== null) {
         chips.push(`Max ${limits.maxConcurrentDownloads} active`);
       }
-      if (limits.maxSpeedLimit !== null && limits.maxSpeedLimit.trim() !== '' && limits.maxSpeedLimit.trim() !== '0') {
+      if (
+        limits.maxSpeedLimit !== null &&
+        limits.maxSpeedLimit.trim() !== '' &&
+        limits.maxSpeedLimit.trim() !== '0'
+      ) {
         chips.push(`Total ${formatSpeedRateDisplay(limits.maxSpeedLimit)}`);
       }
       if (limits.perFileSpeedLimit !== null) {
         const trimmed = limits.perFileSpeedLimit.trim();
         chips.push(
-          trimmed === '0'
-            ? 'Per-file Unlimited'
-            : `Per-file ${formatSpeedRateDisplay(trimmed)}`,
+          trimmed === '0' ? 'Per-file Unlimited' : `Per-file ${formatSpeedRateDisplay(trimmed)}`,
         );
       }
       if (limits.split !== null) {

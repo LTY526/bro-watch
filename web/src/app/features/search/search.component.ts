@@ -741,13 +741,9 @@ export class SearchComponent implements OnDestroy {
   private readonly scrollSentinel = viewChild<ElementRef<HTMLElement>>('scrollSentinel');
   private readonly seeAllSentinel = viewChild<ElementRef<HTMLElement>>('seeAllSentinel');
 
-  protected readonly visibleResults = computed(() =>
-    this.results().slice(0, this.visibleCount()),
-  );
+  protected readonly visibleResults = computed(() => this.results().slice(0, this.visibleCount()));
 
-  protected readonly hasMoreResults = computed(
-    () => this.visibleCount() < this.results().length,
-  );
+  protected readonly hasMoreResults = computed(() => this.visibleCount() < this.results().length);
 
   protected readonly remainingResultsCount = computed(() =>
     Math.max(0, this.results().length - this.visibleCount()),
@@ -961,10 +957,7 @@ export class SearchComponent implements OnDestroy {
     this.reloadDiscoverPreferences(updatedPreferences);
   }
 
-  protected shelfDisplayTitle(
-    shelf: UserCatalogShelf,
-    resolvedGenre: string | null,
-  ): string {
+  protected shelfDisplayTitle(shelf: UserCatalogShelf, resolvedGenre: string | null): string {
     return resolveShelfTitle(shelf, resolvedGenre);
   }
 
@@ -1224,10 +1217,7 @@ export class SearchComponent implements OnDestroy {
     if (context === 'see-all') {
       const shelf = this.activeSeeAllShelf();
       if (!shelf) return;
-      this.searchState.updateDiscoverBrowseScrollY(
-        buildDiscoverShelfQueryKey(shelf),
-        scrollY,
-      );
+      this.searchState.updateDiscoverBrowseScrollY(buildDiscoverShelfQueryKey(shelf), scrollY);
       return;
     }
 
@@ -1432,9 +1422,8 @@ export class SearchComponent implements OnDestroy {
     };
 
     await Promise.all(
-      Array.from(
-        { length: Math.min(MAX_CONCURRENT_SHELF_LOADS, shelvesToFetch.length) },
-        () => worker(),
+      Array.from({ length: Math.min(MAX_CONCURRENT_SHELF_LOADS, shelvesToFetch.length) }, () =>
+        worker(),
       ),
     );
   }
@@ -1503,10 +1492,7 @@ export class SearchComponent implements OnDestroy {
     }
   }
 
-  private async loadSeeAllShelf(
-    shelf: UserCatalogShelf,
-    forceRefresh: boolean,
-  ): Promise<void> {
+  private async loadSeeAllShelf(shelf: UserCatalogShelf, forceRefresh: boolean): Promise<void> {
     const seq = ++this.seeAllSeq;
     const queryKey = buildDiscoverShelfQueryKey(shelf);
     this.seeAllError.set(null);
@@ -1599,11 +1585,7 @@ export class SearchComponent implements OnDestroy {
     this.seeAllLoadMoreError.set(null);
   }
 
-  private syncUrlAndSearch(
-    query: string,
-    type: CatalogSearchType,
-    person: string | null,
-  ): void {
+  private syncUrlAndSearch(query: string, type: CatalogSearchType, person: string | null): void {
     this.seeAllSeq += 1;
     this.clearSeeAllState();
 
@@ -1701,11 +1683,7 @@ export class SearchComponent implements OnDestroy {
     }
   }
 
-  private buildRouteKey(
-    query: string,
-    type: CatalogSearchType,
-    person: string | null,
-  ): string {
+  private buildRouteKey(query: string, type: CatalogSearchType, person: string | null): string {
     return `${type}::${query.trim().toLowerCase()}::${(person ?? '').trim().toLowerCase()}`;
   }
 

@@ -126,7 +126,9 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
     });
 
     expect(secondId).toBe(firstId);
-    const jobs = db.query<{ id: number; payload_json: string }, []>('SELECT id, payload_json FROM event_jobs').all();
+    const jobs = db
+      .query<{ id: number; payload_json: string }, []>('SELECT id, payload_json FROM event_jobs')
+      .all();
     expect(jobs).toHaveLength(1);
     expect(JSON.parse(jobs[0]!.payload_json)).toEqual({ root: '/media/tv', count: 2 });
   });
@@ -177,9 +179,10 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
     // Attempt 1 -> failed, backoff = 1000ms
     expect(await worker.processNext()).toBe(true);
     let row = db
-      .query<{ status: string; attempts: number; next_run_at: number; last_error: string | null }, [number]>(
-        'SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?',
-      )
+      .query<
+        { status: string; attempts: number; next_run_at: number; last_error: string | null },
+        [number]
+      >('SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?')
       .get(staleJob.id)!;
     expect(row.status).toBe('failed');
     expect(row.attempts).toBe(1);
@@ -194,9 +197,10 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
     currentTime += 1000;
     expect(await worker.processNext()).toBe(true);
     row = db
-      .query<{ status: string; attempts: number; next_run_at: number; last_error: string | null }, [number]>(
-        'SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?',
-      )
+      .query<
+        { status: string; attempts: number; next_run_at: number; last_error: string | null },
+        [number]
+      >('SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?')
       .get(staleJob.id)!;
     expect(row.status).toBe('failed');
     expect(row.attempts).toBe(2);
@@ -206,9 +210,10 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
     currentTime += 2000;
     expect(await worker.processNext()).toBe(true);
     row = db
-      .query<{ status: string; attempts: number; next_run_at: number; last_error: string | null }, [number]>(
-        'SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?',
-      )
+      .query<
+        { status: string; attempts: number; next_run_at: number; last_error: string | null },
+        [number]
+      >('SELECT status, attempts, next_run_at, last_error FROM event_jobs WHERE id = ?')
       .get(staleJob.id)!;
     expect(row.status).toBe('dead');
     expect(row.attempts).toBe(3);
@@ -231,7 +236,9 @@ describe('SQLite OutboxWorker and /api/outbox admin endpoints', () => {
     const userCookie = await loginAs(app, 'normal', 'NormalPassword123!');
 
     expect((await app.request('/api/outbox')).status).toBe(401);
-    expect((await app.request('/api/outbox', { headers: { Cookie: userCookie } })).status).toBe(403);
+    expect((await app.request('/api/outbox', { headers: { Cookie: userCookie } })).status).toBe(
+      403,
+    );
 
     const deadJob = withImmediateTx(db, () =>
       enqueueOutboxJob(db, {

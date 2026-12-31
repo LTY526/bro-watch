@@ -1,11 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import {
-  createRequireAdmin,
-  createRequireAuth,
-  type AuthVariables,
-} from '../auth';
+import { createRequireAdmin, createRequireAuth, type AuthVariables } from '../auth';
 import { OpenListError, type OpenListService } from '../services/openlist';
 
 export interface OpenListRouterDeps {
@@ -22,9 +18,7 @@ const listDirectorySchema = z
   })
   .strict();
 
-export function createOpenListRouter(
-  deps: OpenListRouterDeps,
-): Hono<{ Variables: AuthVariables }> {
+export function createOpenListRouter(deps: OpenListRouterDeps): Hono<{ Variables: AuthVariables }> {
   const { db, openlistService } = deps;
   const router = new Hono<{ Variables: AuthVariables }>();
   const requireAuth = createRequireAuth(db);

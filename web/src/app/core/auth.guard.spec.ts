@@ -33,7 +33,8 @@ function runGuard(guard: CanActivateFn, options: MockAuthOptions): Promise<unkno
   };
 
   const mockRouter = {
-    createUrlTree: (commands: string[]) => ({ __redirect: commands.join('/') }) as unknown as UrlTree,
+    createUrlTree: (commands: string[]) =>
+      ({ __redirect: commands.join('/') }) as unknown as UrlTree,
   };
 
   const injector = Injector.create({
@@ -46,10 +47,12 @@ function runGuard(guard: CanActivateFn, options: MockAuthOptions): Promise<unkno
   const route = {} as ActivatedRouteSnapshot;
   const state = {} as RouterStateSnapshot;
 
-  return Promise.resolve(runInInjectionContext(injector, () => guard(route, state))).then((result) => {
-    expect(bootstrapCalls).toBe(1);
-    return result;
-  });
+  return Promise.resolve(runInInjectionContext(injector, () => guard(route, state))).then(
+    (result) => {
+      expect(bootstrapCalls).toBe(1);
+      return result;
+    },
+  );
 }
 
 describe('Functional Auth & Role Guards', () => {

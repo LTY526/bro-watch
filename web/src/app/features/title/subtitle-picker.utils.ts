@@ -302,7 +302,11 @@ export function getTargetSubtitleBadges(target: SubtitleTargetDTO): SubtitleExis
   const seen = new Set<string>();
 
   for (const existing of target.existingSubtitles) {
-    const code = (existing.language ?? existing.extension.replace(/^\./, '') ?? 'sub').toLowerCase();
+    const code = (
+      existing.language ??
+      existing.extension.replace(/^\./, '') ??
+      'sub'
+    ).toLowerCase();
     const key = `existing:${code}:${existing.filename}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -450,10 +454,18 @@ export function buildSubtitleSearchPayload(options: {
     payload.imdbId = trimmedImdb;
   }
   if (options.mediaType === 'series') {
-    if (typeof options.season === 'number' && Number.isInteger(options.season) && options.season >= 0) {
+    if (
+      typeof options.season === 'number' &&
+      Number.isInteger(options.season) &&
+      options.season >= 0
+    ) {
       payload.season = options.season;
     }
-    if (typeof options.episode === 'number' && Number.isInteger(options.episode) && options.episode >= 0) {
+    if (
+      typeof options.episode === 'number' &&
+      Number.isInteger(options.episode) &&
+      options.episode >= 0
+    ) {
       payload.episode = options.episode;
     }
   }
@@ -627,7 +639,8 @@ export function createBatchSubtitleRows(
   }
 
   return descriptors.map((desc) => {
-    const matched = (desc.targetKey ? byTargetKey.get(desc.targetKey) : undefined) ?? byEpisode.get(desc.episode);
+    const matched =
+      (desc.targetKey ? byTargetKey.get(desc.targetKey) : undefined) ?? byEpisode.get(desc.episode);
     const alternatives: SubtitleCandidateDTO[] = [...(matched?.alternatives ?? [])];
     const selectedByLanguage: Record<string, SubtitleCandidateDTO | null> = {};
 
@@ -638,7 +651,10 @@ export function createBatchSubtitleRows(
           ? matched.matchedSubtitle
           : null);
       selectedByLanguage[lang] = picked;
-      if (picked && !alternatives.some((alt) => candidateSelectionKey(alt) === candidateSelectionKey(picked))) {
+      if (
+        picked &&
+        !alternatives.some((alt) => candidateSelectionKey(alt) === candidateSelectionKey(picked))
+      ) {
         alternatives.unshift(picked);
       }
     }

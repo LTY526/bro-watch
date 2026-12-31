@@ -142,9 +142,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     const db = openDatabase(':memory:');
     try {
       const now = Date.now();
-      db.query(
-        'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)',
-      ).run('jellyfinEnabled', 'true', now);
+      db.query('INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+        'jellyfinEnabled',
+        'true',
+        now,
+      );
 
       const eventBus = new DomainEventBus();
       const completedEvents: Array<{ downloadId: number; destinationPath?: string }> = [];
@@ -309,7 +311,12 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       writeFileSync(path.join(rowValidating.stagingDir, 'valid-staged.mkv'), makeMkvBuffer(2048));
 
       // 3) downloading: aria2 GID gone after restart, partial staging file with .aria2 -> cleans staging & marks failed
-      const rowInterrupted = insertRow('Interrupted', 'downloading', 'stale-gid-1', 'interrupted.mkv');
+      const rowInterrupted = insertRow(
+        'Interrupted',
+        'downloading',
+        'stale-gid-1',
+        'interrupted.mkv',
+      );
       mkdirSync(rowInterrupted.stagingDir, { recursive: true });
       writeFileSync(path.join(rowInterrupted.stagingDir, 'interrupted.mkv'), makeMkvBuffer(2048));
       writeFileSync(path.join(rowInterrupted.stagingDir, 'interrupted.mkv.aria2'), 'ctrl');
@@ -475,9 +482,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     const userCookie = extractCookie(userLogin);
 
     // Normal user gets 403
-    expect(
-      (await app.request('/api/downloads', { headers: { Cookie: userCookie } })).status,
-    ).toBe(403);
+    expect((await app.request('/api/downloads', { headers: { Cookie: userCookie } })).status).toBe(
+      403,
+    );
 
     // Pre-create existing destination file to test 409 collision on POST /api/downloads
     const existingDir = path.join(moviesRoot, 'Blade Runner (1982)');
@@ -519,10 +526,10 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       }),
     });
     expect(enqueueRes.status).toBe(201);
-    const { download } = (await enqueueRes.json()) as { download: { id: number; destinationPath: string } };
-    expect(download.destinationPath).toBe(
-      path.join(existingDir, 'Blade Runner (1982) (1).mkv'),
-    );
+    const { download } = (await enqueueRes.json()) as {
+      download: { id: number; destinationPath: string };
+    };
+    expect(download.destinationPath).toBe(path.join(existingDir, 'Blade Runner (1982) (1).mkv'));
 
     // Pause, resume, reject DELETE while active, then cancel and DELETE terminal row
     expect(
@@ -894,9 +901,12 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
 
     // 4) Unpaginated active queue query via legacy limit
     const activeRes = (await (
-      await app.request('/api/downloads?status=queued,downloading,paused,validating,moving&limit=500', {
-        headers: { Cookie: adminCookie },
-      })
+      await app.request(
+        '/api/downloads?status=queued,downloading,paused,validating,moving&limit=500',
+        {
+          headers: { Cookie: adminCookie },
+        },
+      )
     ).json()) as PaginatedDownloadsResponse;
     expect(activeRes.downloads.map((d) => d.title)).toEqual([
       'Active 2 Queued',
@@ -1041,7 +1051,14 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     });
     expect(dlRes.status).toBe(201);
     const { download } = (await dlRes.json()) as {
-      download: { id: number; requestId: number | null; requestItemId: number | null; aria2Gid: string; stagingDir: string; destinationPath: string };
+      download: {
+        id: number;
+        requestId: number | null;
+        requestItemId: number | null;
+        aria2Gid: string;
+        stagingDir: string;
+        destinationPath: string;
+      };
     };
     expect(download.requestId).toBe(r1.id);
     expect(download.requestItemId).not.toBeNull();
@@ -1050,12 +1067,16 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     // Both requests immediately reflect `downloading`
     await downloadManager.pollOnce();
     const r1During = (
-      (await (await app.request(`/api/requests/${r1.id}`, { headers: { Cookie: u1Cookie } })).json()) as {
+      (await (
+        await app.request(`/api/requests/${r1.id}`, { headers: { Cookie: u1Cookie } })
+      ).json()) as {
         request: { status: string; items: Array<{ status: string }> };
       }
     ).request;
     const r2During = (
-      (await (await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })).json()) as {
+      (await (
+        await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })
+      ).json()) as {
         request: { status: string; items: Array<{ status: string }> };
       }
     ).request;
@@ -1083,7 +1104,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     await downloadManager.pollOnce();
 
     const r2After = (
-      (await (await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })).json()) as {
+      (await (
+        await app.request(`/api/requests/${r2.id}`, { headers: { Cookie: u2Cookie } })
+      ).json()) as {
         request: { status: string; fulfillmentMode: string | null };
       }
     ).request;
@@ -1261,7 +1284,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     );
     expect(rememberedRes.status).toBe(200);
     const rememberedBody = (await rememberedRes.json()) as {
-      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; updatedAt: number } | null;
+      lastDestination: {
+        destinationBaseDir: string;
+        useJellyfinNaming: boolean;
+        updatedAt: number;
+      } | null;
     };
     expect(rememberedBody.lastDestination?.destinationBaseDir).toBe(customDir);
     expect(rememberedBody.lastDestination?.useJellyfinNaming).toBe(true);
@@ -1296,7 +1323,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         headers: { Cookie: adminCookie },
       })
     ).json()) as {
-      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; smartNaming: boolean } | null;
+      lastDestination: {
+        destinationBaseDir: string;
+        useJellyfinNaming: boolean;
+        smartNaming: boolean;
+      } | null;
     };
     expect(afterCancelBody.lastDestination?.destinationBaseDir).toBe(customDir);
     expect(afterCancelBody.lastDestination?.useJellyfinNaming).toBe(true);
@@ -1325,7 +1356,8 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       }),
     });
     expect(bbRes.status).toBe(201);
-    const bbDl = ((await bbRes.json()) as { download: { id: number; destinationPath: string } }).download;
+    const bbDl = ((await bbRes.json()) as { download: { id: number; destinationPath: string } })
+      .download;
     expect(bbDl.destinationPath).toBe(path.join(season1Dir, 'bb.S01e02.mkv'));
 
     // Mark completed and delete from download history -> show-level preference MUST survive!
@@ -1341,7 +1373,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         headers: { Cookie: adminCookie },
       })
     ).json()) as {
-      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean; smartNaming: boolean } | null;
+      lastDestination: {
+        destinationBaseDir: string;
+        useJellyfinNaming: boolean;
+        smartNaming: boolean;
+      } | null;
     };
     // Climbed from Season 01 to save the show folder ".../bb" and survived history deletion
     expect(survivedPref.lastDestination?.destinationBaseDir).toBe(showDir);
@@ -1370,7 +1406,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       await app.request('/api/downloads/last-destination?mediaType=series&imdbId=tt9998888', {
         headers: { Cookie: adminCookie },
       })
-    ).json()) as { lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean } | null };
+    ).json()) as {
+      lastDestination: { destinationBaseDir: string; useJellyfinNaming: boolean } | null;
+    };
     expect(legacyBody.lastDestination?.destinationBaseDir).toBe(legacyBase);
     expect(legacyBody.lastDestination?.useJellyfinNaming).toBe(true);
   });
@@ -1482,7 +1520,10 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       });
 
       mkdirSync(dl1.stagingDir, { recursive: true });
-      writeFileSync(path.join(dl1.stagingDir, path.basename(dl1.destinationPath)), makeMkvBuffer(512));
+      writeFileSync(
+        path.join(dl1.stagingDir, path.basename(dl1.destinationPath)),
+        makeMkvBuffer(512),
+      );
       adapter.tasks.get(dl1.aria2Gid!)!.status = 'complete';
       await downloadManager.pollOnce();
       expect(resolved).toHaveLength(1);
@@ -1553,14 +1594,20 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
         now,
         now,
         dlSuffix.id,
-        path.join(getSubtitleStagingDir(dlSuffix.destinationRoot, dlSuffix.id), 'missing.zh-cn.srt'),
+        path.join(
+          getSubtitleStagingDir(dlSuffix.destinationRoot, dlSuffix.id),
+          'missing.zh-cn.srt',
+        ),
         now,
         now,
       );
 
       // Complete video download
       mkdirSync(dlSuffix.stagingDir, { recursive: true });
-      writeFileSync(path.join(dlSuffix.stagingDir, path.basename(dlSuffix.destinationPath)), makeMkvBuffer(512));
+      writeFileSync(
+        path.join(dlSuffix.stagingDir, path.basename(dlSuffix.destinationPath)),
+        makeMkvBuffer(512),
+      );
       adapter.tasks.get(dlSuffix.aria2Gid!)!.status = 'complete';
       await manager.pollOnce();
 
@@ -1601,8 +1648,13 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
               created_at, updated_at
             ) VALUES ('movie', 'tt2543164', 'Arrival', -1, -1, 'moving', ?, ?, ?, 'error', 1, ?, ?)`,
           )
-          .run(moviesRoot, recoveredVideo, path.join(moviesRoot, '.incomplete', 'missing-rec'), now, now)
-          .lastInsertRowid,
+          .run(
+            moviesRoot,
+            recoveredVideo,
+            path.join(moviesRoot, '.incomplete', 'missing-rec'),
+            now,
+            now,
+          ).lastInsertRowid,
       );
       const recStaged = writeSubtitleToStagingSync({
         mountRoot: moviesRoot,
@@ -1653,7 +1705,8 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       ).run(dlRetry.id, retryStaged, now, now);
 
       adapter.tasks.get(dlRetry.aria2Gid!)!.status = 'error';
-      adapter.tasks.get(dlRetry.aria2Gid!)!.errorMessage = 'The response status is not successful. status=404';
+      adapter.tasks.get(dlRetry.aria2Gid!)!.errorMessage =
+        'The response status is not successful. status=404';
       await manager.pollOnce();
       expect(manager.getDownload(dlRetry.id)!.status).toBe('failed');
       // Staged subtitle MUST still exist after failure!
@@ -1664,10 +1717,15 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       });
       expect(existsSync(retryStaged)).toBe(true);
       mkdirSync(retried.stagingDir, { recursive: true });
-      writeFileSync(path.join(retried.stagingDir, path.basename(retried.destinationPath)), makeMkvBuffer(512));
+      writeFileSync(
+        path.join(retried.stagingDir, path.basename(retried.destinationPath)),
+        makeMkvBuffer(512),
+      );
       adapter.tasks.get(retried.aria2Gid!)!.status = 'complete';
       await manager.pollOnce();
-      expect(existsSync(path.join(moviesRoot, 'Interstellar (2014)', 'Interstellar (2014).en.srt'))).toBe(true);
+      expect(
+        existsSync(path.join(moviesRoot, 'Interstellar (2014)', 'Interstellar (2014).en.srt')),
+      ).toBe(true);
 
       // 4. cancelDownload cleans staged subtitles
       const dlCancel = await manager.enqueueDownload({
@@ -1700,7 +1758,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       expect(existsSync(cancelStagedDir)).toBe(false);
       expect(
         db
-          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .query<DownloadSubtitleRow, [number]>(
+            'SELECT * FROM download_subtitles WHERE download_id = ?',
+          )
           .all(dlCancel.id),
       ).toHaveLength(0);
 
@@ -1736,7 +1796,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       expect(existsSync(removedStagedDir)).toBe(false);
       expect(
         db
-          .query<DownloadSubtitleRow, [number]>('SELECT * FROM download_subtitles WHERE download_id = ?')
+          .query<DownloadSubtitleRow, [number]>(
+            'SELECT * FROM download_subtitles WHERE download_id = ?',
+          )
           .all(dlRemoved.id),
       ).toHaveLength(0);
 
@@ -1842,7 +1904,14 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     });
     expect(singleRes.status).toBe(201);
     const singleBody = (await singleRes.json()) as {
-      download: { id: number; requestId: number | null; requestItemId: number | null; aria2Gid: string; stagingDir: string; destinationPath: string };
+      download: {
+        id: number;
+        requestId: number | null;
+        requestItemId: number | null;
+        aria2Gid: string;
+        stagingDir: string;
+        destinationPath: string;
+      };
       request?: {
         id: number;
         origin?: string;
@@ -1862,7 +1931,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(singleBody.download.requestId).toBe(singleBody.request!.id);
     expect(createdEvents).toHaveLength(0);
     expect(
-      db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM credit_ledger WHERE reason = 'request_spend'").get()!.c,
+      db
+        .query<{ c: number }, []>(
+          "SELECT COUNT(*) AS c FROM credit_ledger WHERE reason = 'request_spend'",
+        )
+        .get()!.c,
     ).toBe(0);
 
     // Invisible to normal users
@@ -1871,7 +1944,11 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     ).json()) as { requests: Array<{ id: number }> };
     expect(aliceList.requests).toHaveLength(0);
     expect(
-      (await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: aliceCookie } })).status,
+      (
+        await app.request(`/api/requests/${singleBody.request!.id}`, {
+          headers: { Cookie: aliceCookie },
+        })
+      ).status,
     ).toBe(403);
 
     // 2) Cancel direct download -> item becomes 'cancelled' (not 'pending'), parent 'cancelled'
@@ -1882,7 +1959,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(cancelRes.status).toBe(200);
     const afterCancel = (
       (await (
-        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
+        await app.request(`/api/requests/${singleBody.request!.id}`, {
+          headers: { Cookie: adminCookie },
+        })
       ).json()) as { request: { status: string; items: Array<{ status: string }> } }
     ).request;
     expect(afterCancel.status).toBe('cancelled');
@@ -1903,23 +1982,36 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       body: JSON.stringify({ url: 'https://cdn.example.invalid/direct-movie-v2.mkv' }),
     });
     expect(retryRes.status).toBe(200);
-    const retriedDl = ((await retryRes.json()) as { download: { aria2Gid: string; stagingDir: string; destinationPath: string } }).download;
+    const retriedDl = (
+      (await retryRes.json()) as {
+        download: { aria2Gid: string; stagingDir: string; destinationPath: string };
+      }
+    ).download;
     const afterRetry = (
       (await (
-        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
-      ).json()) as { request: { status: string; hidden: boolean; items: Array<{ status: string }> } }
+        await app.request(`/api/requests/${singleBody.request!.id}`, {
+          headers: { Cookie: adminCookie },
+        })
+      ).json()) as {
+        request: { status: string; hidden: boolean; items: Array<{ status: string }> };
+      }
     ).request;
     expect(afterRetry.status).toBe('downloading');
     expect(afterRetry.hidden).toBe(false);
     expect(afterRetry.items[0]!.status).toBe('queued');
 
     mkdirSync(retriedDl.stagingDir, { recursive: true });
-    writeFileSync(path.join(retriedDl.stagingDir, path.basename(retriedDl.destinationPath)), makeMkvBuffer(1024));
+    writeFileSync(
+      path.join(retriedDl.stagingDir, path.basename(retriedDl.destinationPath)),
+      makeMkvBuffer(1024),
+    );
     adapter.tasks.get(retriedDl.aria2Gid)!.status = 'complete';
     await downloadManager.pollOnce();
     const afterComplete = (
       (await (
-        await app.request(`/api/requests/${singleBody.request!.id}`, { headers: { Cookie: adminCookie } })
+        await app.request(`/api/requests/${singleBody.request!.id}`, {
+          headers: { Cookie: adminCookie },
+        })
       ).json()) as { request: { status: string; fulfilledAt?: number | null } }
     ).request;
     expect(afterComplete.status).toBe('available');
@@ -1962,7 +2054,9 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       }),
     });
     expect(secondDirectRes.status).toBe(201);
-    const secondDirectBody = (await secondDirectRes.json()) as { request: { id: number; origin: string } };
+    const secondDirectBody = (await secondDirectRes.json()) as {
+      request: { id: number; origin: string };
+    };
     expect(secondDirectBody.request.origin).toBe('direct');
     expect(secondDirectBody.request.id).not.toBe(failDirectBody.request.id);
 
@@ -2080,8 +2174,12 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
     expect(dupBatchBody.requests!.every((r) => r.origin === 'direct')).toBe(true);
 
     // 6) Mid-batch 409 collision rolls back entire transaction leaving zero orphan direct requests/downloads
-    const reqCountBefore409 = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests').get()!.c;
-    const dlCountBefore409 = db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM downloads').get()!.c;
+    const reqCountBefore409 = db
+      .query<{ c: number }, []>('SELECT COUNT(*) AS c FROM requests')
+      .get()!.c;
+    const dlCountBefore409 = db
+      .query<{ c: number }, []>('SELECT COUNT(*) AS c FROM downloads')
+      .get()!.c;
     const conflictBatchRes = await app.request('/api/downloads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
@@ -2238,7 +2336,10 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       expect(resumedEp3.status).toBe('queued');
       expect(resumedEp3.aria2Gid).toBeNull();
 
-      db.query('UPDATE settings SET value_json = ? WHERE key = ?').run('3', 'maxConcurrentDownloads');
+      db.query('UPDATE settings SET value_json = ? WHERE key = ?').run(
+        '3',
+        'maxConcurrentDownloads',
+      );
       await manager.syncEngineSettings();
 
       expect(adapter.addedInputs).toHaveLength(4);
@@ -2265,7 +2366,8 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       let rateLimitEp2Once = true;
 
       const redirectFetch = (async (input: RequestInfo | URL) => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         resolveCalls += 1;
         if (url.includes('/resolve/ep2') && rateLimitEp2Once) {
           rateLimitEp2Once = false;
@@ -2365,7 +2467,8 @@ describe('DownloadManager, Startup Reconciliation, Routes & Live aria2c Smoke', 
       // Now simulate aria2 hitting HTTP 429 on Ep1 -> backs off, halves split (16 -> 8), does NOT fail!
       adapter.tasks.get('gid-1')!.status = 'error';
       adapter.tasks.get('gid-1')!.errorCode = '22';
-      adapter.tasks.get('gid-1')!.errorMessage = 'The response status is not successful. status=429';
+      adapter.tasks.get('gid-1')!.errorMessage =
+        'The response status is not successful. status=429';
 
       await manager.pollOnce();
       expect(manager.getDownload(batch[0]!.id)!.status).toBe('queued');

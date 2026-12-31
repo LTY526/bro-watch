@@ -17,10 +17,7 @@ import {
   type RequestStatus,
 } from '../db';
 import type { DomainEventBus } from '../events/bus';
-import {
-  DEFAULT_JELLYFIN_DEBOUNCE_MS,
-  enqueueJellyfinRefresh,
-} from '../listeners/jellyfin';
+import { DEFAULT_JELLYFIN_DEBOUNCE_MS, enqueueJellyfinRefresh } from '../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../routes/settings';
 import {
   DEFAULT_PAGE_SIZE,
@@ -29,11 +26,7 @@ import {
   type PaginationMeta,
 } from '../routes/pagination';
 import { redactSecrets } from '../security/redact';
-import {
-  CreditError,
-  CreditsService,
-  type CreditSummaryDTO,
-} from './credits';
+import { CreditError, CreditsService, type CreditSummaryDTO, type SpendResult } from './credits';
 import {
   ACTIVE_DOWNLOAD_STATUSES,
   DownloadError,
@@ -49,10 +42,7 @@ import type { OpenListService } from './openlist';
 import type { FulfillmentProviderRegistry } from './providers/registry';
 import { attachExternalSubtitlesToDownload } from './subtitles/external';
 import { getEffectiveMediaRoots } from './filesystem';
-import {
-  evaluateJellyfinAvailability,
-  type JellyfinAvailabilityCache,
-} from './jellyfin';
+import { evaluateJellyfinAvailability, type JellyfinAvailabilityCache } from './jellyfin';
 import {
   NotificationError,
   loadRequestNotificationTargetsMap,
@@ -169,13 +159,7 @@ export interface RequestDTO {
 export type RequestVisibility = 'active' | 'hidden';
 
 export type RequestSortBy =
-  | 'createdAt'
-  | 'fulfilledAt'
-  | 'updatedAt'
-  | 'title'
-  | 'status'
-  | 'username'
-  | 'hiddenAt';
+  'createdAt' | 'fulfilledAt' | 'updatedAt' | 'title' | 'status' | 'username' | 'hiddenAt';
 
 export type RequestSortDir = 'asc' | 'desc';
 
@@ -371,7 +355,11 @@ function normalizeIdempotencyKey(rawKey: string | null | undefined): string | nu
   const trimmed = rawKey.trim();
   if (trimmed.length === 0) return null;
   if (trimmed.length > 256) {
-    throw new RequestError('INVALID_IDEMPOTENCY_KEY', 'Idempotency-Key must be at most 256 characters', 400);
+    throw new RequestError(
+      'INVALID_IDEMPOTENCY_KEY',
+      'Idempotency-Key must be at most 256 characters',
+      400,
+    );
   }
   return trimmed;
 }
@@ -822,7 +810,14 @@ export class RequestsService {
     const hidden =
       viewerUserId !== undefined ? this.isRequestHiddenByUser(viewerUserId, requestId) : false;
 
-    return this.buildRequestDTO(req, rawItems, isAdmin, overlaps, targetsByReq.get(requestId), hidden);
+    return this.buildRequestDTO(
+      req,
+      rawItems,
+      isAdmin,
+      overlaps,
+      targetsByReq.get(requestId),
+      hidden,
+    );
   }
 
   async createRequest(
@@ -867,7 +862,11 @@ export class RequestsService {
           }));
 
     if (input.mediaType === 'series' && candidateItems.length === 0) {
-      throw new RequestError('EPISODES_REQUIRED', 'At least one episode is required for a series request', 400);
+      throw new RequestError(
+        'EPISODES_REQUIRED',
+        'At least one episode is required for a series request',
+        400,
+      );
     }
 
     // Async cached Jellyfin + local library availability check before opening sync SQLite tx
@@ -1066,19 +1065,12 @@ export class RequestsService {
       );
 
       for (const item of netNewItems) {
-        insertItemStmt.run(
-          requestId,
-          item.seasonKey,
-          item.episodeKey,
-          item.episodeTitle,
-          now,
-          now,
-        );
+        insertItemStmt.run(requestId, item.seasonKey, item.episodeKey, item.episodeTitle, now, now);
       }
 
       persistRequestNotificationTargetsInTx(this.db, requestId, validatedNotifyTargets, now);
 
-      let spendOutcome;
+      let spendOutcome: SpendResult;
       try {
         spendOutcome = this.creditsService.spendForRequestInTx(actor, requestId, now);
       } catch (err) {
@@ -1700,10 +1692,7 @@ export class RequestsService {
         throw new RequestError('NOT_FOUND', 'Request not found', 404);
       }
 
-      if (
-        options.expectedVersion !== undefined &&
-        reqRow.version !== options.expectedVersion
-      ) {
+      if (options.expectedVersion !== undefined && reqRow.version !== options.expectedVersion) {
         throw new RequestError(
           'VERSION_CONFLICT',
           'Request was modified concurrently; refresh and retry',
@@ -1716,11 +1705,7 @@ export class RequestsService {
       }
 
       if (reqRow.status === 'cancelled') {
-        throw new RequestError(
-          'CONFLICTING_TRANSITION',
-          'Cannot fulfill a cancelled request',
-          409,
-        );
+        throw new RequestError('CONFLICTING_TRANSITION', 'Cannot fulfill a cancelled request', 409);
       }
 
       const allItems = this.db
@@ -1825,7 +1810,7 @@ export class RequestsService {
         if (disp.action === 'download') {
           const stream = disp.stream!;
           const destination = disp.destination!;
-          let prepared;
+          let prepared: PreparedDownloadRecord;
           try {
             prepared = this.downloadManager.createDownloadRecordInTx({
               requestId,
@@ -1954,9 +1939,7 @@ export class RequestsService {
           .query('UPDATE requests SET decline_reason = ? WHERE id = ?')
           .run(declineReasons[0]!, requestId);
       } else if (rollup.status !== 'declined' && reqRow.decline_reason !== null) {
-        this.db
-          .query('UPDATE requests SET decline_reason = NULL WHERE id = ?')
-          .run(requestId);
+        this.db.query('UPDATE requests SET decline_reason = NULL WHERE id = ?').run(requestId);
       }
 
       if (externalItemIds.length > 0 && externalNotes.length > 0) {
@@ -2109,7 +2092,7 @@ export class RequestsService {
     }
 
     const finalRequest = dispatchChanged
-      ? this.loadRequestDTOById(requestId, true, admin.id) ?? txOutcome.result.request
+      ? (this.loadRequestDTOById(requestId, true, admin.id) ?? txOutcome.result.request)
       : txOutcome.result.request;
     const finalResult: FulfillRequestResult = {
       request: finalRequest,
@@ -2374,9 +2357,7 @@ export class RequestsService {
           }
         }
       } else {
-        targetIds = allItems
-          .filter((item) => item.status === 'declined')
-          .map((item) => item.id);
+        targetIds = allItems.filter((item) => item.status === 'declined').map((item) => item.id);
         if (targetIds.length === 0) {
           throw new RequestError(
             'CONFLICTING_TRANSITION',
@@ -2399,9 +2380,7 @@ export class RequestsService {
         stmt.run(now, itemId);
       }
 
-      this.db
-        .query('UPDATE requests SET decline_reason = NULL WHERE id = ?')
-        .run(requestId);
+      this.db.query('UPDATE requests SET decline_reason = NULL WHERE id = ?').run(requestId);
 
       const rollup = recomputeRequestSummary(this.db, requestId, now)!;
       const dto = this.loadRequestDTOById(requestId, true, admin.id)!;
@@ -2456,7 +2435,9 @@ export class RequestsService {
         }
 
         this.db
-          .query("UPDATE request_items SET status = 'cancelled', updated_at = ? WHERE request_id = ?")
+          .query(
+            "UPDATE request_items SET status = 'cancelled', updated_at = ? WHERE request_id = ?",
+          )
           .run(now, requestId);
 
         const rollup = recomputeRequestSummary(this.db, requestId, now, {

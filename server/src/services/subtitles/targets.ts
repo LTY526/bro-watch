@@ -12,10 +12,7 @@ import { getRawSettings } from '../../routes/settings';
 import { extractDownloadProvenance } from '../download-provenance';
 import { resolveSafeMediaPath } from '../filesystem';
 import { resolveJellyfinMediaPaths } from '../jellyfin';
-import {
-  scanExistingSidecarSubtitles,
-  type ExistingSidecarSubtitle,
-} from './naming';
+import { scanExistingSidecarSubtitles, type ExistingSidecarSubtitle } from './naming';
 
 export interface StagedSubtitleDTO {
   id: number;

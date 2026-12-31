@@ -27,32 +27,19 @@ jobs:
       - name: Install XML linter
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxml2-utils
 
+      - name: Install root static-check dependencies
+        run: bun install --frozen-lockfile
+
       - name: Install server dependencies
         working-directory: server
         run: bun install --frozen-lockfile
-
-      - name: Run server tests and typecheck
-        working-directory: server
-        run: |
-          bun test
-          bun run typecheck
 
       - name: Install web dependencies
         working-directory: web
         run: bun install --frozen-lockfile
 
-      - name: Run web tests, spec typecheck, and production build
-        working-directory: web
-        run: |
-          bun test
-          bunx --bun tsc -p tsconfig.spec.json --noEmit
-          bunx --bun ng build
-
-      - name: Lint shell scripts and validate Unraid XML template
-        run: |
-          sh -n docker-entrypoint.sh
-          sh -n scripts/container-smoke.sh
-          xmllint --noout unraid/my-bro-watch.xml
+      - name: Run static checks, typecheck, build, and tests
+        run: ./scripts/check.sh
 
   docker-build-and-smoke:
     name: Docker Build, Smoke Test & GHCR Publish

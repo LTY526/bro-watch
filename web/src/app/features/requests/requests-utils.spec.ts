@@ -176,7 +176,15 @@ describe('requests.utils', () => {
   it('distinguishes queuing-only requests and splits downloading vs queuing item counts', () => {
     const queuingReq = makeRequest({
       status: 'downloading',
-      counts: { total: 3, available: 0, downloading: 3, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+      counts: {
+        total: 3,
+        available: 0,
+        downloading: 3,
+        pending: 0,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
       items: [
         makeItem({ id: 1, status: 'queued' }),
         makeItem({ id: 2, status: 'queued' }),
@@ -188,7 +196,15 @@ describe('requests.utils', () => {
 
     const mixedReq = makeRequest({
       status: 'downloading',
-      counts: { total: 3, available: 0, downloading: 3, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+      counts: {
+        total: 3,
+        available: 0,
+        downloading: 3,
+        pending: 0,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
       items: [
         makeItem({ id: 1, status: 'downloading', progress: 40 }),
         makeItem({ id: 2, status: 'queued', progress: 0 }),
@@ -328,8 +344,20 @@ describe('requests.utils', () => {
           cancelled: 0,
         },
         items: [
-          makeItem({ id: 1, season: 1, episode: 1, status: 'available', resolvedAt: earlierResolved }),
-          makeItem({ id: 2, season: 1, episode: 2, status: 'available', resolvedAt: laterResolved }),
+          makeItem({
+            id: 1,
+            season: 1,
+            episode: 1,
+            status: 'available',
+            resolvedAt: earlierResolved,
+          }),
+          makeItem({
+            id: 2,
+            season: 1,
+            episode: 2,
+            status: 'available',
+            resolvedAt: laterResolved,
+          }),
         ],
       }),
       FORMAT_OPTS,
@@ -508,7 +536,15 @@ describe('requests.utils', () => {
       canHideRequest(
         makeRequest({
           status: 'pending',
-          counts: { total: 1, available: 0, downloading: 0, pending: 1, failed: 0, declined: 0, cancelled: 0 },
+          counts: {
+            total: 1,
+            available: 0,
+            downloading: 0,
+            pending: 1,
+            failed: 0,
+            declined: 0,
+            cancelled: 0,
+          },
         }),
       ),
     ).toBe(false);
@@ -517,7 +553,15 @@ describe('requests.utils', () => {
       canHideRequest(
         makeRequest({
           status: 'downloading',
-          counts: { total: 1, available: 0, downloading: 1, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+          counts: {
+            total: 1,
+            available: 0,
+            downloading: 1,
+            pending: 0,
+            failed: 0,
+            declined: 0,
+            cancelled: 0,
+          },
         }),
       ),
     ).toBe(false);
@@ -528,7 +572,15 @@ describe('requests.utils', () => {
         makeRequest({
           mediaType: 'series',
           status: 'partial',
-          counts: { total: 3, available: 1, downloading: 0, pending: 1, failed: 0, declined: 1, cancelled: 0 },
+          counts: {
+            total: 3,
+            available: 1,
+            downloading: 0,
+            pending: 1,
+            failed: 0,
+            declined: 1,
+            cancelled: 0,
+          },
         }),
       ),
     ).toBe(false);
@@ -539,7 +591,15 @@ describe('requests.utils', () => {
         makeRequest({
           mediaType: 'series',
           status: 'partial',
-          counts: { total: 3, available: 1, downloading: 1, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+          counts: {
+            total: 3,
+            available: 1,
+            downloading: 1,
+            pending: 0,
+            failed: 0,
+            declined: 1,
+            cancelled: 0,
+          },
         }),
       ),
     ).toBe(false);
@@ -550,7 +610,15 @@ describe('requests.utils', () => {
         makeRequest({
           mediaType: 'series',
           status: 'partial',
-          counts: { total: 2, available: 1, downloading: 0, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+          counts: {
+            total: 2,
+            available: 1,
+            downloading: 0,
+            pending: 0,
+            failed: 0,
+            declined: 1,
+            cancelled: 0,
+          },
         }),
       ),
     ).toBe(true);
@@ -561,7 +629,15 @@ describe('requests.utils', () => {
         canHideRequest(
           makeRequest({
             status,
-            counts: { total: 1, available: status === 'available' ? 1 : 0, downloading: 0, pending: 0, failed: status === 'failed' ? 1 : 0, declined: status === 'declined' ? 1 : 0, cancelled: status === 'cancelled' ? 1 : 0 },
+            counts: {
+              total: 1,
+              available: status === 'available' ? 1 : 0,
+              downloading: 0,
+              pending: 0,
+              failed: status === 'failed' ? 1 : 0,
+              declined: status === 'declined' ? 1 : 0,
+              cancelled: status === 'cancelled' ? 1 : 0,
+            },
           }),
         ),
       ).toBe(true);
@@ -720,7 +796,15 @@ describe('requests.utils', () => {
       id: 1,
       origin: 'direct',
       status: 'available',
-      counts: { total: 1, available: 1, downloading: 0, pending: 0, failed: 0, declined: 0, cancelled: 0 },
+      counts: {
+        total: 1,
+        available: 1,
+        downloading: 0,
+        pending: 0,
+        failed: 0,
+        declined: 0,
+        cancelled: 0,
+      },
     });
     const pendingReq = makeRequest({
       id: 2,
@@ -731,12 +815,28 @@ describe('requests.utils', () => {
       id: 3,
       status: 'declined',
       hidden: true,
-      counts: { total: 1, available: 0, downloading: 0, pending: 0, failed: 0, declined: 1, cancelled: 0 },
+      counts: {
+        total: 1,
+        available: 0,
+        downloading: 0,
+        pending: 0,
+        failed: 0,
+        declined: 1,
+        cancelled: 0,
+      },
     });
     const defaultOriginReq = makeRequest({
       id: 4,
       status: 'failed',
-      counts: { total: 1, available: 0, downloading: 0, pending: 0, failed: 1, declined: 0, cancelled: 0 },
+      counts: {
+        total: 1,
+        available: 0,
+        downloading: 0,
+        pending: 0,
+        failed: 1,
+        declined: 0,
+        cancelled: 0,
+      },
     });
 
     expect(isDirectDownloadRequest(directReq)).toBe(true);

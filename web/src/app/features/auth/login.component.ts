@@ -1,10 +1,22 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { NgIcon, provideIcons } from '@ng-icons/core';
-import { lucideAlertCircle, lucideClock, lucideLogIn, lucideMoon, lucideSun } from '@ng-icons/lucide';
+import {
+  lucideAlertCircle,
+  lucideClock,
+  lucideLogIn,
+  lucideMoon,
+  lucideSun,
+} from '@ng-icons/lucide';
 import { HlmAlert, HlmAlertDescription, HlmAlertTitle } from '@spartan-ng/helm/alert';
 import { HlmButton } from '@spartan-ng/helm/button';
-import { HlmCard, HlmCardContent, HlmCardDescription, HlmCardHeader, HlmCardTitle } from '@spartan-ng/helm/card';
+import {
+  HlmCard,
+  HlmCardContent,
+  HlmCardDescription,
+  HlmCardHeader,
+  HlmCardTitle,
+} from '@spartan-ng/helm/card';
 import { HlmInput } from '@spartan-ng/helm/input';
 import { ApiError } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';

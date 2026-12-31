@@ -15,7 +15,11 @@ import { SESSION_COOKIE_NAME } from '../src/auth';
 import { loadConfig } from '../src/config';
 import type { DownloadRow, TitleDownloadPreferenceRow } from '../src/db';
 import { createAppRuntime, type AppRuntime } from '../src/index';
-import type { AddDownloadTaskInput, DownloaderAdapter, DownloadTaskStatus } from '../src/services/aria2';
+import type {
+  AddDownloadTaskInput,
+  DownloaderAdapter,
+  DownloadTaskStatus,
+} from '../src/services/aria2';
 import {
   buildDestinationPath,
   buildUncategorizedDestinationPath,
@@ -267,7 +271,11 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
       originalFilename: 'notes2.nfo',
       useJellyfinNaming: true,
     });
-    writeFileSync(path.join(dl2.stagingDir, 'notes2.nfo'), '<movie><title>Raw</title></movie>', 'utf8');
+    writeFileSync(
+      path.join(dl2.stagingDir, 'notes2.nfo'),
+      '<movie><title>Raw</title></movie>',
+      'utf8',
+    );
     adapter.statuses.delete(dl2.aria2Gid!);
     await downloadManager.pollOnce();
     expect(downloadManager.getDownload(dl2.id)?.status).toBe('completed');
@@ -432,9 +440,9 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
 
     // Cancelling an uncategorized download must NOT revert/delete title_download_preferences
     await downloadManager.cancelDownload(uncatSeries.id);
-    expect(downloadManager.getLastDestinationForTitle('series', 'tt2222222')?.destinationBaseDir).toBe(
-      preferredDir,
-    );
+    expect(
+      downloadManager.getLastDestinationForTitle('series', 'tt2222222')?.destinationBaseDir,
+    ).toBe(preferredDir);
     expect(downloadManager.getLastDestinationForTitle('movie', 'tt3333333')).toBeNull();
   });
 
@@ -443,16 +451,19 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
     const openlistGetCalls: string[] = [];
     let aiostreamsCalled = false;
 
-    const mockOpenlistFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const mockOpenlistFetch: typeof fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
       const url = String(input);
       if (url.endsWith('/api/fs/get')) {
         const body = JSON.parse(String(init?.body ?? '{}')) as { path: string };
         openlistGetCalls.push(body.path);
         if (body.path.includes('fail-item')) {
-          return new Response(
-            JSON.stringify({ code: 404, message: 'object not found' }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+          return new Response(JSON.stringify({ code: 404, message: 'object not found' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
         }
         return new Response(
           JSON.stringify({
@@ -606,7 +617,9 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
     expect(downloadManager.getDownload(d3!.id)?.status).toBe('paused');
 
     // Complete item 2 so a slot is free, then run reconcileOnStartup
-    const d2Row = db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(d2!.id)!;
+    const d2Row = db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(d2!.id)!;
     writeFileSync(path.join(d2Row.staging_dir, 'ep2.mkv'), makeMkvBuffer(4096));
     adapter.statuses.get(d2!.aria2Gid!)!.status = 'complete';
     await downloadManager.pollOnce();
@@ -654,12 +667,15 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
       }),
     });
     expect(directRes.status).toBe(201);
-    const directDl = ((await directRes.json()) as { download: { id: number; sourceProvider: string } })
-      .download;
+    const directDl = (
+      (await directRes.json()) as { download: { id: number; sourceProvider: string } }
+    ).download;
     expect(directDl.sourceProvider).toBe('direct_url');
 
     // Force direct download to failed
-    db.query("UPDATE downloads SET status = 'failed', aria2_gid = NULL WHERE id = ?").run(directDl.id);
+    db.query("UPDATE downloads SET status = 'failed', aria2_gid = NULL WHERE id = ?").run(
+      directDl.id,
+    );
 
     const emptyRetryRes = await app.request(`/api/downloads/${directDl.id}/retry`, {
       method: 'POST',
@@ -680,9 +696,11 @@ describe('T01: Filesystem, Raw Validation, Lazy OpenList Dispatch, Batch Isolati
       }),
     });
     expect(freshRetryRes.status).toBe(200);
-    const freshDl = ((await freshRetryRes.json()) as {
-      download: { sourceProvider: string; sourceFingerprint: Record<string, unknown> | null };
-    }).download;
+    const freshDl = (
+      (await freshRetryRes.json()) as {
+        download: { sourceProvider: string; sourceFingerprint: Record<string, unknown> | null };
+      }
+    ).download;
     expect(freshDl.sourceProvider).toBe('direct_url');
     expect(freshDl.sourceFingerprint?.provider).toBe('direct_url');
     expect(freshDl.sourceFingerprint?.skipRedirectResolve).toBe(true);

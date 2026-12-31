@@ -699,11 +699,7 @@ export class TitleComponent {
   protected readonly hasCredits = computed(() => {
     const title = this.meta();
     if (!title) return false;
-    return (
-      title.directors.length > 0 ||
-      title.writers.length > 0 ||
-      title.cast.length > 0
-    );
+    return title.directors.length > 0 || title.writers.length > 0 || title.cast.length > 0;
   });
 
   protected readonly visibleCast = computed(() => {
@@ -769,8 +765,7 @@ export class TitleComponent {
       .requests()
       .some(
         (r) =>
-          r.imdbId === title.imdbId &&
-          ['pending', 'downloading', 'partial'].includes(r.status),
+          r.imdbId === title.imdbId && ['pending', 'downloading', 'partial'].includes(r.status),
       );
   });
 
@@ -805,10 +800,7 @@ export class TitleComponent {
       return;
     }
     const savedParams = this.searchState.getLastRouteQueryParams();
-    void this.router.navigate(
-      ['/search'],
-      savedParams ? { queryParams: savedParams } : {},
-    );
+    void this.router.navigate(['/search'], savedParams ? { queryParams: savedParams } : {});
   }
 
   protected openPersonCredits(personName: string): void {

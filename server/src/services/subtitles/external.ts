@@ -10,21 +10,16 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  type Dirent,
 } from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../../config';
 import { withImmediateTx, type DownloadRow, type MediaType } from '../../db';
-import {
-  DEFAULT_JELLYFIN_DEBOUNCE_MS,
-  enqueueJellyfinRefresh,
-} from '../../listeners/jellyfin';
+import { DEFAULT_JELLYFIN_DEBOUNCE_MS, enqueueJellyfinRefresh } from '../../listeners/jellyfin';
 import { getKnownSecrets, getRawSettings } from '../../routes/settings';
 import { sanitizeErrorMessage } from '../../security/redact';
 import { validateProxyHeaders } from '../aria2';
-import type {
-  DownloadSourceRef,
-  ExternalSubtitleInput,
-} from '../download-provenance';
+import type { DownloadSourceRef, ExternalSubtitleInput } from '../download-provenance';
 import { parseEpisodeFromFilename } from '../episode-mapper';
 import {
   FilesystemError,
@@ -33,14 +28,12 @@ import {
   getEffectiveMediaRoots,
   getEffectiveMediaRootsWithRowRoot,
   resolveSafeMediaPath,
+  type BuiltDestinationPath,
+  type ResolvedMediaPath,
   type MoveFsOps,
 } from '../filesystem';
 import { ALLOWED_MEDIA_EXTENSIONS } from '../media-validator';
-import {
-  OpenListError,
-  normalizeOpenListPath,
-  type OpenListService,
-} from '../openlist';
+import { OpenListError, normalizeOpenListPath, type OpenListService } from '../openlist';
 import type { FulfillmentProviderRegistry } from '../providers/registry';
 import { ProviderError } from '../providers/types';
 import {
@@ -107,11 +100,7 @@ export interface ExternalSubtitlesDeps {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_EXTERNAL_SUBTITLE_REDIRECTS = 5;
-const CROSS_ORIGIN_STRIPPED_HEADERS = new Set([
-  'authorization',
-  'cookie',
-  'proxy-authorization',
-]);
+const CROSS_ORIGIN_STRIPPED_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
 
 function stripCrossOriginHeaders(headers: Record<string, string>): Record<string, string> {
   const filtered: Record<string, string> = {};
@@ -181,7 +170,10 @@ function isHtmlErrorPayload(bytes: Buffer, contentType: string | null): boolean 
   ) {
     offset += 1;
   }
-  const head = bytes.subarray(offset, offset + 64).toString('utf8').toLowerCase();
+  const head = bytes
+    .subarray(offset, offset + 64)
+    .toString('utf8')
+    .toLowerCase();
   return (
     head.startsWith('<!doctype html') ||
     head.startsWith('<html') ||
@@ -217,7 +209,11 @@ async function readBoundedResponseBytes(
   if (!response.body) {
     const arr = await response.arrayBuffer();
     if (signal?.aborted) {
-      throw new SubtitleError('SUBTITLE_FETCH_TIMEOUT', 'External subtitle download timed out', 502);
+      throw new SubtitleError(
+        'SUBTITLE_FETCH_TIMEOUT',
+        'External subtitle download timed out',
+        502,
+      );
     }
     if (arr.byteLength > maxBytes) {
       throw new SubtitleError(
@@ -312,7 +308,11 @@ async function fetchExternalSubtitleBytes(
 }> {
   const language = normalizeSubtitleLanguage(item.language);
   if (!language) {
-    throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${item.language}"`, 400);
+    throw new SubtitleError(
+      'INVALID_LANGUAGE',
+      `Invalid subtitle language "${item.language}"`,
+      400,
+    );
   }
 
   let provider: string;
@@ -362,7 +362,11 @@ async function fetchExternalSubtitleBytes(
       }
     } else if (item.sourceRef.kind === 'openlist') {
       if (!deps.openlistService) {
-        throw new SubtitleError('OPENLIST_NOT_CONFIGURED', 'OpenList service is not available', 400);
+        throw new SubtitleError(
+          'OPENLIST_NOT_CONFIGURED',
+          'OpenList service is not available',
+          400,
+        );
       }
       try {
         const target = await deps.openlistService.resolveDownloadTarget(item.sourceRef.path);
@@ -397,7 +401,11 @@ async function fetchExternalSubtitleBytes(
       throw new SubtitleError('INVALID_SUBTITLE_URL', 'Subtitle URL must be valid http(s)', 400);
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new SubtitleError('INVALID_SUBTITLE_URL', 'Subtitle URL must use http:// or https://', 400);
+      throw new SubtitleError(
+        'INVALID_SUBTITLE_URL',
+        'Subtitle URL must use http:// or https://',
+        400,
+      );
     }
     resolvedUrl = trimmed;
     try {
@@ -468,11 +476,19 @@ async function fetchExternalSubtitleBytes(
         void res.body?.cancel().catch(() => {});
         const location = res.headers.get('location');
         if (!location || hop === MAX_EXTERNAL_SUBTITLE_REDIRECTS) {
-          throw new SubtitleError('SUBTITLE_FETCH_FAILED', 'Too many redirects fetching subtitle', 502);
+          throw new SubtitleError(
+            'SUBTITLE_FETCH_FAILED',
+            'Too many redirects fetching subtitle',
+            502,
+          );
         }
         const nextParsed = new URL(location, currentUrl);
         if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
-          throw new SubtitleError('INVALID_SUBTITLE_URL', 'Subtitle redirect must use http:// or https://', 400);
+          throw new SubtitleError(
+            'INVALID_SUBTITLE_URL',
+            'Subtitle redirect must use http:// or https://',
+            400,
+          );
         }
         if (nextParsed.origin !== parsedCurrent.origin) {
           currentHeaders = stripCrossOriginHeaders(currentHeaders);
@@ -510,7 +526,11 @@ async function fetchExternalSubtitleBytes(
       throw err;
     }
     if (controller.signal.aborted) {
-      throw new SubtitleError('SUBTITLE_FETCH_TIMEOUT', 'External subtitle download timed out', 502);
+      throw new SubtitleError(
+        'SUBTITLE_FETCH_TIMEOUT',
+        'External subtitle download timed out',
+        502,
+      );
     }
     throw new SubtitleError(
       'SUBTITLE_FETCH_FAILED',
@@ -558,7 +578,11 @@ function writeSubtitleInDirectorySync(options: {
 }): WrittenSubtitleFile {
   const normalizedLang = normalizeSubtitleLanguage(options.language);
   if (!normalizedLang) {
-    throw new SubtitleError('INVALID_LANGUAGE', `Invalid subtitle language "${options.language}"`, 400);
+    throw new SubtitleError(
+      'INVALID_LANGUAGE',
+      `Invalid subtitle language "${options.language}"`,
+      400,
+    );
   }
   const normalizedExt = normalizeSubtitleExtension(options.extension);
   if (!normalizedExt) {
@@ -569,7 +593,7 @@ function writeSubtitleInDirectorySync(options: {
     );
   }
 
-  let verifiedDir;
+  let verifiedDir: ResolvedMediaPath;
   try {
     verifiedDir = resolveSafeMediaPath(options.directoryPath, options.mediaRoots, {
       rejectSymlinkLeaf: true,
@@ -611,7 +635,12 @@ function writeSubtitleInDirectorySync(options: {
 
     for (let attempt = 1; attempt <= MAX_SUBTITLE_COLLISION_COUNTER; attempt++) {
       const counter = attempt === 1 ? undefined : attempt;
-      const filename = buildSubtitleFilename(options.videoStem, normalizedLang, normalizedExt, counter);
+      const filename = buildSubtitleFilename(
+        options.videoStem,
+        normalizedLang,
+        normalizedExt,
+        counter,
+      );
       const candidatePath = path.join(realDestDir, filename);
 
       const existingStat = safeLstat(candidatePath);
@@ -696,7 +725,7 @@ function findExistingMatchingVideoInDir(options: {
 }): string | null {
   if (!existsSync(options.directoryPath)) return null;
 
-  let entries;
+  let entries: Dirent[];
   try {
     entries = readdirSync(options.directoryPath, { withFileTypes: true });
   } catch {
@@ -929,8 +958,7 @@ export async function attachExternalSubtitlesToDownload(
     } catch (err) {
       const secrets = [...getKnownSecrets(deps.db, deps.config), ...extraSecrets];
       const code = err instanceof SubtitleError ? err.code : 'EXTERNAL_SUBTITLE_FAILED';
-      const message =
-        sanitizeErrorMessage(err, secrets) || 'Failed to attach external subtitle';
+      const message = sanitizeErrorMessage(err, secrets) || 'Failed to attach external subtitle';
       const safeFileId = crypto
         .createHash('sha256')
         .update(
@@ -942,9 +970,7 @@ export async function attachExternalSubtitlesToDownload(
 
       warnings.push({
         downloadId,
-        ...(options?.requestItemId !== undefined
-          ? { requestItemId: options.requestItemId }
-          : {}),
+        ...(options?.requestItemId !== undefined ? { requestItemId: options.requestItemId } : {}),
         provider: providerHint,
         providerFileId: safeFileId,
         language: rawLang,
@@ -983,7 +1009,7 @@ export async function installStandaloneExternalSubtitles(
     try {
       const fetched = await fetchExternalSubtitleBytes(item, deps);
 
-      let built;
+      let built: BuiltDestinationPath;
       try {
         built = buildDestinationPath({
           baseDir: input.destinationBaseDir,
@@ -1052,8 +1078,7 @@ export async function installStandaloneExternalSubtitles(
     } catch (err) {
       const secrets = [...getKnownSecrets(deps.db, deps.config), ...extraSecrets];
       const code = err instanceof SubtitleError ? err.code : 'EXTERNAL_SUBTITLE_FAILED';
-      const message =
-        sanitizeErrorMessage(err, secrets) || 'Failed to install external subtitle';
+      const message = sanitizeErrorMessage(err, secrets) || 'Failed to install external subtitle';
       const safeFileId = crypto
         .createHash('sha256')
         .update(

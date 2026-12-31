@@ -737,7 +737,8 @@ export class ExternalEpisodeMapperComponent {
       const collision = this.collisionPolicy();
       const rows = this.rows();
       const sampleVideo = rows.find((r) => r.role === 'video' && r.action === 'download') ?? null;
-      const sampleExtra = rows.find((r) => r.role === 'uncategorized' && r.action === 'download') ?? null;
+      const sampleExtra =
+        rows.find((r) => r.role === 'uncategorized' && r.action === 'download') ?? null;
       void this.refreshPathPreviews({
         baseDir,
         useJellyfinNaming: naming,
@@ -812,9 +813,7 @@ export class ExternalEpisodeMapperComponent {
   }
 
   protected setRowAction(id: string, action: EpisodeMapperAction): void {
-    this.rows.update((list) =>
-      list.map((row) => (row.id === id ? { ...row, action } : row)),
-    );
+    this.rows.update((list) => list.map((row) => (row.id === id ? { ...row, action } : row)));
   }
 
   protected applyEpisodePreset(id: string, key: string): void {
@@ -948,7 +947,9 @@ export class ExternalEpisodeMapperComponent {
 
       const [vRes, eRes] = await Promise.all([
         params.sampleVideo ? fetchPreview(params.sampleVideo, 'video') : Promise.resolve(null),
-        params.sampleExtra ? fetchPreview(params.sampleExtra, 'uncategorized') : Promise.resolve(null),
+        params.sampleExtra
+          ? fetchPreview(params.sampleExtra, 'uncategorized')
+          : Promise.resolve(null),
       ]);
       if (seq !== this.previewSeq) return;
       this.videoPathPreview.set(vRes);

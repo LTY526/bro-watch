@@ -85,11 +85,7 @@ describe('createApp API & static SPA serving', () => {
       '<!doctype html><html><body><app-root>bro-watch</app-root></body></html>',
       'utf8',
     );
-    writeFileSync(
-      path.join(staticDir, 'main-4XQ2P7AB.js'),
-      'console.log("bro-watch");',
-      'utf8',
-    );
+    writeFileSync(path.join(staticDir, 'main-4XQ2P7AB.js'), 'console.log("bro-watch");', 'utf8');
     writeFileSync(
       path.join(staticDir, 'styles-A1B2C3D4.css'),
       'body { background: #0b1120; }',

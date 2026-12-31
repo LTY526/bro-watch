@@ -118,7 +118,10 @@ export function getDefaultCatalogPreferences(): UserCatalogPreferences {
   };
 }
 
-function optionalNormalizedTextSchema(fieldName: string, maxLength: number) {
+function optionalNormalizedTextSchema(
+  fieldName: string,
+  maxLength: number,
+): z.ZodType<string | null, z.ZodTypeDef, unknown> {
   return z
     .union([
       z
@@ -202,28 +205,26 @@ export const userCatalogShelfSchema: z.ZodType<UserCatalogShelf, z.ZodTypeDef, u
       message: `Year catalog shelf requires a 4-digit year (${MIN_CATALOG_YEAR}-${MAX_CATALOG_YEAR}) or "current"`,
     });
   })
-  .transform((shelf): UserCatalogShelf => ({
-    id: shelf.id,
-    mediaType: shelf.mediaType,
-    catalogId: shelf.catalogId,
-    genre:
-      shelf.catalogId === 'year' && shelf.genre !== null && shelf.genre.toLowerCase() === 'current'
-        ? 'current'
-        : shelf.genre,
-    label: shelf.label,
-    enabled: shelf.enabled,
-  }));
+  .transform(
+    (shelf): UserCatalogShelf => ({
+      id: shelf.id,
+      mediaType: shelf.mediaType,
+      catalogId: shelf.catalogId,
+      genre:
+        shelf.catalogId === 'year' &&
+        shelf.genre !== null &&
+        shelf.genre.toLowerCase() === 'current'
+          ? 'current'
+          : shelf.genre,
+      label: shelf.label,
+      enabled: shelf.enabled,
+    }),
+  );
 
 export const userCatalogShelvesSchema = z
   .array(userCatalogShelfSchema)
-  .min(
-    MIN_USER_CATALOG_SHELVES,
-    `At least ${MIN_USER_CATALOG_SHELVES} shelf is required`,
-  )
-  .max(
-    MAX_USER_CATALOG_SHELVES,
-    `At most ${MAX_USER_CATALOG_SHELVES} shelves are allowed`,
-  )
+  .min(MIN_USER_CATALOG_SHELVES, `At least ${MIN_USER_CATALOG_SHELVES} shelf is required`)
+  .max(MAX_USER_CATALOG_SHELVES, `At most ${MAX_USER_CATALOG_SHELVES} shelves are allowed`)
   .superRefine((shelves, ctx) => {
     const seen = new Set<string>();
     for (let index = 0; index < shelves.length; index += 1) {

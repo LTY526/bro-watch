@@ -5,15 +5,13 @@ import { ShellComponent } from './layout/shell.component';
 export const routes: Routes = [
   {
     path: 'setup',
-    loadComponent: () =>
-      import('./features/auth/setup.component').then((m) => m.SetupComponent),
+    loadComponent: () => import('./features/auth/setup.component').then((m) => m.SetupComponent),
     canActivate: [noSetupGuard],
     title: 'Setup · bro-watch',
   },
   {
     path: 'login',
-    loadComponent: () =>
-      import('./features/auth/login.component').then((m) => m.LoginComponent),
+    loadComponent: () => import('./features/auth/login.component').then((m) => m.LoginComponent),
     canActivate: [guestGuard],
     title: 'Sign in · bro-watch',
   },

@@ -205,7 +205,11 @@ describe('SearchStateService & route helpers', () => {
     expect(buildSearchCacheKey('movie', '  Dune ')).toBe('movie::dune');
 
     expect(
-      buildSearchQueryParams({ query: 'Denis Villeneuve', type: 'movie', person: 'Denis Villeneuve' }),
+      buildSearchQueryParams({
+        query: 'Denis Villeneuve',
+        type: 'movie',
+        person: 'Denis Villeneuve',
+      }),
     ).toEqual({
       q: 'Denis Villeneuve',
       type: 'movie',
@@ -231,9 +235,7 @@ describe('SearchStateService & route helpers', () => {
     });
 
     // Falls back to person when q is omitted, normalizes invalid type to 'all'
-    expect(
-      parseSearchRouteParams(makeParamMap({ person: 'Zendaya', type: 'invalid' })),
-    ).toEqual({
+    expect(parseSearchRouteParams(makeParamMap({ person: 'Zendaya', type: 'invalid' }))).toEqual({
       query: 'Zendaya',
       type: 'all',
       person: 'Zendaya',
