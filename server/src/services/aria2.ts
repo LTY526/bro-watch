@@ -238,8 +238,10 @@ export class Aria2Adapter implements DownloaderAdapter {
       'auto-file-renaming': 'false',
       continue: shouldContinue ? 'true' : 'false',
       'file-allocation': 'none',
-      'max-tries': '5',
-      'retry-wait': '5',
+      'max-tries': '10',
+      'retry-wait': '3',
+      'connect-timeout': '20',
+      timeout: '30',
     };
 
     if (input.out) {

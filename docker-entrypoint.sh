@@ -253,10 +253,13 @@ su-exec "${PUID}:${PGID}" aria2c \
   --file-allocation=none \
   --max-connection-per-server=16 \
   --split=16 \
-  --min-split-size=1M \
+  --min-split-size=10M \
   --max-concurrent-downloads=3 \
-  --max-tries=5 \
-  --retry-wait=5 \
+  --max-tries=10 \
+  --retry-wait=3 \
+  --connect-timeout=20 \
+  --timeout=30 \
+  --auto-save-interval=15 \
   --console-log-level=warn \
   --summary-interval=0 &
 ARIA2_PID=$!
