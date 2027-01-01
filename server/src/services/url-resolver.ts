@@ -76,6 +76,7 @@ export type Aria2TransientErrorKind = 'rate_limit' | 'transient_upstream';
 const PERMANENT_ARIA2_ERROR_CODES = new Set([
   '3', // Resource not found (404)
   '4', // Max file not found
+  '8', // Server did not support resume / invalid range header
   '9', // Not enough disk space
   '13', // File already existed
   '16', // Could not create/truncate file
@@ -98,9 +99,26 @@ export function isAria2RateLimitError(status: {
 }
 
 /**
+ * Detects expired/rejected signed link responses (HTTP 401/403/410 or aria2 code 24)
+ * that `auto_resolve_ref` providers (e.g. OpenList) can recover by minting a fresh URL.
+ */
+export function isAria2ExpiredLinkError(status: {
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}): boolean {
+  const code = (status.errorCode ?? '').trim();
+  const msg = status.errorMessage ?? '';
+  if (code === '24') return true;
+  if (/\bstatus\s*=\s*(?:401|403|410)\b/i.test(msg)) return true;
+  if (/\bhttp\s*(?:401|403|410)\b/i.test(msg)) return true;
+  if (/http authorization failed/i.test(msg)) return true;
+  return false;
+}
+
+/**
  * Classifies transient aria2 errors that should be retried automatically with
- * exponential backoff, split step-down, and fresh URL resolution (#78).
- * Never matches permanent 4xx / disk / file I/O errors.
+ * exponential backoff, fresh URL resolution, and `.aria2` partial resume (#78).
+ * Never matches permanent 4xx / disk / file I/O / unsupported-range errors.
  */
 export function classifyAria2TransientError(status: {
   errorCode?: string | null;
@@ -140,11 +158,12 @@ export function classifyAria2TransientError(status: {
     return 'transient_upstream';
   }
 
-  // Transient network / socket / timeout / DNS errors
+  // Transient network / socket / timeout / DNS / generic mid-transfer abort errors
   if (
     code === '2' || // Timeout
     code === '6' || // Network problem
     code === '19' || // Name resolution failed
+    (code === '1' && /download aborted/i.test(msg)) ||
     /connection reset/i.test(msg) ||
     /connection refused/i.test(msg) ||
     /failed to establish connection/i.test(msg) ||
@@ -166,8 +185,9 @@ export function classifyAria2TransientError(status: {
 }
 
 /**
- * Detects aria2 errors caused by resuming a mismatched or corrupt `.aria2` control file
- * so DownloadManager can safely fall back to a clean 0% restart once (#77).
+ * Detects aria2 errors caused by resuming a mismatched/corrupt `.aria2` control file
+ * or a server that rejects Range resume (code 8) so DownloadManager can safely fall back
+ * to a clean 0% restart once (#77). Never matches generic `code=1` "Download aborted."
  */
 export function isAria2ResumeMismatchError(status: {
   errorCode?: string | null;
@@ -176,18 +196,18 @@ export function isAria2ResumeMismatchError(status: {
   const code = (status.errorCode ?? '').trim();
   const msg = status.errorMessage ?? '';
 
-  if (code === '13' || code === '16' || code === '17' || code === '25') {
-    return true;
-  }
-  if (code === '1' && /download aborted/i.test(msg)) {
+  if (code === '8' || code === '13' || code === '16' || code === '17' || code === '25') {
     return true;
   }
   if (
     /\bstatus\s*=\s*416\b/i.test(msg) ||
     /\bhttp\s*416\b/i.test(msg) ||
     /range not satisfiable/i.test(msg) ||
+    /invalid range/i.test(msg) ||
+    /resume is not supported/i.test(msg) ||
     /file already exists/i.test(msg) ||
     /control file/i.test(msg) ||
+    /piece length/i.test(msg) ||
     /(?:size|length|segment).*mismatch/i.test(msg) ||
     /does not match/i.test(msg)
   ) {

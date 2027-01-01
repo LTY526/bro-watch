@@ -42,6 +42,7 @@ import {
   DownloadRateLimitError,
   classifyAria2TransientError,
   extractHostname,
+  isAria2ExpiredLinkError,
   isAria2ResumeMismatchError,
   resolveDownloadUrl,
 } from './url-resolver';
@@ -236,6 +237,7 @@ export interface DispatchDownloadPayload {
   skipRedirectResolve?: boolean;
   splitOverride?: number | null;
   allowResume?: boolean;
+  lastProgressBytes?: number;
 }
 
 export interface ReconcileSummary {
@@ -263,6 +265,8 @@ export interface DownloadManagerOptions {
   redirectFetchFn?: typeof fetch;
   hostDispatchIntervalMs?: number;
   maxRateLimitRetries?: number;
+  maxTotalTransientRetries?: number;
+  maxExpiredLinkRetries?: number;
   rateLimitBaseBackoffMs?: number;
   rateLimitMaxBackoffMs?: number;
   failedStagingRetentionMs?: number;
@@ -277,6 +281,9 @@ interface PendingDispatchEntry {
   headers?: Record<string, string>;
   notBeforeMs: number;
   retryCount: number;
+  totalRetryCount?: number;
+  expiredLinkRetryCount?: number;
+  lastProgressBytes?: number;
   splitOverride?: number;
   skipRedirectResolve?: boolean;
   allowResume?: boolean;
@@ -290,6 +297,11 @@ interface DispatchedSourceMeta {
   resolvedUrl: string;
   splitUsed: number;
   retryCount: number;
+  totalRetryCount: number;
+  expiredLinkRetryCount: number;
+  lastProgressBytes: number;
+  maxObservedCompletedBytes: number;
+  resumedBaselineBytes?: number;
   skipRedirectResolve?: boolean;
   resuming?: boolean;
   resumeFallbackUsed?: boolean;
@@ -422,6 +434,8 @@ export class DownloadManager {
   private readonly redirectFetchFn?: typeof fetch;
   private readonly hostDispatchIntervalMs: number;
   private readonly maxRateLimitRetries: number;
+  private readonly maxTotalTransientRetries: number;
+  private readonly maxExpiredLinkRetries: number;
   private readonly rateLimitBaseBackoffMs: number;
   private readonly rateLimitMaxBackoffMs: number;
   private readonly failedStagingRetentionMs: number;
@@ -468,6 +482,18 @@ export class DownloadManager {
           ? 1_500
           : 0;
     this.maxRateLimitRetries = Math.max(0, Math.floor(options.maxRateLimitRetries ?? 5));
+    this.maxTotalTransientRetries =
+      options.maxTotalTransientRetries !== undefined
+        ? Math.max(0, Math.floor(options.maxTotalTransientRetries))
+        : this.maxRateLimitRetries > 0
+          ? Math.max(this.maxRateLimitRetries, 30)
+          : 0;
+    this.maxExpiredLinkRetries =
+      options.maxExpiredLinkRetries !== undefined
+        ? Math.max(0, Math.floor(options.maxExpiredLinkRetries))
+        : this.maxRateLimitRetries > 0
+          ? 3
+          : 0;
     this.rateLimitBaseBackoffMs = Math.max(50, options.rateLimitBaseBackoffMs ?? 5_000);
     this.rateLimitMaxBackoffMs = Math.max(
       this.rateLimitBaseBackoffMs,
@@ -1665,9 +1691,13 @@ export class DownloadManager {
         ) {
           // Fail closed (#77): wipe staging and restart cleanly at 0% whenever remote size is
           // missing/unverifiable or changed since the partial download was created.
+          console.warn(
+            `[downloader] Download #${downloadId} skipped .aria2 resume on ${providerId} dispatch (prevKnownBytes=${prevKnownBytes}, resolvedBytes=${resolvedBytes}); wiping staging to restart cleanly from 0%`,
+          );
           this.cleanupStagingDir(row.staging_dir);
           mkdirSync(row.staging_dir, { recursive: true });
           entry.allowResume = false;
+          entry.lastProgressBytes = 0;
           if (resolvedBytes !== null) {
             this.db
               .query(
@@ -1768,8 +1798,16 @@ export class DownloadManager {
       const { addUriMaxDownloadLimit, existingActiveCount, providerMaxSpeedBytes } =
         this.computeInitialSpeedLimitForProvider(providerId, downloadId, rawSettings);
 
-      const shouldResume =
-        entry.allowResume === true && this.hasResumableStaging(latestBeforeAdd).resumable;
+      const resumableCheck =
+        entry.allowResume === true
+          ? this.hasResumableStaging(latestBeforeAdd)
+          : { resumable: false, partialBytes: 0, reason: undefined };
+      const shouldResume = entry.allowResume === true && resumableCheck.resumable;
+      if (entry.allowResume === true && !resumableCheck.resumable) {
+        console.warn(
+          `[downloader] Download #${downloadId} skipped .aria2 resume on ${providerId} dispatch (${resumableCheck.reason ?? 'no resumable staging'}); starting from 0%`,
+        );
+      }
 
       const gid = await this.adapter.addUri({
         url: targetUrl,
@@ -1809,6 +1847,9 @@ export class DownloadManager {
         return txOutcome.current ? toDownloadDTO(txOutcome.current) : null;
       }
 
+      const resumeBaseline = shouldResume
+        ? Math.max(latestBeforeAdd.downloaded_bytes, entry.lastProgressBytes ?? 0)
+        : 0;
       this.pendingDispatch.delete(downloadId);
       this.dispatchedMeta.set(downloadId, {
         url: entry.url,
@@ -1817,6 +1858,11 @@ export class DownloadManager {
         resolvedUrl: targetUrl,
         splitUsed: effectiveSplit,
         retryCount: entry.retryCount,
+        totalRetryCount: entry.totalRetryCount ?? 0,
+        expiredLinkRetryCount: entry.expiredLinkRetryCount ?? 0,
+        lastProgressBytes: resumeBaseline,
+        maxObservedCompletedBytes: resumeBaseline,
+        ...(resumeBaseline > 0 ? { resumedBaselineBytes: resumeBaseline } : {}),
         skipRedirectResolve: entry.skipRedirectResolve,
         resuming: shouldResume,
         resumeFallbackUsed: entry.resumeFallbackUsed === true,
@@ -2012,6 +2058,9 @@ export class DownloadManager {
         ? { splitOverride: payload.splitOverride }
         : {}),
       ...(payload.allowResume === true ? { allowResume: true } : {}),
+      ...(payload.lastProgressBytes !== undefined && payload.lastProgressBytes > 0
+        ? { lastProgressBytes: payload.lastProgressBytes }
+        : {}),
     };
     this.pendingDispatch.set(row.id, entry);
 
@@ -2893,7 +2942,7 @@ export class DownloadManager {
 
     // Preserve partial .aria2 staging on safe same-file retries of failed downloads (#77);
     // otherwise wipe staging cleanly (never blind --continue across changed/cancelled files).
-    const canResumeOnRetry = this.canResumeFailedDownloadOnRetry(
+    const resumeDecision = this.evaluateFailedDownloadRetryResume(
       row,
       sourceProvider,
       nextDestPath,
@@ -2901,9 +2950,16 @@ export class DownloadManager {
       explicitReplacementUrlProvided,
       input.resumePartial === true,
     );
+    const canResumeOnRetry = resumeDecision.canResume;
     if (canResumeOnRetry) {
       dispatchPayload.allowResume = true;
+      dispatchPayload.lastProgressBytes = row.downloaded_bytes;
     } else {
+      if (row.status === 'failed' && resumeDecision.reason) {
+        console.warn(
+          `[downloader] Download #${downloadId} manual retry (${sourceProvider}) starting from 0%: ${resumeDecision.reason}`,
+        );
+      }
       this.cleanupStagingDir(row.staging_dir);
       mkdirSync(row.staging_dir, { recursive: true });
     }
@@ -3108,8 +3164,13 @@ export class DownloadManager {
 
       if (taskStatus.status === 'error') {
         const meta = this.dispatchedMeta.get(row.id);
+        const observedCompleted = Math.max(
+          taskStatus.completedLength,
+          meta?.maxObservedCompletedBytes ?? 0,
+        );
 
-        // #77: One-shot clean fallback if resuming a mismatched or corrupt .aria2 control file fails
+        // #77: One-shot clean fallback if resuming a mismatched/corrupt .aria2 control file
+        // or a server that rejects Range resume (code 8) fails.
         if (meta?.resuming && !meta.resumeFallbackUsed && isAria2ResumeMismatchError(taskStatus)) {
           if (row.aria2_gid) {
             void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
@@ -3147,7 +3208,10 @@ export class DownloadManager {
               headers: meta.headers,
               notBeforeMs: 0,
               retryCount: meta.retryCount,
-              splitOverride: meta.splitUsed,
+              totalRetryCount: meta.totalRetryCount,
+              expiredLinkRetryCount: meta.expiredLinkRetryCount,
+              lastProgressBytes: 0,
+              splitOverride: taskStatus.errorCode === '8' ? 1 : meta.splitUsed,
               skipRedirectResolve: meta.skipRedirectResolve,
               allowResume: false,
               resumeFallbackUsed: true,
@@ -3170,24 +3234,59 @@ export class DownloadManager {
           continue;
         }
 
-        // #78: Auto-retry transient HTTP 429, 5xx (500/502/503/504), Got EOF, and network drops
-        // with exponential backoff, host cooldown, split step-down, fresh URL resolution, and .aria2 resume (#77)
+        // #78 + hotfix: Auto-retry transient HTTP 429, 5xx (500/502/503/504), Got EOF, network drops,
+        // and expired signed links (401/403/410/code 24) for auto_resolve_ref providers (e.g. OpenList)
+        // with progress-based consecutive budget reset, 429-only split step-down, fresh URL resolution,
+        // and `.aria2` partial resume (#77).
         const transientKind = classifyAria2TransientError(taskStatus);
         const rateLimited = transientKind === 'rate_limit';
+        const expiredLinkRefresh =
+          transientKind === null && Boolean(meta?.sourceRef) && isAria2ExpiredLinkError(taskStatus);
 
-        if (transientKind !== null && meta && meta.retryCount < this.maxRateLimitRetries) {
+        const prevProgressBytes = meta?.lastProgressBytes ?? 0;
+        const madeProgress = observedCompleted > prevProgressBytes;
+        const baseRetryCount = madeProgress ? 0 : (meta?.retryCount ?? 0);
+        const baseExpiredLinkCount = madeProgress ? 0 : (meta?.expiredLinkRetryCount ?? 0);
+        const currentTotalRetries = meta?.totalRetryCount ?? 0;
+
+        const canAutoRetryTransient =
+          transientKind !== null &&
+          this.maxRateLimitRetries > 0 &&
+          baseRetryCount < this.maxRateLimitRetries &&
+          currentTotalRetries < this.maxTotalTransientRetries;
+        const canAutoRefreshExpired =
+          expiredLinkRefresh &&
+          this.maxExpiredLinkRetries > 0 &&
+          baseExpiredLinkCount < this.maxExpiredLinkRetries &&
+          currentTotalRetries < this.maxTotalTransientRetries;
+
+        if (meta && (canAutoRetryTransient || canAutoRefreshExpired)) {
           if (row.aria2_gid) {
             void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
           }
-          const partial = this.canPreservePartialStaging(row, taskStatus.completedLength);
+          const partial = this.canPreservePartialStaging(row, observedCompleted);
           if (!partial.preserve) {
+            if (observedCompleted > 0 || row.downloaded_bytes > 0) {
+              console.warn(
+                `[downloader] Download #${row.id} could not preserve .aria2 staging on auto-retry (${partial.reason ?? 'unknown'}); next attempt will start from 0%`,
+              );
+            }
             this.cleanupStagingDir(row.staging_dir);
           }
           this.dispatchedMeta.delete(row.id);
 
-          const nextRetryCount = meta.retryCount + 1;
-          const backoffMs = this.computeRateLimitBackoffMs(nextRetryCount, null);
-          const nextSplit = Math.max(1, Math.floor(meta.splitUsed / 2));
+          const nextRetryCount = canAutoRetryTransient ? baseRetryCount + 1 : baseRetryCount;
+          const nextExpiredLinkCount = canAutoRefreshExpired
+            ? baseExpiredLinkCount + 1
+            : baseExpiredLinkCount;
+          const nextTotalRetryCount = currentTotalRetries + 1;
+          const backoffAttempt = canAutoRefreshExpired ? nextExpiredLinkCount : nextRetryCount;
+          const backoffMs = this.computeRateLimitBackoffMs(backoffAttempt, null);
+          // Only halve connection count on explicit HTTP 429 rate limits; preserve split on
+          // EOF/5xx/network/expired-link drops so throttled cloud drives stay fast.
+          const nextSplit = rateLimited
+            ? Math.max(1, Math.floor(meta.splitUsed / 2))
+            : meta.splitUsed;
           const sourceHost = this.getPendingHostKey(rowProviderId, meta);
           const resolvedHost = extractHostname(meta.resolvedUrl);
           this.recordHostCooldown(sourceHost, backoffMs);
@@ -3232,6 +3331,9 @@ export class DownloadManager {
               headers: meta.headers,
               notBeforeMs: now + backoffMs,
               retryCount: nextRetryCount,
+              totalRetryCount: nextTotalRetryCount,
+              expiredLinkRetryCount: nextExpiredLinkCount,
+              lastProgressBytes: preservedDownloadedBytes,
               splitOverride: nextSplit,
               skipRedirectResolve: meta.skipRedirectResolve,
               allowResume: partial.preserve,
@@ -3251,21 +3353,34 @@ export class DownloadManager {
 
           const reasonLabel = rateLimited
             ? 'HTTP 429'
-            : sanitizeErrorMessage(
-                taskStatus.errorMessage ||
-                  `transient error code ${taskStatus.errorCode ?? 'unknown'}`,
-                this.collectSecrets(),
-              );
+            : canAutoRefreshExpired
+              ? `expired link (${sanitizeErrorMessage(
+                  taskStatus.errorMessage || `error code ${taskStatus.errorCode ?? 'unknown'}`,
+                  this.collectSecrets(),
+                )})`
+              : sanitizeErrorMessage(
+                  taskStatus.errorMessage ||
+                    `transient error code ${taskStatus.errorCode ?? 'unknown'}`,
+                  this.collectSecrets(),
+                );
           console.warn(
-            `[downloader] Download #${row.id} hit ${reasonLabel} in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (resume=${partial.preserve}, attempt ${nextRetryCount}/${this.maxRateLimitRetries})`,
+            `[downloader] Download #${row.id} hit ${reasonLabel} in aria2; backing off ${Math.ceil(backoffMs / 1000)}s and retrying with split=${nextSplit} (resume=${partial.preserve}, consecutive=${backoffAttempt}/${canAutoRefreshExpired ? this.maxExpiredLinkRetries : this.maxRateLimitRetries}, total=${nextTotalRetryCount}/${this.maxTotalTransientRetries})`,
           );
           continue;
         }
 
+        if (row.aria2_gid) {
+          void this.adapter.forceRemove(row.aria2_gid).catch(() => {});
+        }
         this.dispatchedMeta.delete(row.id);
         this.pendingDispatch.delete(row.id);
-        const partialOnFinalFail = this.canPreservePartialStaging(row, taskStatus.completedLength);
+        const partialOnFinalFail = this.canPreservePartialStaging(row, observedCompleted);
         if (!partialOnFinalFail.preserve) {
+          if (observedCompleted > 0 || row.downloaded_bytes > 0) {
+            console.warn(
+              `[downloader] Download #${row.id} failed without resumable .aria2 staging (${partialOnFinalFail.reason ?? 'unknown'}); next retry will start from 0%`,
+            );
+          }
           this.cleanupStagingDir(row.staging_dir);
         }
         const errMsg = rateLimited
@@ -3354,8 +3469,25 @@ export class DownloadManager {
             ? 'downloading'
             : 'queued';
 
+      const activeMeta = this.dispatchedMeta.get(row.id);
+      if (activeMeta && taskStatus.completedLength > 0) {
+        activeMeta.maxObservedCompletedBytes = Math.max(
+          activeMeta.maxObservedCompletedBytes,
+          taskStatus.completedLength,
+        );
+        activeMeta.resumedBaselineBytes = undefined;
+      }
+
       const totalBytes = taskStatus.totalLength || row.total_bytes;
-      const downloadedBytes = taskStatus.completedLength;
+      const preserveConnectBaseline = Boolean(
+        activeMeta?.resuming &&
+          taskStatus.status === 'active' &&
+          taskStatus.completedLength === 0 &&
+          (activeMeta.resumedBaselineBytes ?? row.downloaded_bytes) > 0,
+      );
+      const downloadedBytes = preserveConnectBaseline
+        ? Math.max(row.downloaded_bytes, activeMeta?.resumedBaselineBytes ?? 0)
+        : taskStatus.completedLength;
       const speedBytes = nextStatus === 'downloading' ? taskStatus.downloadSpeed : 0;
       const etaSeconds =
         speedBytes > 0 && totalBytes > downloadedBytes
@@ -3982,23 +4114,38 @@ export class DownloadManager {
   private hasResumableStaging(
     row: Pick<DownloadRow, 'id' | 'staging_dir' | 'destination_root' | 'destination_path'>,
     destPathOverride?: string,
-  ): { resumable: boolean; partialBytes: number } {
+  ): { resumable: boolean; partialBytes: number; reason?: string } {
     if (!this.isExpectedStagingPath(row)) {
-      return { resumable: false, partialBytes: 0 };
+      return { resumable: false, partialBytes: 0, reason: 'staging path failed safety check' };
     }
     try {
       const dirStat = lstatSync(row.staging_dir);
       if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return { resumable: false, partialBytes: 0 };
+        return {
+          resumable: false,
+          partialBytes: 0,
+          reason: 'staging directory is missing or symlinked',
+        };
       }
 
       const filename = path.basename(destPathOverride ?? row.destination_path);
       if (!filename || filename === '.' || filename === '..') {
-        return { resumable: false, partialBytes: 0 };
+        return { resumable: false, partialBytes: 0, reason: 'invalid destination filename' };
       }
 
       const payloadPath = path.join(row.staging_dir, filename);
       const controlPath = `${payloadPath}.aria2`;
+      if (!existsSync(payloadPath)) {
+        return { resumable: false, partialBytes: 0, reason: 'partial payload file missing' };
+      }
+      if (!existsSync(controlPath)) {
+        return {
+          resumable: false,
+          partialBytes: 0,
+          reason:
+            'missing .aria2 control file (upstream may have omitted Content-Length or used chunked transfer)',
+        };
+      }
       const payloadStat = lstatSync(payloadPath);
       const controlStat = lstatSync(controlPath);
 
@@ -4010,12 +4157,16 @@ export class DownloadManager {
         !controlStat.isFile() ||
         controlStat.size <= 0
       ) {
-        return { resumable: false, partialBytes: 0 };
+        return {
+          resumable: false,
+          partialBytes: 0,
+          reason: 'partial payload or .aria2 control file is empty or unsafe',
+        };
       }
 
       return { resumable: true, partialBytes: payloadStat.size };
     } catch {
-      return { resumable: false, partialBytes: 0 };
+      return { resumable: false, partialBytes: 0, reason: 'staging directory unreadable' };
     }
   }
 
@@ -4036,21 +4187,25 @@ export class DownloadManager {
       | 'downloaded_bytes'
     >,
     completedLengthHint = 0,
-  ): { preserve: boolean; partialBytes: number } {
+  ): { preserve: boolean; partialBytes: number; reason?: string } {
     const staged = this.hasResumableStaging(row);
     if (!staged.resumable) {
-      return { preserve: false, partialBytes: 0 };
+      return { preserve: false, partialBytes: 0, reason: staged.reason };
     }
 
     const hasKnownSize =
       (row.expected_bytes !== null && row.expected_bytes > 0) || row.total_bytes > 0;
     if (!hasKnownSize) {
-      return { preserve: false, partialBytes: 0 };
+      return { preserve: false, partialBytes: 0, reason: 'unknown total byte size' };
     }
 
+    // Prefer actual completed bytes reported by aria2/DB over `payloadStat.size`, because
+    // `--file-allocation=none` creates sparse files whose stat size reflects the highest
+    // written chunk offset rather than actual downloaded bytes.
+    const trackedBytes = Math.max(row.downloaded_bytes, completedLengthHint);
     return {
       preserve: true,
-      partialBytes: Math.max(staged.partialBytes, row.downloaded_bytes, completedLengthHint),
+      partialBytes: trackedBytes > 0 ? trackedBytes : staged.partialBytes,
     };
   }
 
@@ -4067,22 +4222,23 @@ export class DownloadManager {
    * - `auto_refetch_stream` (e.g. AIOStreams): only resumes when the fresh stream resolver itself
    *   returns a positive `expectedBytes` strictly matching the prior known byte size.
    */
-  private canResumeFailedDownloadOnRetry(
+  private evaluateFailedDownloadRetryResume(
     row: DownloadRow,
     sourceProvider: string,
     nextDestPath: string,
     freshVerifiedExpectedBytes: number | null,
     explicitReplacementUrlProvided: boolean,
     explicitResumePartial: boolean,
-  ): boolean {
+  ): { canResume: boolean; reason?: string } {
     if (row.status !== 'failed') {
-      return false;
+      return { canResume: false, reason: `download status is "${row.status}"` };
     }
     if (path.basename(nextDestPath) !== path.basename(row.destination_path)) {
-      return false;
+      return { canResume: false, reason: 'destination filename changed on retry' };
     }
-    if (!this.hasResumableStaging(row, nextDestPath).resumable) {
-      return false;
+    const staged = this.hasResumableStaging(row, nextDestPath);
+    if (!staged.resumable) {
+      return { canResume: false, reason: staged.reason ?? 'no resumable .aria2 staging found' };
     }
 
     const prevExpected =
@@ -4090,20 +4246,28 @@ export class DownloadManager {
     const prevTotal = row.total_bytes > 0 ? row.total_bytes : null;
     const prevKnownBytes = prevExpected ?? prevTotal;
     if (prevKnownBytes === null) {
-      return false;
+      return { canResume: false, reason: 'previous total byte size is unknown' };
     }
 
     if (freshVerifiedExpectedBytes !== null) {
       if (prevExpected !== null && freshVerifiedExpectedBytes !== prevExpected) {
-        return false;
+        return {
+          canResume: false,
+          reason: `remote size changed (${prevExpected} -> ${freshVerifiedExpectedBytes})`,
+        };
       }
       if (prevTotal !== null && freshVerifiedExpectedBytes !== prevTotal) {
-        return false;
+        return {
+          canResume: false,
+          reason: `remote size changed (${prevTotal} -> ${freshVerifiedExpectedBytes})`,
+        };
       }
     }
 
     if (explicitReplacementUrlProvided) {
-      return explicitResumePartial;
+      return explicitResumePartial
+        ? { canResume: true }
+        : { canResume: false, reason: 'replacement URL provided without resumePartial=true' };
     }
 
     const providerDef = this.providerRegistry?.get(sourceProvider);
@@ -4111,16 +4275,22 @@ export class DownloadManager {
       sourceProvider === 'openlist' || providerDef?.retryStrategy === 'auto_resolve_ref';
 
     if (isSameLogicalRefProvider) {
-      return true;
+      return { canResume: true };
     }
 
     // For auto_refetch_stream providers (e.g., AIOStreams), only resume when the fresh
     // resolver explicitly returned a matching byte size (never inherited from old row)
-    return (
+    if (
       freshVerifiedExpectedBytes !== null &&
       freshVerifiedExpectedBytes > 0 &&
       (freshVerifiedExpectedBytes === prevExpected || freshVerifiedExpectedBytes === prevTotal)
-    );
+    ) {
+      return { canResume: true };
+    }
+    return {
+      canResume: false,
+      reason: 'fresh stream did not provide a matching byte size for safe resume',
+    };
   }
 
   private isTransientDispatchError(err: unknown): boolean {

@@ -130,6 +130,7 @@ const retrySchema = z
     sourceFingerprint: z.record(z.string(), z.unknown()).nullable().optional(),
     skipRedirectResolve: z.boolean().optional(),
     splitOverride: z.number().int().min(1).max(16).nullable().optional(),
+    resumePartial: z.boolean().optional(),
   })
   .strict();
 

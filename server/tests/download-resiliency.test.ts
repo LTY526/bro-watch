@@ -16,6 +16,7 @@ import {
 import { DownloadManager } from '../src/services/downloader';
 import {
   classifyAria2TransientError,
+  isAria2ExpiredLinkError,
   isAria2ResumeMismatchError,
 } from '../src/services/url-resolver';
 
@@ -118,6 +119,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       { errorCode: '2', errorMessage: 'Timeout.' },
       { errorCode: '6', errorMessage: 'Network problem has occurred.' },
       { errorCode: '1', errorMessage: 'No URI available.' },
+      { errorCode: '1', errorMessage: 'Download aborted.' },
     ]) {
       expect(classifyAria2TransientError(sample)).toBe('transient_upstream');
     }
@@ -125,6 +127,8 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
     // Permanent errors MUST NOT be classified as transient
     for (const permanent of [
       { errorCode: '3', errorMessage: 'Resource not found' },
+      { errorCode: '8', errorMessage: 'No URI available.' },
+      { errorCode: '8', errorMessage: 'Invalid range header.' },
       { errorCode: '22', errorMessage: 'The response status is not successful. status=404' },
       { errorCode: '22', errorMessage: 'The response status is not successful. status=403' },
       { errorCode: '24', errorMessage: 'HTTP authorization failed.' },
@@ -134,8 +138,40 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       expect(classifyAria2TransientError(permanent)).toBeNull();
     }
 
-    // Resume mismatch detection (#77)
+    // Expired/rejected signed link detection (for auto_resolve_ref providers like OpenList)
+    expect(
+      isAria2ExpiredLinkError({ errorCode: '24', errorMessage: 'HTTP authorization failed.' }),
+    ).toBe(true);
+    expect(
+      isAria2ExpiredLinkError({
+        errorCode: '22',
+        errorMessage: 'The response status is not successful. status=403',
+      }),
+    ).toBe(true);
+    expect(
+      isAria2ExpiredLinkError({
+        errorCode: '22',
+        errorMessage: 'The response status is not successful. status=401',
+      }),
+    ).toBe(true);
+    expect(
+      isAria2ExpiredLinkError({
+        errorCode: '22',
+        errorMessage: 'The response status is not successful. status=404',
+      }),
+    ).toBe(false);
+
+    // Resume mismatch detection (#77 + hotfix: generic code=1 "Download aborted." MUST NOT wipe .aria2)
     expect(isAria2ResumeMismatchError({ errorCode: '1', errorMessage: 'Download aborted.' })).toBe(
+      false,
+    );
+    expect(
+      isAria2ResumeMismatchError({
+        errorCode: '8',
+        errorMessage: 'Invalid range header. Request: 100-200/500, Response: 0-499/500',
+      }),
+    ).toBe(true);
+    expect(isAria2ResumeMismatchError({ errorCode: '8', errorMessage: 'No URI available.' })).toBe(
       true,
     );
     expect(
@@ -155,7 +191,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
     ).toBe(false);
   });
 
-  test('#78 + #77: OpenList Got EOF at 89% preserves .aria2 staging, halves split, re-resolves fresh URL, and resumes with continue=true', async () => {
+  test('#78 + #77: OpenList Got EOF at 89% preserves .aria2 staging, keeps split on non-429 drops, re-resolves fresh URL, and resumes with continue=true', async () => {
     let resolveCount = 0;
     const openlistFetch: typeof fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       resolveCount += 1;
@@ -270,17 +306,17 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       expect(existsSync(stagedControl)).toBe(true);
       expect(adapter.addUriCalls).toHaveLength(1); // still in backoff
 
-      // Advance past backoff (1s) and poll -> re-resolves fresh OpenList link, halves split (16 -> 8), continue: true!
+      // Advance past backoff (1s) and poll -> re-resolves fresh OpenList link, keeps split=16 (non-429), continue: true!
       clock += 2_000;
       await manager.pollOnce();
 
       expect(adapter.addUriCalls).toHaveLength(2);
-      expect(adapter.addUriCalls[1]!.split).toBe(8);
+      expect(adapter.addUriCalls[1]!.split).toBe(16);
       expect(adapter.addUriCalls[1]!.continue).toBe(true);
       expect(adapter.addUriCalls[1]!.url).toContain('fresh-sign-2');
       expect(manager.getDownload(dl.id)?.status).toBe('downloading');
 
-      // Simulate HTTP 500 on second attempt -> halves split again (8 -> 4), still preserves .aria2!
+      // Simulate HTTP 500 on second attempt -> preserves split=16 and .aria2!
       const row2 = runtime.db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
         .get(dl.id)!;
@@ -301,7 +337,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       clock += 3_000;
       await manager.pollOnce();
       expect(adapter.addUriCalls).toHaveLength(3);
-      expect(adapter.addUriCalls[2]!.split).toBe(4);
+      expect(adapter.addUriCalls[2]!.split).toBe(16);
       expect(adapter.addUriCalls[2]!.continue).toBe(true);
       expect(adapter.addUriCalls[2]!.url).toContain('fresh-sign-3');
 
@@ -430,7 +466,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       expect(adapter.addUriCalls).toHaveLength(3);
       expect(adapter.addUriCalls[2]!.continue).toBe(true);
 
-      // Simulate aria2 control-file mismatch ("Download aborted.", code 1) ->
+      // Simulate aria2 control-file mismatch ("Invalid control file", code 25) ->
       // one-shot fallback wipes staging, resets downloaded_bytes to 0, and re-dispatches with continue: undefined/false!
       const row2 = db
         .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
@@ -441,8 +477,8 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
         totalLength: 4096,
         completedLength: 3000,
         downloadSpeed: 0,
-        errorCode: '1',
-        errorMessage: 'Download aborted.',
+        errorCode: '25',
+        errorMessage: 'Invalid control file',
         files: [],
       });
       await manager.pollOnce();
@@ -620,15 +656,15 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
     writeFileSync(stagedFile, makeMkvBuffer(3200));
     writeFileSync(stagedControl, Buffer.from([1, 2, 3]));
 
-    // Fail permanently (403) so partial staging is preserved
+    // Fail permanently (404) so partial staging is preserved for manual retry
     adapter.statuses.set(row1.aria2_gid!, {
       gid: row1.aria2_gid!,
       status: 'error',
       totalLength: 4096,
       completedLength: 3200,
       downloadSpeed: 0,
-      errorCode: '24',
-      errorMessage: 'The response status is not successful. status=403',
+      errorCode: '3',
+      errorMessage: 'The response status is not successful. status=404',
       files: [],
     });
     await runtime.downloadManager.pollOnce();
@@ -641,7 +677,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
     expect(adapter.addUriCalls[1]!.continue).toBe(true);
     expect(runtime.downloadManager.getDownload(dl.id)?.downloadedBytes).toBe(3200);
 
-    // Fail again with partial staging, then remote cloud file changes size (4096 -> 8192)!
+    // Fail again permanently with partial staging, then remote cloud file changes size (4096 -> 8192)!
     const row2 = runtime.db
       .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
       .get(dl.id)!;
@@ -651,8 +687,8 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       totalLength: 4096,
       completedLength: 3200,
       downloadSpeed: 0,
-      errorCode: '24',
-      errorMessage: 'The response status is not successful. status=403',
+      errorCode: '3',
+      errorMessage: 'The response status is not successful. status=404',
       files: [],
     });
     await runtime.downloadManager.pollOnce();
@@ -665,7 +701,7 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
     expect(runtime.downloadManager.getDownload(dl.id)?.downloadedBytes).toBe(0);
     expect(runtime.downloadManager.getDownload(dl.id)?.expectedBytes).toBe(8192);
 
-    // Fail again with partial staging, then OpenList omits/returns size=0 (unverifiable size) -> fails closed!
+    // Fail again permanently with partial staging, then OpenList omits/returns size=0 (unverifiable size) -> fails closed!
     const row3 = runtime.db
       .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
       .get(dl.id)!;
@@ -678,8 +714,8 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       totalLength: 8192,
       completedLength: 4096,
       downloadSpeed: 0,
-      errorCode: '24',
-      errorMessage: 'The response status is not successful. status=403',
+      errorCode: '3',
+      errorMessage: 'The response status is not successful. status=404',
       files: [],
     });
     await runtime.downloadManager.pollOnce();
@@ -716,14 +752,22 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
         const range = rangeMatch ? rangeMatch[1]!.trim() : null;
         if (range) seenRanges.push(range);
 
-        // First 5 requests (aria2's internal tries on attempt 1) serve only first 1 MB then drop socket!
-        if (attemptNum <= 5) {
+        // Request 1 serves first 1 MB then drops socket (mid-stream EOF);
+        // Request 2 (aria2's internal retry) returns HTTP 500 so aria2 exits GID 1 with 1 MB in .aria2
+        // and DownloadManager exercises outer auto-retry + Range resume on GID 2.
+        if (attemptNum === 1) {
           socket.write(
             `HTTP/1.1 200 OK\r\nContent-Length: ${fullPayload.length}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n`,
           );
           socket.write(fullPayload.subarray(0, 1024 * 1024), () => {
             setTimeout(() => socket.destroy(), 80);
           });
+          return;
+        }
+        if (attemptNum === 2) {
+          socket.end(
+            'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nError',
+          );
           return;
         }
 
@@ -844,4 +888,356 @@ describe('Issues #77 & #78: Safe .aria2 Resume and Transient HTTP 5xx / Got EOF 
       tcp.close();
     }
   }, 30_000);
+
+  test('hotfix: OpenList preserves split on EOF/500, resets retry budget on progress, auto-refreshes 403, and keeps .aria2 on generic code=1 abort', async () => {
+    let resolveCount = 0;
+    const openlistFetch: typeof fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      resolveCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { path: string };
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          message: 'success',
+          data: {
+            name: path.posix.basename(body.path),
+            size: 8192,
+            is_dir: false,
+            sign: `sign-v${resolveCount}`,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    let clock = 1_700_000_000_000;
+    const adapter = new RecordingAdapter();
+    const config = loadConfig({
+      ADMIN_USERNAME: 'admin',
+      ADMIN_PASSWORD: 'AdminPassword123!',
+      MEDIA_ROOTS: mediaRoot,
+    });
+    const runtime = createAppRuntime({
+      config,
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      openlistFetch,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+
+    const manager = new DownloadManager({
+      db: runtime.db,
+      config,
+      adapter,
+      eventBus: new DomainEventBus(),
+      providerRegistry: runtime.providerRegistry,
+      minMediaBytes: 512,
+      resolveRedirects: false,
+      maxRateLimitRetries: 2,
+      rateLimitBaseBackoffMs: 1_000,
+      rateLimitMaxBackoffMs: 10_000,
+      now: () => clock,
+    });
+
+    for (const [k, v] of [
+      ['openlistEnabled', true],
+      ['openlistUrl', 'http://openlist.local:5244'],
+      ['downloadSplit', 4],
+    ] as const) {
+      runtime.db
+        .query(
+          'INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at',
+        )
+        .run(k, JSON.stringify(v), clock);
+    }
+
+    const dl = await manager.enqueueDownload({
+      mediaType: 'series',
+      imdbId: 'tt9400001',
+      title: 'Baidu Resiliency',
+      season: 1,
+      episode: 1,
+      expectedBytes: 8192,
+      sourceRef: { kind: 'openlist', path: '/baidu/ep01.mkv' },
+      destinationBaseDir: mediaRoot,
+    });
+
+    const getRow = () =>
+      runtime.db.query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?').get(dl.id)!;
+    const stagedFile = path.join(getRow().staging_dir, path.basename(getRow().destination_path));
+    const stagedControl = `${stagedFile}.aria2`;
+    mkdirSync(getRow().staging_dir, { recursive: true });
+    writeFileSync(stagedFile, makeMkvBuffer(2048));
+    writeFileSync(stagedControl, Buffer.from([1, 2, 3, 4]));
+
+    // Drop 1: Got EOF at 2048 bytes -> keeps split=4 and resets consecutive budget on progress
+    adapter.statuses.set(getRow().aria2_gid!, {
+      gid: getRow().aria2_gid!,
+      status: 'error',
+      totalLength: 8192,
+      completedLength: 2048,
+      downloadSpeed: 0,
+      errorCode: '1',
+      errorMessage: 'Got EOF from the server.',
+      files: [],
+    });
+    await manager.pollOnce();
+    clock += 2_000;
+    await manager.pollOnce();
+    expect(adapter.addUriCalls).toHaveLength(2);
+    expect(adapter.addUriCalls[1]!.split).toBe(4);
+    expect(adapter.addUriCalls[1]!.continue).toBe(true);
+
+    // Drop 2: HTTP 500 at 4096 bytes -> keeps split=4 and resets consecutive budget again
+    adapter.statuses.set(getRow().aria2_gid!, {
+      gid: getRow().aria2_gid!,
+      status: 'error',
+      totalLength: 8192,
+      completedLength: 4096,
+      downloadSpeed: 0,
+      errorCode: '22',
+      errorMessage: 'The response status is not successful. status=500',
+      files: [],
+    });
+    await manager.pollOnce();
+    clock += 2_000;
+    await manager.pollOnce();
+    expect(adapter.addUriCalls).toHaveLength(3);
+    expect(adapter.addUriCalls[2]!.split).toBe(4);
+    expect(adapter.addUriCalls[2]!.continue).toBe(true);
+
+    // Drop 3 (exceeds maxRateLimitRetries=2 total, but made progress!):
+    // Expired OpenList/Baidu link (HTTP 403) -> auto-refreshes sourceRef, keeps split=4, preserves .aria2!
+    adapter.statuses.set(getRow().aria2_gid!, {
+      gid: getRow().aria2_gid!,
+      status: 'error',
+      totalLength: 8192,
+      completedLength: 6144,
+      downloadSpeed: 0,
+      errorCode: '22',
+      errorMessage: 'The response status is not successful. status=403',
+      files: [],
+    });
+    await manager.pollOnce();
+    expect(manager.getDownload(dl.id)?.status).toBe('queued');
+    expect(existsSync(stagedControl)).toBe(true);
+    clock += 2_000;
+    await manager.pollOnce();
+    expect(adapter.addUriCalls).toHaveLength(4);
+    expect(adapter.addUriCalls[3]!.split).toBe(4);
+    expect(adapter.addUriCalls[3]!.continue).toBe(true);
+    expect(adapter.addUriCalls[3]!.url).toContain('sign-v4');
+
+    // Drop 4: Generic code=1 "Download aborted." while resuming MUST NOT wipe .aria2 staging!
+    adapter.statuses.set(getRow().aria2_gid!, {
+      gid: getRow().aria2_gid!,
+      status: 'error',
+      totalLength: 8192,
+      completedLength: 7000,
+      downloadSpeed: 0,
+      errorCode: '1',
+      errorMessage: 'Download aborted.',
+      files: [],
+    });
+    await manager.pollOnce();
+    expect(existsSync(stagedControl)).toBe(true);
+    expect(manager.getDownload(dl.id)?.status).toBe('queued');
+    expect(manager.getDownload(dl.id)?.downloadedBytes).toBe(7000);
+    clock += 2_000;
+    await manager.pollOnce();
+    expect(adapter.addUriCalls).toHaveLength(5);
+    expect(adapter.addUriCalls[4]!.continue).toBe(true);
+    expect(adapter.addUriCalls[4]!.split).toBe(4);
+
+    // Drop 5: HTTP 429 STILL halves split (4 -> 2)
+    adapter.statuses.set(getRow().aria2_gid!, {
+      gid: getRow().aria2_gid!,
+      status: 'error',
+      totalLength: 8192,
+      completedLength: 7500,
+      downloadSpeed: 0,
+      errorCode: '22',
+      errorMessage: 'The response status is not successful. status=429',
+      files: [],
+    });
+    await manager.pollOnce();
+    clock += 2_000;
+    await manager.pollOnce();
+    expect(adapter.addUriCalls).toHaveLength(6);
+    expect(adapter.addUriCalls[5]!.split).toBe(2);
+    expect(adapter.addUriCalls[5]!.continue).toBe(true);
+  });
+
+  test('hotfix: connect-phase poll keeps resumed progress, avoids sparse-file inflation, cleans dead GID on final fail, and handles code=8 cleanly', async () => {
+    const clock = 1_700_000_000_000;
+    const adapter = new RecordingAdapter();
+    const db = openDatabase(':memory:');
+    try {
+      const config = loadConfig({
+        ADMIN_USERNAME: 'admin',
+        ADMIN_PASSWORD: 'AdminPassword123!',
+        MEDIA_ROOTS: mediaRoot,
+      });
+      const manager = new DownloadManager({
+        db,
+        config,
+        adapter,
+        eventBus: new DomainEventBus(),
+        minMediaBytes: 512,
+        resolveRedirects: false,
+        maxRateLimitRetries: 1,
+        rateLimitBaseBackoffMs: 1_000,
+        rateLimitMaxBackoffMs: 5_000,
+        now: () => clock,
+      });
+
+      const dl = await manager.enqueueDownload({
+        mediaType: 'movie',
+        imdbId: 'tt9400002',
+        title: 'Sparse Progress Check',
+        expectedBytes: 10_000,
+        sourceProvider: 'direct_url',
+        sourceUrl: 'https://cdn.example.com/movie.mkv',
+        destinationBaseDir: mediaRoot,
+      });
+
+      const row1 = db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(dl.id)!;
+      const stagedFile = path.join(row1.staging_dir, path.basename(row1.destination_path));
+      const stagedControl = `${stagedFile}.aria2`;
+      mkdirSync(row1.staging_dir, { recursive: true });
+      // Sparse file on disk has offset size 9000 even though only 2500 bytes were completed!
+      writeFileSync(stagedFile, makeMkvBuffer(9_000));
+      writeFileSync(stagedControl, Buffer.from([1, 2, 3, 4]));
+
+      // Permanent 403 fails immediately: must store 2500 (not sparse 9000!) and forceRemove dead GID
+      adapter.statuses.set(row1.aria2_gid!, {
+        gid: row1.aria2_gid!,
+        status: 'error',
+        totalLength: 10_000,
+        completedLength: 2_500,
+        downloadSpeed: 0,
+        errorCode: '24',
+        errorMessage: 'The response status is not successful. status=403',
+        files: [],
+      });
+      await manager.pollOnce();
+
+      const failed = manager.getDownload(dl.id)!;
+      expect(failed.status).toBe('failed');
+      expect(failed.downloadedBytes).toBe(2_500);
+      expect(adapter.removedGids).toContain(row1.aria2_gid!);
+
+      // Retry with resumePartial=true: during connect phase aria2 reports completedLength=0
+      const retried = await manager.retryDownload(dl.id, {
+        url: 'https://cdn.example.com/movie-refreshed.mkv',
+        resumePartial: true,
+      });
+      expect(retried.downloadedBytes).toBe(2_500);
+
+      const row2 = db
+        .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+        .get(dl.id)!;
+      adapter.statuses.set(row2.aria2_gid!, {
+        gid: row2.aria2_gid!,
+        status: 'active',
+        totalLength: 0,
+        completedLength: 0,
+        downloadSpeed: 0,
+        files: [],
+      });
+      await manager.pollOnce();
+      // Must NOT overwrite 2500 -> 0 while aria2 is still connecting!
+      expect(manager.getDownload(dl.id)?.downloadedBytes).toBe(2_500);
+
+      // Now simulate errorCode=8 (server ignored Range / resume not supported) -> one-shot clean restart, NOT transient retry loop
+      adapter.statuses.set(row2.aria2_gid!, {
+        gid: row2.aria2_gid!,
+        status: 'error',
+        totalLength: 10_000,
+        completedLength: 2_500,
+        downloadSpeed: 0,
+        errorCode: '8',
+        errorMessage: 'No URI available.',
+        files: [],
+      });
+      await manager.pollOnce();
+      expect(adapter.addUriCalls).toHaveLength(3);
+      expect(adapter.addUriCalls[2]!.continue).toBeUndefined();
+      expect(manager.getDownload(dl.id)?.downloadedBytes).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('hotfix: POST /api/downloads/:id/retry accepts additive resumePartial=true for direct_url refresh', async () => {
+    const adapter = new RecordingAdapter();
+    const config = loadConfig({
+      ADMIN_USERNAME: 'admin',
+      ADMIN_PASSWORD: 'AdminPassword123!',
+      MEDIA_ROOTS: mediaRoot,
+    });
+    const runtime = createAppRuntime({
+      config,
+      dbPath: ':memory:',
+      downloaderAdapter: adapter,
+      minMediaBytes: 512,
+    });
+    runtimes.push(runtime);
+
+    // Log in as admin to obtain session cookie
+    const loginRes = await runtime.app.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'AdminPassword123!' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
+
+    const dl = await runtime.downloadManager.enqueueDownload({
+      mediaType: 'movie',
+      imdbId: 'tt9400003',
+      title: 'Direct Refresh API',
+      expectedBytes: 4096,
+      sourceProvider: 'direct_url',
+      sourceUrl: 'https://cdn.example.com/old-token.mkv',
+      destinationBaseDir: mediaRoot,
+    });
+    const row1 = runtime.db
+      .query<DownloadRow, [number]>('SELECT * FROM downloads WHERE id = ?')
+      .get(dl.id)!;
+    const stagedFile = path.join(row1.staging_dir, path.basename(row1.destination_path));
+    mkdirSync(row1.staging_dir, { recursive: true });
+    writeFileSync(stagedFile, makeMkvBuffer(2048));
+    writeFileSync(`${stagedFile}.aria2`, Buffer.from([1, 2, 3]));
+    adapter.statuses.set(row1.aria2_gid!, {
+      gid: row1.aria2_gid!,
+      status: 'error',
+      totalLength: 4096,
+      completedLength: 2048,
+      downloadSpeed: 0,
+      errorCode: '24',
+      errorMessage: 'The response status is not successful. status=403',
+      files: [],
+    });
+    await runtime.downloadManager.pollOnce();
+    expect(runtime.downloadManager.getDownload(dl.id)?.status).toBe('failed');
+
+    const retryRes = await runtime.app.request(`/api/downloads/${dl.id}/retry`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        url: 'https://cdn.example.com/new-token.mkv',
+        resumePartial: true,
+      }),
+    });
+    expect(retryRes.status).toBe(200);
+    expect(adapter.addUriCalls).toHaveLength(2);
+    expect(adapter.addUriCalls[1]!.continue).toBe(true);
+    expect(runtime.downloadManager.getDownload(dl.id)?.downloadedBytes).toBe(2048);
+  });
 });
